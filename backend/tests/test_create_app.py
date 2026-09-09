@@ -129,6 +129,42 @@ async def test_settings_override_applies_when_env_absent(monkeypatch):
     assert os.environ["CUSTOM_TEST_VALUE"] == "defaut"
 
 
+def test_register_settings_extra_before_module_capture(monkeypatch):
+    """Le pattern INITIALISE v2 : enregistrer AVANT l'import des routes."""
+    monkeypatch.setenv("PROBE_C2_ORDER", "ok")
+    from hub_socle import register_settings_extra
+    register_settings_extra({"PROBE_C2_ORDER": (str, "defaut")})
+    # simule un module métier qui capture settings au niveau module APRÈS enregistrement
+    from hub_socle.config import get_settings
+    captured = get_settings()          # capture post-enregistrement
+    assert captured.PROBE_C2_ORDER == "ok"
+    # Garde de régression : recrée le flux app — un module fraîchement importé
+    # APRÈS enregistrement lit bien le champ sans AttributeError.
+    import types
+    mod = types.ModuleType("_probe_route_mod")
+    exec(
+        "from hub_socle.config import get_settings\n"
+        "settings = get_settings()\n",
+        mod.__dict__,
+    )
+    assert mod.settings.PROBE_C2_ORDER == "ok"
+
+
+def test_stale_capture_fixed_by_early_registration(monkeypatch):
+    """Ré-entrance : register manuel puis create_app(settings_extra=...) idem."""
+    from hub_socle import register_settings_extra
+    monkeypatch.setenv("PROBE_C2_STALE", "env-value")
+    register_settings_extra({"PROBE_C2_STALE": (str, "defaut")})
+    from hub_socle.config import get_settings
+    get_settings.cache_clear()
+    captured = get_settings()
+    assert captured.PROBE_C2_STALE == "env-value"   # pas de AttributeError
+    # ré-entrance : create_app ré-enregistre le même champ sans lever
+    app = create_app(settings_extra={"PROBE_C2_STALE": (str, "defaut")})
+    assert get_settings().PROBE_C2_STALE == "env-value"
+    assert app is not None
+
+
 async def test_migration_hooks_called():
     calls = []
 

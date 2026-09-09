@@ -32,10 +32,14 @@ import os
 logger = logging.getLogger(__name__)
 
 
-def _register_settings_extra(settings_extra: Optional[dict]) -> None:
-    """Enregistre des champs Settings additionnels : injection dans model_fields
-    + model_rebuild(force=True) pour que pydantic-settings lise l'env et le
-    .env pour ces champs (un simple setattr ne reconstruit pas le schéma)."""
+def register_settings_extra(settings_extra: dict[str, tuple[type, Any]]) -> None:
+    """Enregistre des champs Settings dynamiques AVANT tout get_settings().
+
+    À appeler par l'app AVANT d'importer ses modules métier qui capturent
+    `settings = get_settings()` au niveau module (sinon l'instance capturée
+    n'aura pas les champs — AttributeError à l'exécution). Ré-entrant :
+    create_app(settings_extra=...) ré-appelle cette fonction (idempotent).
+    """
     if not settings_extra:
         return
     for name, (type_, default) in settings_extra.items():
@@ -87,7 +91,7 @@ def create_app(
 ) -> FastAPI:
     """Construit l'application FastAPI : socle + extensions métier."""
     _apply_settings_overrides(settings_overrides)
-    _register_settings_extra(settings_extra)
+    register_settings_extra(settings_extra)
     from hub_socle import services as _services_registry
     from hub_socle import storage as _storage_module
     for name, impl in (services_overrides or {}).items():
