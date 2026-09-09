@@ -3,6 +3,20 @@
 Toutes les évolutions du socle applicatif POULIDOR.
 Format Keep a Changelog, versioning SemVer. VERSION = source de vérité.
 
+## [2.22.1] - 9 septembre 2026
+
+### ⚡ services_overrides storage câblé (promesse §5.2 de la spec socle)
+
+- **Corrigé** : `create_app(services_overrides={"storage": impl})` remplace
+  désormais réellement `hub_socle.storage.storage_manager` (setattr module +
+  registre `services.py`) — le paramètre était absent de la factory et le
+  registre orphelin.
+- **Modifié** : `routes/backup.py` résout `storage_manager` à l'appel via un
+  proxy lazy — les 8 sites d'usage inchangés, l'implémentation injectée est
+  servie (cas d'usage : storage custom exemple-app, upload chunké/zip).
+- **Tests** : 4 nouveaux (injection, registre, route backup bout-en-bout sur
+  `/api/admin/backup/estimate`, défaut préservé) — suite 175/0.
+
 ## [2.22.0] - 2026-09-09
 
 ### Added
