@@ -3,6 +3,15 @@
 Toutes les évolutions du socle applicatif POULIDOR.
 Format Keep a Changelog, versioning SemVer. VERSION = source de vérité.
 
+## [2.22.2] - 9 septembre 2026
+
+### ⚡ Fix CI de publication GHCR
+
+- **Corrigé** : tags GHCR en minuscules (`ghcr.io/poulidor-audit-developpement/...`)
+  — `github.repository_owner` contient des majuscules, GHCR refuse (`repository
+  name must be lowercase`), le run `publish` de `v2.22.1` a échoué.
+- Contenu socle identique à 2.22.1 (fix CI uniquement).
+
 ## [2.22.1] - 9 septembre 2026
 
 ### ⚡ services_overrides storage câblé (promesse §5.2 de la spec socle)

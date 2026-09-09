@@ -17,17 +17,19 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: Build & push socle-api
         run: |
+          OWNER_LC=${GITHUB_REPOSITORY_OWNER,,}   # GHCR exige des noms minuscules
           V=${GITHUB_REF_NAME#v}
           docker build -f images/api/Dockerfile --build-arg SOCLE_VERSION=$V \
-            -t ghcr.io/${{ github.repository_owner }}/socle-api:$V -t ghcr.io/${{ github.repository_owner }}/socle-api:latest .
-          docker push ghcr.io/${{ github.repository_owner }}/socle-api:$V
-          docker push ghcr.io/${{ github.repository_owner }}/socle-api:latest
+            -t ghcr.io/$OWNER_LC/socle-api:$V -t ghcr.io/$OWNER_LC/socle-api:latest .
+          docker push ghcr.io/$OWNER_LC/socle-api:$V
+          docker push ghcr.io/$OWNER_LC/socle-api:latest
       - name: Build & push socle-web
         run: |
+          OWNER_LC=${GITHUB_REPOSITORY_OWNER,,}
           V=${GITHUB_REF_NAME#v}
           docker build -f images/web/Dockerfile --build-arg SOCLE_VERSION=$V \
-            -t ghcr.io/${{ github.repository_owner }}/socle-web:$V images/web/
-          docker push ghcr.io/${{ github.repository_owner }}/socle-web:$V
+            -t ghcr.io/$OWNER_LC/socle-web:$V images/web/
+          docker push ghcr.io/$OWNER_LC/socle-web:$V
       - name: Attacher la wheel à la release
         run: |
           pip wheel backend/ --no-deps -w dist/
