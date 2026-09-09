@@ -1,0 +1,3 @@
+backend/storage/
+backend/.venv
+**/__pycache__
