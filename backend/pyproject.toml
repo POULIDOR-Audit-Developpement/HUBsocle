@@ -9,14 +9,14 @@ description = "Socle applicatif POULIDOR : auth Hub, outbox, M2M, backup, factor
 requires-python = ">=3.11"
 dependencies = [
     "fastapi",
-    "uvicorn",
+    "uvicorn[standard]",
     "sqlalchemy[asyncio]",
     "asyncpg",
     "psycopg2-binary",
     "pydantic",
     "pydantic-settings",
     "httpx",
-    "PyJWT",
+    "PyJWT[crypto]",
     "cryptography",
     "python-multipart",
     "aiosqlite",
