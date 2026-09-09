@@ -101,6 +101,28 @@ async def test_settings_extra_registers_field():
     assert app is not None
 
 
+async def test_settings_extra_reads_env(monkeypatch):
+    monkeypatch.setenv("PROBE_TICKET_C2", "depuis-env")
+    create_app(settings_extra={"PROBE_TICKET_C2": (str, "defaut")})
+    from hub_socle.config import get_settings
+    assert get_settings().PROBE_TICKET_C2 == "depuis-env"
+
+
+async def test_settings_extra_reads_env_file(monkeypatch, tmp_path):
+    envfile = tmp_path / "probe.env"
+    envfile.write_text("PROBE_C2_FILE=depuis-envfile\n")
+    # Settings utilise un class Config dont env_file est figé dans model_config
+    # à la création de la classe : on patche model_config directement.
+    from hub_socle.config import Settings
+    monkeypatch.setattr(
+        "hub_socle.config.Settings.model_config",
+        {**Settings.model_config, "env_file": str(envfile)},
+    )
+    create_app(settings_extra={"PROBE_C2_FILE": (str, "defaut")})
+    from hub_socle.config import get_settings
+    assert get_settings().PROBE_C2_FILE == "depuis-envfile"
+
+
 async def test_settings_override_applies_when_env_absent(monkeypatch):
     monkeypatch.delenv("CUSTOM_TEST_VALUE", raising=False)
     create_app(settings_overrides={"CUSTOM_TEST_VALUE": "defaut"})

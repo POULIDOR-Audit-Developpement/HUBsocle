@@ -5,6 +5,7 @@ from typing import Any, Awaitable, Callable, Optional, Sequence
 
 from fastapi import APIRouter, FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from pydantic.fields import FieldInfo
 
 from hub_socle.config import Settings, get_settings, APP_VERSION
 from hub_socle.database import Base, apply_migrations, close_db, init_db
@@ -32,13 +33,14 @@ logger = logging.getLogger(__name__)
 
 
 def _register_settings_extra(settings_extra: Optional[dict]) -> None:
-    """Enregistre des champs Settings additionnels (fallback setattr + annotations :
-    pydantic v2 récent refuse l'injection dynamique via model_fields/Field)."""
+    """Enregistre des champs Settings additionnels : injection dans model_fields
+    + model_rebuild(force=True) pour que pydantic-settings lise l'env et le
+    .env pour ces champs (un simple setattr ne reconstruit pas le schéma)."""
     if not settings_extra:
         return
     for name, (type_, default) in settings_extra.items():
-        setattr(Settings, name, default)
-        Settings.__annotations__[name] = type_
+        Settings.model_fields[name] = FieldInfo(default=default, annotation=type_)
+    Settings.model_rebuild(force=True)
     get_settings.cache_clear()
 
 
