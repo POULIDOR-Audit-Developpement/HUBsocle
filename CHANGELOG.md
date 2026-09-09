@@ -3,6 +3,19 @@
 Toutes les évolutions du socle applicatif POULIDOR.
 Format Keep a Changelog, versioning SemVer. VERSION = source de vérité.
 
+## [2.22.3] - 9 septembre 2026
+
+### ⚡ Ticket C2 — settings_extra lit l'env et le .env
+
+- **Corrigé** : `create_app(settings_extra={"NAME": (type, defaut)})` enregistre
+  désormais les champs via `FieldInfo` + `model_rebuild(force=True)`
+  (`pydantic.fields.FieldInfo` — l'import top-level n'existe plus en 2.12) :
+  les valeurs d'environnement **et du `.env`** alimentent les champs dynamiques
+  (avant : défauts silencieux — prouvé pendant le pilote).
+- **Note** : une instance Settings capturée avant l'enregistrement (module-level)
+  lève désormais `AttributeError` explicite sur un champ extra au lieu de rendre
+  un défaut silencieux — aucun appelant socle concerné.
+
 ## [2.22.2] - 9 septembre 2026
 
 ### ⚡ Fix CI de publication GHCR
