@@ -38,7 +38,17 @@ from hub_socle.schemas_core import (
     SyncToHubRequest, SyncFromHubRequest,
     MessageResponse
 )
-from hub_socle.storage import storage_manager
+from hub_socle import storage as _storage_module
+
+
+class _LazyStorageProxy:
+    """Résout storage_manager À L'APPEL — respecte services_overrides (spec §5.2)."""
+
+    def __getattr__(self, name):
+        return getattr(_storage_module.storage_manager, name)
+
+
+storage_manager = _LazyStorageProxy()
 
 logger = logging.getLogger(__name__)
 settings = get_settings()

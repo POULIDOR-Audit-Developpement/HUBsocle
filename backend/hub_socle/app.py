@@ -81,10 +81,19 @@ def create_app(
     migration_hooks: Optional[Sequence[Callable[[], Awaitable[None]]]] = None,
     settings_overrides: Optional[dict[str, Any]] = None,
     settings_extra: Optional[dict[str, tuple[type, Any]]] = None,
+    services_overrides: Optional[dict[str, Any]] = None,
 ) -> FastAPI:
     """Construit l'application FastAPI : socle + extensions métier."""
     _apply_settings_overrides(settings_overrides)
     _register_settings_extra(settings_extra)
+    from hub_socle import services as _services_registry
+    from hub_socle import storage as _storage_module
+    for name, impl in (services_overrides or {}).items():
+        if name == "storage":
+            _storage_module.storage_manager = impl
+            _services_registry.register_service("storage_manager", impl)
+        else:
+            _services_registry.register_service(name, impl)
     settings = get_settings()
 
     for m in (models or []):
