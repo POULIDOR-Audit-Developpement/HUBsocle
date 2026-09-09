@@ -1,0 +1,509 @@
+import React, { createContext, useContext, useState, useEffect, useCallback, useRef, useMemo } from 'react'
+import { useConfig } from './ConfigContext'
+import config from '../config'
+
+const AuthContext = createContext(null)
+
+// Helper: En HTTPS, utiliser le proxy /hub/ pour éviter Mixed Content
+function getHubApiUrl(configHubApiUrl) {
+  if (window.location.protocol === 'https:') {
+    return `${window.location.origin}/hub`
+  }
+  return configHubApiUrl
+}
+
+// Décoder le token JWT (sans validation - la validation se fait côté serveur)
+function decodeToken(token) {
+  if (!token) return null
+  
+  try {
+    const parts = token.split('.')
+    if (parts.length !== 3) return null
+    
+    const payload = parts[1]
+    const decoded = atob(payload.replace(/-/g, '+').replace(/_/g, '/'))
+    return JSON.parse(decoded)
+  } catch (error) {
+    console.error('Erreur décodage token:', error)
+    return null
+  }
+}
+
+// Extraire le token de l'URL et du localStorage à l'initialisation (synchrone)
+function getInitialToken() {
+  const urlParams = new URLSearchParams(window.location.search)
+  const urlToken = urlParams.get('token') || urlParams.get('access_token')
+  const urlRefreshToken = urlParams.get('refresh_token')
+  const error = urlParams.get('error')
+
+  if (urlToken) {
+    console.log('✅ Token reçu du Hub')
+    localStorage.setItem(config.storageKeys.accessToken, urlToken)
+    if (urlRefreshToken) {
+      localStorage.setItem(config.storageKeys.refreshToken, urlRefreshToken)
+    } else {
+      // Token de lancement SANS refresh token associé (flux de lancement HUB).
+      // Le refresh token localStorage provient alors d'une session précédente :
+      // il a été consommé par la rotation du HUB (rotation à chaque refresh) et
+      // est donc révoqué. Le conserver provoquerait un 401 au prochain refresh
+      // → logout() → fermeture immédiate de l'onglet au lancement suivant
+      // (bug « onglet qui se referme, il faut recliquer »).
+      console.log('🧹 Refresh token localStorage périmé (lancement sans refresh_token) — purge')
+      localStorage.removeItem(config.storageKeys.refreshToken)
+    }
+    // Nettoyer l'URL (sans reload)
+    window.history.replaceState({}, document.title, window.location.pathname)
+    return urlToken
+  }
+
+  if (error) {
+    console.error('❌ Erreur d\'authentification:', error)
+    window.history.replaceState({}, document.title, window.location.pathname)
+  }
+
+  return localStorage.getItem(config.storageKeys.accessToken)
+}
+
+// Verrou inter-onglets : un seul onglet de l'app peut rotationner le refresh
+// token à la fois (localStorage partagé). ATTENTION : navigator.locks n'existe
+// qu'en secure context (HTTPS ou localhost) — sur un accès LAN en HTTP pur,
+// le fallback sans lock s'applique et c'est la grâce serveur (60 s) qui
+// neutralise la course. Sans navigator.locks (vieux navigateurs), fallback =
+// exécution directe (comportement historique).
+const TOKEN_REFRESH_LOCK = 'hub-token-refresh'
+
+// Décoder et valider le token (synchrone)
+function getInitialUser(token) {
+  if (!token) return null
+  const decoded = decodeToken(token)
+  if (decoded && decoded.exp) {
+    const now = Math.floor(Date.now() / 1000)
+    if (decoded.exp > now) return decoded
+  }
+  return null
+}
+
+export function AuthProvider({ children }) {
+  const appConfig = useConfig()
+  const [token, setToken] = useState(getInitialToken)
+  const [user, setUser] = useState(() => getInitialUser(token))
+  const [unreadMessages, setUnreadMessages] = useState([])
+  const [unreadCount, setUnreadCount] = useState(0)
+  const [activeMessages, setActiveMessages] = useState([])
+
+  // URL du Hub avec support du proxy HTTPS
+  const hubApiUrl = useMemo(() => 
+    getHubApiUrl(appConfig.hubApiUrl), 
+    [appConfig.hubApiUrl]
+  )
+
+  // Décoder et vérifier le token quand il change (après refresh par ex.)
+  useEffect(() => {
+    if (token) {
+      const decoded = decodeToken(token)
+      if (decoded && decoded.exp) {
+        const now = Math.floor(Date.now() / 1000)
+        if (decoded.exp > now) {
+          setUser(decoded)
+        } else {
+          // Token expiré
+          logout()
+        }
+      }
+    }
+  }, [token])
+
+  // Sync inter-onglets : quand un autre onglet de la même app met à jour le
+  // token dans localStorage (rotation sous verrou), adopter la nouvelle
+  // valeur. Sans ça, un onglet garde un JWT expiré « en mémoire » et retente
+  // un refresh avec un refresh token déjà consommé.
+  useEffect(() => {
+    const onStorage = (event) => {
+      if (event.key === config.storageKeys.accessToken && event.newValue && event.newValue !== token) {
+        console.log('🔁 Token mis à jour par un autre onglet — synchronisation')
+        setToken(event.newValue)
+      }
+    }
+    window.addEventListener('storage', onStorage)
+    return () => window.removeEventListener('storage', onStorage)
+  }, [token])
+
+  const login = useCallback(() => {
+    const callbackUrl = encodeURIComponent(window.location.origin + window.location.pathname)
+    const hubLoginUrl = `${appConfig.hubFrontendUrl}?callback=${callbackUrl}`
+    console.log('🔐 Redirection vers le Hub:', hubLoginUrl)
+    window.location.href = hubLoginUrl
+  }, [appConfig.hubFrontendUrl])
+
+  const logout = useCallback(() => {
+    localStorage.removeItem(config.storageKeys.accessToken)
+    localStorage.removeItem(config.storageKeys.refreshToken)
+    setToken(null)
+    setUser(null)
+    
+    // Rediriger vers le Hub pour déconnexion complète
+    const callbackUrl = encodeURIComponent(window.location.origin + window.location.pathname)
+    const hubLogoutUrl = `${appConfig.hubFrontendUrl}?action=logout&callback=${callbackUrl}`
+    console.log('🚪 Déconnexion via le Hub')
+    window.location.href = hubLogoutUrl
+  }, [appConfig.hubFrontendUrl])
+
+  // Référence pour éviter le rafraîchissement en double
+  const refreshingRef = useRef(false)
+
+  const refreshAccessToken = useCallback(async () => {
+    const readStoredRefresh = () => localStorage.getItem(config.storageKeys.refreshToken)
+    const initialRefresh = readStoredRefresh()
+    if (!initialRefresh) {
+      console.error('Pas de refresh token disponible')
+      return false
+    }
+
+    const runLocked = (fn) =>
+      navigator.locks?.request
+        ? navigator.locks.request(TOKEN_REFRESH_LOCK, fn)
+        : fn()
+
+    try {
+      return await runLocked(async () => {
+        if (refreshingRef.current) {
+          console.log('⏳ Rafraîchissement déjà en cours...')
+          return false
+        }
+
+        // Sous le lock : un autre onglet a-t-il déjà rotationné pendant
+        // notre attente ? (le refresh token stocké a changé)
+        const storedNow = readStoredRefresh()
+        const storedAccess = localStorage.getItem(config.storageKeys.accessToken)
+        if (storedNow && storedNow !== initialRefresh && storedAccess) {
+          console.log('🔁 Refresh déjà effectué par un autre onglet — adoption du token')
+          setToken(storedAccess)
+          return true
+        }
+
+        refreshingRef.current = true
+        try {
+          const response = await fetch(`${hubApiUrl}/api/auth/token/refresh`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ refresh_token: storedNow || initialRefresh })
+          })
+
+          if (response.ok) {
+            const data = await response.json()
+            localStorage.setItem(config.storageKeys.accessToken, data.access_token)
+            setToken(data.access_token)
+
+            if (data.refresh_token) {
+              localStorage.setItem(config.storageKeys.refreshToken, data.refresh_token)
+            }
+
+            console.log('✅ Token rafraîchi')
+            return true
+          }
+
+          // 401 : un autre onglet a peut-être réussi entre-temps → re-lecture
+          const retryRefresh = readStoredRefresh()
+          const retryAccess = localStorage.getItem(config.storageKeys.accessToken)
+          if (retryRefresh && retryRefresh !== (storedNow || initialRefresh) && retryAccess) {
+            console.log('🔁 401 mais un autre onglet a refresh — adoption du token')
+            setToken(retryAccess)
+            return true
+          }
+
+          console.error('❌ Échec rafraîchissement token')
+          logout()
+          return false
+        } finally {
+          refreshingRef.current = false
+        }
+      })
+    } catch (error) {
+      console.error('❌ Erreur rafraîchissement token:', error)
+      return false
+    }
+  }, [hubApiUrl, logout])
+
+  // Refresh proactif du token AVANT expiration (place APRES refreshAccessToken)
+  useEffect(() => {
+    if (!token) return
+
+    const decoded = decodeToken(token)
+    if (!decoded?.exp) return
+
+    const now = Math.floor(Date.now() / 1000)
+    const expiresIn = decoded.exp - now
+    if (expiresIn <= 0) return
+
+    const refreshBefore = Math.max(expiresIn - 120, 10) * 1000
+    console.log(`⏰ Refresh token programmé dans ${Math.round(refreshBefore / 1000)}s (exp dans ${expiresIn}s)`)
+
+    const timer = setTimeout(() => {
+      console.log('🔄 Refresh proactif du token...')
+      refreshAccessToken()
+    }, refreshBefore)
+
+    return () => clearTimeout(timer)
+  }, [token, refreshAccessToken])
+
+  // Écouter les événements SSE du Hub pour les changements de permissions
+  useEffect(() => {
+    if (!user || !hubApiUrl) return
+    
+    let eventSource = null
+    let reconnectTimeout = null
+    
+    const connectSSE = () => {
+      try {
+        // EventSource ne supporte pas les headers custom (Authorization).
+        // On passe le token JWT en query param (?token=) pour l'auth.
+        const sseUrl = `${hubApiUrl}/api/events/stream?token=${encodeURIComponent(token)}&app=${encodeURIComponent(config.appSlug)}`
+        console.log('🔌 Connexion SSE au Hub:', sseUrl.replace(token, '***'))
+        eventSource = new EventSource(sseUrl)
+        
+        eventSource.onopen = () => {
+          console.log('✅ SSE connecté - écoute des changements de permissions')
+        }
+        
+        eventSource.onmessage = async (event) => {
+          try {
+            const data = JSON.parse(event.data)
+            
+            // Ignorer les ping keep-alive
+            if (data.type === 'ping' || data.type === 'connected') return
+            
+            console.log('📡 SSE event:', data.type, data.data)
+            
+            // Changement de permissions de l'utilisateur courant
+            if (data.type === 'user_permissions_changed') {
+              if (data.data?.username === user.sub) {
+                console.log('🔄 Vos permissions ont changé, rafraîchissement du token...')
+                const refreshed = await refreshAccessToken()
+                if (refreshed) {
+                  console.log('✅ Permissions mises à jour')
+                }
+              }
+            }
+            
+            // Déconnexion forcée par l'admin
+            if (data.type === 'force_logout') {
+              if (data.data?.username === user.sub) {
+                console.log('Déconnexion forcée par l\'administrateur')
+                // Notification via MessageBanner (pas d'alert() bloquant),
+                // puis déconnexion après un court délai pour laisser le message lu.
+                setActiveMessages(prev => [{
+                  id: `local-force-logout-${Date.now()}`,
+                  title: 'Session révoquée',
+                  body: 'Votre session a été révoquée par un administrateur. Vous allez être déconnecté.',
+                  priority: 'urgent',
+                  created_at: new Date().toISOString(),
+                }, ...prev])
+                setTimeout(() => logout(), 2000)
+              }
+            }
+            
+            // Nouvelle application ajoutée/approuvée - rafraîchir pour obtenir les nouveaux accès
+            if (data.type === 'apps_updated') {
+              if (data.data?.action === 'approved' || data.data?.action === 'created') {
+                console.log('🔄 Nouvelle application disponible, rafraîchissement du token...')
+                await refreshAccessToken()
+              }
+            }
+
+            // Message utilisateur reçu via SSE
+            if (data.type === 'user_message') {
+              console.log('📩 Nouveau message:', data.data?.title)
+              setUnreadMessages(prev => [data.data, ...prev])
+              setUnreadCount(prev => prev + 1)
+              setActiveMessages(prev => [data.data, ...prev])
+            }
+            
+          } catch (e) {
+            console.warn('SSE: erreur parsing message', e)
+          }
+        }
+        
+        eventSource.onerror = () => {
+          console.warn('⚠️ SSE déconnecté, reconnexion dans 10s...')
+          eventSource?.close()
+          reconnectTimeout = setTimeout(connectSSE, 10000)
+        }
+        
+      } catch (e) {
+        console.warn('SSE: impossible de créer la connexion', e)
+      }
+    }
+    
+    connectSSE()
+    
+    return () => {
+      if (reconnectTimeout) clearTimeout(reconnectTimeout)
+      if (eventSource) {
+        eventSource.close()
+        console.log('🔌 SSE déconnecté')
+      }
+    }
+  }, [user, token, hubApiUrl, refreshAccessToken, logout])
+
+  // Charger les messages non-lus depuis le Hub au login
+  useEffect(() => {
+    if (!user || !hubApiUrl || !token) return
+
+    const loadMessages = async () => {
+      try {
+        // Charger le compteur non-lus
+        const countRes = await fetch(`${hubApiUrl}/api/messages/me/unread-count`, {
+          headers: { 'Authorization': `Bearer ${token}` }
+        })
+        if (countRes.ok) {
+          const countData = await countRes.json()
+          setUnreadCount(countData.count || 0)
+        }
+
+        // Charger les messages
+        const msgRes = await fetch(`${hubApiUrl}/api/messages/me`, {
+          headers: { 'Authorization': `Bearer ${token}` }
+        })
+        if (msgRes.ok) {
+          const msgData = await msgRes.json()
+          setUnreadMessages(msgData || [])
+          // Peupler le bandeau avec les messages non-lus
+          setActiveMessages((msgData || []).filter(m => !m.is_read))
+        }
+      } catch (e) {
+        console.warn('Messages: impossible de charger les messages', e)
+      }
+    }
+
+    loadMessages()
+  }, [user, hubApiUrl, token])
+
+  // Marquer un message comme lu
+  const markMessageRead = useCallback(async (messageId) => {
+    try {
+      const res = await fetch(`${hubApiUrl}/api/messages/${messageId}/read`, {
+        method: 'POST',
+        headers: { 'Authorization': `Bearer ${token}` }
+      })
+      if (res.ok) {
+        setUnreadMessages(prev => prev.map(m =>
+          m.id === messageId ? { ...m, is_read: true } : m
+        ))
+        setUnreadCount(prev => Math.max(0, prev - 1))
+      }
+    } catch (e) {
+      console.warn('Messages: erreur marquage lu', e)
+    }
+  }, [hubApiUrl, token])
+
+  // Marquer tous les messages comme lus
+  const markAllMessagesRead = useCallback(async () => {
+    try {
+      const res = await fetch(`${hubApiUrl}/api/messages/read-all`, {
+        method: 'POST',
+        headers: { 'Authorization': `Bearer ${token}` }
+      })
+      if (res.ok) {
+        setUnreadMessages(prev => prev.map(m => ({ ...m, is_read: true })))
+        setUnreadCount(0)
+      }
+    } catch (e) {
+      console.warn('Messages: erreur marquage tous lus', e)
+    }
+  }, [hubApiUrl, token])
+
+  // Fermer un message du bandeau (le retire du bandeau + marque lu)
+  const dismissMessage = useCallback(async (messageId) => {
+    setActiveMessages(prev => prev.filter(m => m.id !== messageId))
+    await markMessageRead(messageId)
+  }, [markMessageRead])
+
+  // Fermer tous les messages du bandeau
+  const dismissAllMessages = useCallback(async () => {
+    setActiveMessages([])
+    await markAllMessagesRead()
+  }, [markAllMessagesRead])
+
+  // Fetch authentifié avec gestion automatique du refresh
+  const authFetch = useCallback(async (url, options = {}) => {
+    const fullUrl = url.startsWith('http') ? url : `${appConfig.apiUrl}${url}`
+    
+    if (token) {
+      options.headers = {
+        ...options.headers,
+        'Authorization': `Bearer ${token}`
+      }
+    }
+
+    let response = await fetch(fullUrl, options)
+
+    // Si 401, tenter de rafraîchir le token
+    if (response.status === 401 && token) {
+      const refreshed = await refreshAccessToken()
+      if (refreshed) {
+        const newToken = localStorage.getItem(config.storageKeys.accessToken)
+        options.headers['Authorization'] = `Bearer ${newToken}`
+        response = await fetch(fullUrl, options)
+      }
+    }
+
+    return response
+  }, [appConfig.apiUrl, token, refreshAccessToken])
+
+  // Récupérer le rôle de l'utilisateur pour l'app courante
+  const getAppRole = useCallback(() => {
+    if (!user || !user.apps) return null
+    return user.apps[appConfig.appSlug] || null
+  }, [user, appConfig.appSlug])
+
+  // Vérifier si l'utilisateur a au moins le rôle spécifié
+  const hasMinRole = useCallback((minRole) => {
+    const roleHierarchy = { viewer: 1, user: 2, manager: 3, admin: 4 }
+    const userRole = getAppRole()
+    
+    if (!userRole) return false
+    
+    return (roleHierarchy[userRole] || 0) >= (roleHierarchy[minRole] || 0)
+  }, [user, getAppRole])
+
+  // Force le rafraîchissement du token (utile après modification des droits)
+  const forceRefreshToken = useCallback(async () => {
+    console.log('🔄 Rafraîchissement forcé du token...')
+    return await refreshAccessToken()
+  }, [refreshAccessToken])
+
+  const value = {
+    user,
+    token,
+    isAuthenticated: !!user,
+    login,
+    logout,
+    authFetch,
+    getAppRole,
+    hasMinRole,
+    refreshAccessToken: forceRefreshToken,
+    // Messages
+    unreadMessages,
+    unreadCount,
+    markMessageRead,
+    markAllMessagesRead,
+    // Bandeau messages actifs
+    activeMessages,
+    dismissMessage,
+    dismissAllMessages,
+  }
+
+  return (
+    <AuthContext.Provider value={value}>
+      {children}
+    </AuthContext.Provider>
+  )
+}
+
+export function useAuth() {
+  const context = useContext(AuthContext)
+  if (!context) {
+    throw new Error('useAuth must be used within an AuthProvider')
+  }
+  return context
+}
