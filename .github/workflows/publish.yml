@@ -1,0 +1,37 @@
+name: publish
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: write
+  packages: write
+jobs:
+  ghcr:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build & push socle-api
+        run: |
+          V=${GITHUB_REF_NAME#v}
+          docker build -f images/api/Dockerfile --build-arg SOCLE_VERSION=$V \
+            -t ghcr.io/${{ github.repository_owner }}/socle-api:$V -t ghcr.io/${{ github.repository_owner }}/socle-api:latest .
+          docker push ghcr.io/${{ github.repository_owner }}/socle-api:$V
+          docker push ghcr.io/${{ github.repository_owner }}/socle-api:latest
+      - name: Build & push socle-web
+        run: |
+          V=${GITHUB_REF_NAME#v}
+          docker build -f images/web/Dockerfile --build-arg SOCLE_VERSION=$V \
+            -t ghcr.io/${{ github.repository_owner }}/socle-web:$V images/web/
+          docker push ghcr.io/${{ github.repository_owner }}/socle-web:$V
+      - name: Attacher la wheel à la release
+        run: |
+          pip wheel backend/ --no-deps -w dist/
+          gh release upload "$GITHUB_REF_NAME" dist/*.whl --clobber || \
+            gh release create "$GITHUB_REF_NAME" dist/*.whl --notes "Socle $GITHUB_REF_NAME"
+        env:
+          GH_TOKEN: ${{ github.token }}

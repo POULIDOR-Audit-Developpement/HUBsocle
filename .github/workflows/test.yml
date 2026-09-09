@@ -1,0 +1,28 @@
+name: test
+on:
+  pull_request:
+  push:
+    branches: [main]
+jobs:
+  pytest:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install -e backend[dev]
+      - run: cd backend && python -m pytest -q
+  images:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -f images/api/Dockerfile --build-arg SOCLE_VERSION=$(cat VERSION) -t socle-api:ci .
+      - run: docker build -f images/web/Dockerfile --build-arg SOCLE_VERSION=$(cat VERSION) -t socle-web:ci images/web/
+  version-sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          V=$(cat VERSION)
+          grep -q "\"version\": \"$V\"" frontend/package.json || { echo "package.json frontend != VERSION ($V)"; exit 1; }
