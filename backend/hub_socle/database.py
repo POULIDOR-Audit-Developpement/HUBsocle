@@ -81,6 +81,12 @@ def _strip_sql_comments(sql_block: str) -> str:
     return '\n'.join(lines).strip()
 
 
+def _migrations_dirs() -> list[Path]:
+    """Dossiers de migrations : socle (package) puis app (/app/migrations)."""
+    dirs = [Path(__file__).parent / "migrations", Path("/app/migrations")]
+    return [d for d in dirs if d.is_dir()]
+
+
 async def apply_migrations():
     """
     Applique automatiquement les migrations SQL depuis le dossier migrations/.
@@ -90,17 +96,13 @@ async def apply_migrations():
     Chaque statement est isolé via SAVEPOINT pour éviter qu'un échec
     (ex: colonne déjà existante) n'avorte toute la transaction PostgreSQL.
     """
-    migrations_dir = Path("/app/migrations")
-    if not migrations_dir.exists():
-        # Mode local (hors Docker)
-        migrations_dir = Path(__file__).parent / "migrations"
-
-    if not migrations_dir.exists():
-        logger.info("ℹ️ Pas de dossier migrations/ — aucune migration à appliquer")
+    dirs = _migrations_dirs()
+    if not dirs:
+        logger.info("ℹ️ Pas de dossier migrations — aucune migration à appliquer")
         return
 
-    # Lister et trier les fichiers de migration
-    migration_files = sorted(migrations_dir.glob("*.sql"))
+    # Lister et trier les fichiers de migration (socle 090+ et app 001-0xx coexistent)
+    migration_files = sorted({f for d in dirs for f in d.glob("*.sql")}, key=lambda p: p.name)
     if not migration_files:
         return
 

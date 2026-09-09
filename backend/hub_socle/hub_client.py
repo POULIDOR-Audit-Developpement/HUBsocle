@@ -147,7 +147,7 @@ class HubClient:
     async def close(self) -> None:
         """Ferme le client HTTP partagé. À appeler au shutdown de l'application."""
         if self._http_client and not self._http_client.is_closed:
-            await self._http_client.close()
+            await self._http_client.aclose()
             self._http_client = None
     
     @property

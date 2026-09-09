@@ -37,3 +37,7 @@ include = ["hub_socle*"]
 
 [tool.setuptools.package-data]
 hub_socle = ["migrations/*.sql", "entrypoint.sh"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+testpaths = ["tests"]
