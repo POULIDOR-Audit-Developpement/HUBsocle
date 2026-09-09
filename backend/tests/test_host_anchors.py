@@ -12,12 +12,43 @@ Note hôte de dev : ces tests supposent qu'aucun des fichiers /app/VERSION,
 (cas normal hors conteneur) — sinon les candidats Docker masqueraient le CWD,
 ce qui est exactement le comportement voulu en conteneur.
 """
+import ast
 import inspect
 from pathlib import Path
 
 from hub_socle import cert_sync, hub_client
 from hub_socle.config import get_app_version
 from hub_socle.routes import docs
+
+
+def _code_src(func) -> str:
+    """Source du corps de func, docstring retirée.
+
+    Les docstrings citent souvent les littéraux (``/app/VERSION``, ``/app/ssl``...)
+    sans que leur position reflète l'ordre réel du code : sans ce retrait, un
+    garde-fou d'ordre passerait même si l'ordre du code était inversé ou si le
+    candidat Docker avait disparu.
+    """
+    src = inspect.getsource(func)
+    first = ast.parse(src).body[0].body[0]
+    if (
+        isinstance(first, ast.Expr)
+        and isinstance(first.value, ast.Constant)
+        and isinstance(first.value.value, str)
+    ):
+        lines = src.splitlines(keepends=True)
+        del lines[first.lineno - 1 : first.end_lineno]
+        return "".join(lines)
+    return src
+
+
+def _assert_ordered_before(src: str, first: str, second: str, label: str) -> None:
+    """Dans le code (docstring exclue), `first` doit exister et précéder `second`."""
+    assert first in src, f"{label} : marqueur absent du code : {first!r}"
+    assert second in src, f"{label} : marqueur absent du code : {second!r}"
+    assert src.index(first) < src.index(second), (
+        f"{label} : {first!r} doit apparaître avant {second!r} dans le code"
+    )
 
 
 def test_app_version_from_cwd(tmp_path, monkeypatch):
@@ -70,18 +101,15 @@ def test_docker_candidates_still_first():
     """Invariance Docker : chaque résolveur garde son candidat /app/... et le
     place AVANT le candidat CWD (sinon un CWD hôte changerait le comportement
     en conteneur)."""
-    src_version = inspect.getsource(get_app_version)
-    assert "/app/VERSION" in src_version
-    assert src_version.index("/app/VERSION") < src_version.index("Path.cwd()")
+    src_version = _code_src(get_app_version)
+    _assert_ordered_before(src_version, '"/app/VERSION"', "Path.cwd()", "get_app_version")
 
-    src_depends = inspect.getsource(hub_client._find_depends_file)
+    src_depends = _code_src(hub_client._find_depends_file)
     assert hub_client.DEPENDS_DOCKER_FILE == Path("/app/depends.yaml")
-    assert src_depends.index("DEPENDS_DOCKER_FILE") < src_depends.index("Path.cwd()")
+    _assert_ordered_before(src_depends, "DEPENDS_DOCKER_FILE", "Path.cwd()", "_find_depends_file")
 
-    src_changelog = inspect.getsource(docs.get_changelog_path)
-    assert "/app/CHANGELOG.md" in src_changelog
-    assert src_changelog.index("/app/CHANGELOG.md") < src_changelog.index("Path.cwd()")
+    src_changelog = _code_src(docs.get_changelog_path)
+    _assert_ordered_before(src_changelog, '"/app/CHANGELOG.md"', "Path.cwd()", "get_changelog_path")
 
-    src_ssl = inspect.getsource(cert_sync._get_ssl_dir)
-    assert "/app/ssl" in src_ssl
-    assert src_ssl.index("/app/ssl") < src_ssl.index("Path.cwd()")
+    src_ssl = _code_src(cert_sync._get_ssl_dir)
+    _assert_ordered_before(src_ssl, '"/app/ssl"', "Path.cwd()", "_get_ssl_dir")
