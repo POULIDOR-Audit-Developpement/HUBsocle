@@ -26,12 +26,9 @@ def test_write_if_changed_writes_and_reports(tmp_path):
     assert changed2 is False
 
 
-def test_ssl_dir_default_is_project_root_ssl(monkeypatch):
-    """Sans SSL_DIR : <racine projet>/ssl (le ssl/ monté à la racine du dépôt)."""
-    monkeypatch.delenv("SSL_DIR", raising=False)
-    import hub_socle.cert_sync as cert_sync
-    expected = Path(cert_sync.__file__).resolve().parent.parent / "ssl"
-    assert _get_ssl_dir() == expected
+# test_ssl_dir_default_is_project_root_ssl supprimé : tautologique (il
+# réaffirmait la formule du résolveur). Remplacé par les tests comportementaux
+# de tests/test_host_anchors.py (ssl/ dans le CWD + recours ancre package).
 
 
 def test_ssl_dir_env_override(monkeypatch):

@@ -50,15 +50,22 @@ DISCOVERED_SERVICES_CACHE_TTL = 60
 REGISTER_LOCK_FILE = str(_storage_dir / ".hub_register.lock")
 # Fichier de credentials partagé entre workers
 CREDENTIALS_FILE = str(_storage_dir / ".hub_credentials")
-# depends.yaml : cherché dans backend/ (copié dans l'image sous /app) puis,
-# à défaut, à la racine du projet (visible uniquement sur l'hôte).
+# depends.yaml : en conteneur il est copié sous /app ; sur l'hôte il est
+# cherché dans le CWD (racine du dépôt app ou socle) puis via les ancres
+# package (backend/hub_socle/ puis backend/, layout historique).
+DEPENDS_DOCKER_FILE = Path("/app/depends.yaml")
 DEPENDS_BACKEND_FILE = Path(__file__).resolve().parent / "depends.yaml"
 DEPENDS_ROOT_FILE = Path(__file__).resolve().parent.parent / "depends.yaml"
 
 
 def _find_depends_file() -> Optional[Path]:
-    """Retourne le premier depends.yaml existant (backend/ puis racine), sinon None."""
-    for candidate in (DEPENDS_BACKEND_FILE, DEPENDS_ROOT_FILE):
+    """Retourne le premier depends.yaml existant (Docker, CWD hôte, ancres), sinon None."""
+    for candidate in (
+        DEPENDS_DOCKER_FILE,
+        Path.cwd() / "depends.yaml",
+        DEPENDS_BACKEND_FILE,
+        DEPENDS_ROOT_FILE,
+    ):
         if candidate.is_file():
             return candidate
     return None

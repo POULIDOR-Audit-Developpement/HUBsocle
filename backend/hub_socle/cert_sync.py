@@ -32,12 +32,19 @@ SYNC_INTERVAL_SECONDS = 6 * 3600
 def _get_ssl_dir() -> Path:
     """Répertoire ssl/ où réécrire les certificats.
 
-    - En conteneur : SSL_DIR=/app/ssl (volume ./ssl:/app/ssl, docker-compose.yml).
-    - Sur l'hôte (défaut) : <racine projet>/ssl, soit parent.parent de backend/.
+    - En conteneur : SSL_DIR=/app/ssl (volume ./ssl:/app/ssl, docker-compose.yml) ;
+      /app/ssl reste le candidat explicite si la variable manque.
+    - Sur l'hôte : ssl/ dans le CWD (racine du dépôt), à défaut ancres package.
     """
     env_dir = os.environ.get("SSL_DIR")
     if env_dir:
         return Path(env_dir)
+    docker_dir = Path("/app/ssl")
+    if docker_dir.is_dir():
+        return docker_dir
+    cwd_dir = Path.cwd() / "ssl"
+    if cwd_dir.is_dir():
+        return cwd_dir
     return Path(__file__).resolve().parent.parent / "ssl"
 
 

@@ -19,8 +19,13 @@ def get_changelog_path() -> Path:
     docker_path = Path("/app/CHANGELOG.md")
     if docker_path.exists():
         return docker_path
-    
-    # Chemin local (développement)
+
+    # Chemin local (développement) : racine du CWD (dépôt app ou socle)
+    cwd_path = Path.cwd() / "CHANGELOG.md"
+    if cwd_path.exists():
+        return cwd_path
+
+    # Ancres package (dernier recours, layout historique)
     local_path = Path(__file__).parent.parent.parent / "CHANGELOG.md"
     if local_path.exists():
         return local_path

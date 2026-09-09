@@ -11,11 +11,16 @@ from typing import Optional
 
 
 def get_app_version() -> str:
-    """Lit la version depuis le fichier VERSION à la racine du projet."""
+    """Lit la version depuis le fichier VERSION à la racine du projet.
+
+    Ordre : /app/VERSION (Docker), VERSION dans le CWD (host dev : racine du
+    dépôt), puis ancres package en dernier recours.
+    """
     possible_paths = [
+        Path("/app/VERSION"),
+        Path.cwd() / "VERSION",
         Path(__file__).parent.parent / "VERSION",
         Path(__file__).parent / "VERSION",
-        Path("/app/VERSION"),
     ]
     for path in possible_paths:
         if path.exists():
