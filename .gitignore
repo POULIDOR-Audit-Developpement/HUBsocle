@@ -1,0 +1,12 @@
+__pycache__/
+*.pyc
+*.egg-info/
+dist/
+build/
+node_modules/
+.pytest_cache/
+.coverage
+htmlcov/
+.env
+postgres_data/
+uploads_data/

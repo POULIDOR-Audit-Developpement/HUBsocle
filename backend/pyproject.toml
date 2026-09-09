@@ -1,0 +1,39 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "hub-socle"
+dynamic = ["version"]
+description = "Socle applicatif POULIDOR : auth Hub, outbox, M2M, backup, factory FastAPI"
+requires-python = ">=3.11"
+dependencies = [
+    "fastapi",
+    "uvicorn",
+    "sqlalchemy[asyncio]",
+    "asyncpg",
+    "psycopg2-binary",
+    "pydantic",
+    "pydantic-settings",
+    "httpx",
+    "PyJWT",
+    "cryptography",
+    "python-multipart",
+    "aiosqlite",
+    "python-dotenv",
+    "aiofiles",
+    "mcp",
+    "pyyaml",
+]
+
+[project.optional-dependencies]
+dev = ["pytest", "pytest-asyncio", "pytest-cov"]
+
+[tool.setuptools.dynamic]
+version = { attr = "hub_socle.__version__" }
+
+[tool.setuptools.packages.find]
+include = ["hub_socle*"]
+
+[tool.setuptools.package-data]
+hub_socle = ["migrations/*.sql", "entrypoint.sh"]
