@@ -11,3 +11,4 @@ Format Keep a Changelog, versioning SemVer. VERSION = source de vérité.
 - Paquet frontend `@poulidor/hub-socle`.
 - Images de base `poulidor/socle-api`, `poulidor/socle-web`.
 - Pipeline offline-first : `hubctl socle build` / `hubctl socle status`.
+- Compatibilité : HUB_base >= 3.50.3 (testé).

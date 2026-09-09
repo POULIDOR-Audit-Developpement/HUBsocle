@@ -10,4 +10,5 @@ htmlcov/
 .env
 postgres_data/
 uploads_data/
+backend/storage/
 .venv/

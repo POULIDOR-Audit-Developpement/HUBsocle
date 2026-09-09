@@ -8,26 +8,37 @@ dynamic = ["version"]
 description = "Socle applicatif POULIDOR : auth Hub, outbox, M2M, backup, factory FastAPI"
 requires-python = ">=3.11"
 dependencies = [
-    "fastapi",
-    "uvicorn[standard]",
-    "sqlalchemy[asyncio]",
-    "asyncpg",
+    # Bornes alignées sur HUBapp_TEMPLATE_base/backend/requirements.txt (2.21.x).
+    "fastapi>=0.109.0,<1.0",
+    "uvicorn[standard]>=0.27.0,<1.0",
+    "sqlalchemy[asyncio]>=2.0.25,<3.0",
+    "asyncpg>=0.29.0,<1.0",
+    # psycopg2-binary : absent du template et non installé en env de dev
+    # (driver async = asyncpg) — laissé non borné faute de version de référence.
     "psycopg2-binary",
-    "pydantic",
-    "pydantic-settings",
-    "httpx",
-    "PyJWT[crypto]",
-    "cryptography",
-    "python-multipart",
-    "aiosqlite",
-    "python-dotenv",
-    "aiofiles",
-    "mcp",
-    "pyyaml",
+    "pydantic>=2.5.0,<3.0",
+    "pydantic-settings>=2.1.0,<3.0",
+    "httpx>=0.26.0,<1.0",
+    "PyJWT[crypto]>=2.8.0,<3.0",
+    # cryptography : template <44.0 mais env de dev (suite verte 171/171) en 49.0.0
+    # → borne haute étendue pour couvrir l'installé, plancher template conservé.
+    "cryptography>=42.0.0,<50.0",
+    "python-multipart>=0.0.6,<1.0",
+    "aiosqlite>=0.19.0,<1.0",
+    "python-dotenv>=1.0.0,<2.0",
+    "aiofiles>=23.2.0,<25.0",
+    "mcp>=1.0.0,<2.0",
+    "pyyaml>=6.0,<7.0",
 ]
 
 [project.optional-dependencies]
-dev = ["pytest", "pytest-asyncio", "pytest-cov"]
+# pytest-asyncio : plancher abaissé à la version installée (0.21.2, suite verte) ;
+# le template exige >=0.23.0 — écart volontaire pour ne pas casser l'env.
+dev = [
+    "pytest>=7.4.0,<9.0",
+    "pytest-asyncio>=0.21.2,<1.0",
+    "pytest-cov>=4.1.0,<6.0",
+]
 
 [tool.setuptools.dynamic]
 version = { attr = "hub_socle.__version__" }
