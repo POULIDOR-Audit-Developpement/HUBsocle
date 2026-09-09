@@ -3,6 +3,18 @@
 Toutes les évolutions du socle applicatif POULIDOR.
 Format Keep a Changelog, versioning SemVer. VERSION = source de vérité.
 
+## [2.22.4] - 10 septembre 2026
+
+### ⚡ register_settings_extra public — enregistrement avant l'import des routes
+
+- **Ajouté** : `hub_socle.register_settings_extra({...})` public et ré-entrant :
+  l'app enregistre ses champs Settings **avant d'importer ses modules métier**
+  qui capturent `settings = get_settings()` au niveau module (sinon l'instance
+  capturée manque les champs — AttributeError à l'exécution, constaté sur le
+  pilote en atelier).
+- **Modifié** : `create_app(settings_extra=...)` réutilise ce mécanisme unique
+  (idempotent) — comportement des appelants existants inchangé. 179 tests.
+
 ## [2.22.3] - 9 septembre 2026
 
 ### ⚡ Ticket C2 — settings_extra lit l'env et le .env
