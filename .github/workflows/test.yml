@@ -26,3 +26,4 @@ jobs:
       - run: |
           V=$(cat VERSION)
           grep -q "\"version\": \"$V\"" frontend/package.json || { echo "package.json frontend != VERSION ($V)"; exit 1; }
+      - run: python3 scripts/sync_version.py --check

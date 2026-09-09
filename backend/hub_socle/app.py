@@ -1,7 +1,6 @@
 """Factory create_app — cœur du socle."""
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
-from pathlib import Path
 from typing import Any, Awaitable, Callable, Optional, Sequence
 
 from fastapi import APIRouter, FastAPI
@@ -23,12 +22,7 @@ from hub_socle.routes.preferences import router as preferences_router
 from hub_socle.routes.m2m import router as m2m_router
 from hub_socle.routes.test_data import router as test_data_router
 
-SOCLE_VERSION = (Path(__file__).parent.parent.parent / "VERSION")
-try:
-    SOCLE_VERSION = SOCLE_VERSION.read_text().strip()
-except OSError:
-    from importlib.metadata import version as _pkg_version
-    SOCLE_VERSION = _pkg_version("hub-socle")
+from hub_socle.__version import __version__ as SOCLE_VERSION
 
 import asyncio
 import logging
