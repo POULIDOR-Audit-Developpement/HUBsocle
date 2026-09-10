@@ -1,0 +1,199 @@
+# RÉFÉRENCE — App fine sur socle (pattern INITIALISE v2)
+
+> Document de référence vivant : le pattern validé en production par l'app pilote
+> **exemple-app** et durci par le **canari `canary-socle`** (socle 2.22.5,
+> commit `bdb44d9`, 2026-09-10). Toute nouvelle app fine doit respecter ce pattern.
+> Le générateur `INITIALISE.py` (racine HUBsocle) produit une app conforme clé en main.
+
+**Sources de vérité** (ne jamais modifier, uniquement lire/copier) :
+- `APPS/exemple-app` — app pilote socle-native en production
+- `HUBapp_TEMPLATE_base` — infra copiable (Makefile, scripts, ACTIONS, hub_mcp, docs, .opencode, nginx…)
+- `HUBsocle/backend/tests/test_create_app.py` — pattern de tests hermétiques
+
+---
+
+## 1. Arborescence d'une app fine
+
+```
+mon-app/
+├── VERSION                      # 0.1.0 au scaffold
+├── CHANGELOG.md                 # header + [0.1.0] - date / ⚡ Création
+├── .env.example                 # identité (APP_SLUG/NAME/DESCRIPTION), ports, subnet,
+│                                # APP_SOCLE_VERSION, champs métier (ex ITEMS_MAX_NAME_LENGTH)
+├── docker-compose.yml           # durci (cf. §5) — additional_contexts socle, volumes slug-based
+├── Dockerfile.backend           # FROM poulidor/socle-api:${SOCLE_VERSION} + COPY backend/ + VERSION
+├── Dockerfile.frontend          # COPY --from=socle /frontend /socle/frontend AVANT npm install
+├── nginx.conf / nginx-ssl.conf / MAJ.sh / Makefile / opencode.json
+├── .dockerignore / .gitignore   # + ligne `socle` (symlink dev)
+├── INITIALISE.{sh,py,bat}       # hérités du template
+├── scripts/                     # update_env.py, bump_version.py, generate-ssl.sh…
+├── ACTIONS/{LINUX,PYTHON,WINDOWS}/
+├── hub_mcp/  docs/  .github/instructions/  .opencode/
+├── ssl/.gitkeep                 # OBLIGATOIRE sinon Docker crée ssl/ en root:root (bind mount)
+├── socle -> ../../HUBsocle      # symlink dev (os.path.relpath, gitignore)
+├── backend/                     # MINCE — aucune copie du socle
+│   ├── main.py                  # register_settings_extra AVANT imports de routes + create_app
+│   ├── models.py                # Base = hub_socle.models_core.Base (même registry que database.Base)
+│   ├── schemas.py               # Pydantic v2 (from_attributes)
+│   ├── routes/{__init__,items}.py
+│   ├── migrations/001_create_items.sql   # table app_items (PAS "items", cf. §2)
+│   ├── entrypoint.sh / pytest.ini   # verbatim template
+│   └── tests/{conftest.py, test_items.py}
+└── frontend/                    # MINCE
+    ├── package.json             # "@poulidor/hub-socle": "file:../socle/frontend"
+    ├── vite.config.js           # preserveSymlinks: true, proxy /api + /hub
+    ├── index.html               # 3 liens /design-system/current (HUBCSS)
+    ├── docker-entrypoint.sh     # verbatim template
+    ├── public/design-system/current/   # copié du template (HUBCSS)
+    └── src/{main.jsx, App.jsx, styles/index.css}
+```
+
+**Règle** : le backend ne contient AUCUN module socle (config/database/hub_auth…) —
+tout vient de l'image `poulidor/socle-api`. Le frontend ne copie aucun composant
+socle — tout vient du paquet npm `@poulidor/hub-socle`.
+
+## 2. Ordre d'init backend (socle ≥ 2.22.4 — ticket C2)
+
+`backend/main.py` :
+
+```python
+from hub_socle import create_app, register_settings_extra
+
+# Enregistrer les champs Settings métier AVANT d'importer les routes
+# (elles capturent settings = get_settings() au niveau module).
+register_settings_extra({
+    "ITEMS_MAX_NAME_LENGTH": (int, 120),
+})
+
+from routes.items import router as items_router  # noqa: E402
+
+app = create_app(routers=[items_router])
+```
+
+**Pourquoi cet ordre** : un module de route qui fait `settings = get_settings()`
+au niveau module fige l'objet Settings au premier import. Si le champ métier
+n'est pas encore enregistré, la capture est « stale » → `AttributeError` au
+runtime. `register_settings_extra` (API publique depuis 2.22.4) doit donc être
+appelé **avant** tout import de routes. Les tests `test_create_app.py::
+test_register_settings_extra_before_module_capture` et
+`test_stale_capture_fixed_by_early_registration` verrouillent ce contrat.
+
+**Item démo du socle** : `create_app` monte toujours le CRUD démo
+`hub_socle.routes.items` (table `items`, Integer pk, title/is_public) — avant
+les routers métier. Une app qui définit son propre `/api/items` doit : nommer
+sa table autrement (`app_items`) et retirer les routes démo après
+`create_app` :
+
+```python
+app = create_app(routers=[items_router])
+
+# Retirer le CRUD démo du socle (monté avant les routers métier).
+app.router.routes[:] = [
+    route for route in app.router.routes
+    if getattr(getattr(route, "endpoint", None), "__module__", "")
+    != "hub_socle.routes.items"
+]
+```
+
+## 3. Commits explicites en fin de handler d'écriture (socle ≥ 2.22.5)
+
+Le teardown de la dépendance `get_db` (FastAPI ≥ 0.106) s'exécute **après**
+l'envoi de la réponse : son commit intervient trop tard pour un client qui
+enchaîne écriture → lecture (observé en prod HFT 1.4.0 : POST 201 → PUT
+immédiat → 404).
+
+**Règle** : `await db.commit()` en **dernière instruction** de chaque handler
+d'écriture (le teardown reste en filet). Test obligatoire dans chaque app :
+le **test 2-sessions** (cf. §7) qui prouve la visibilité immédiate.
+
+## 4. Herméticité des tests
+
+`backend/tests/conftest.py` — l'env est positionné **AVANT tout import**
+(settings évalués au 1er import), par **écrasement** (jamais `setdefault`,
+sinon un env atelier — ex. `APP_SLUG=exemple-app-ws` — fuirait dans les tests) :
+
+```python
+import os, tempfile
+os.environ["UPLOADS_DIR"] = tempfile.mkdtemp(prefix="app_uploads_")  # AVANT les imports
+os.environ["APP_SLUG"] = "mon-app"          # écrasé, jamais setdefault
+os.environ["ENABLE_DEMO_ENDPOINTS"] = "false"
+os.environ["HUB_HOST"] = os.environ["HUB_INTERNAL_HOST"] = "127.0.0.1"
+os.environ["HUB_API_PORT"] = os.environ["POSTGRES_PORT"] = "1"
+os.environ["POSTGRES_HOST"] = "127.0.0.1"
+
+import models                                # enregistre les modèles métier sur Base
+from hub_socle.database import Base, get_db
+```
+
+- Client HTTP : `app.router.lifespan_context(app)` exécute le **vrai** lifespan
+  ASGI (httpx `ASGITransport` ne l'exécute pas) — pattern `test_create_app.py`.
+- Auth mockée : `patch("hub_socle.auth.hub_auth")` avec `decode_token` MagicMock.
+- Le lifespan socle est conçu pour tourner en mode dégradé sans Hub ni DB
+  (hosts hors-ligne 127.0.0.1:1).
+
+## 5. Distribution front (file: + additional_contexts)
+
+1. `package.json` : `"@poulidor/hub-socle": "file:../socle/frontend"`.
+2. `vite.config.js` : **`resolve.preserveSymlinks: true`** — sans ça, les peer
+   deps du socle (react, lucide-react, @tanstack/react-query) ne se résolvent
+   pas depuis les node_modules de l'app hôte (build cassé : 2 react).
+3. `Dockerfile.frontend` : `COPY --from=socle /frontend /socle/frontend`
+   **AVANT** `npm install` (réifie la dep file: au build Docker).
+4. `docker-compose.yml` (service frontend) :
+   ```yaml
+   additional_contexts:
+     socle: ../../HUBsocle   # chemin CALCULÉ relatif au target (os.path.relpath), jamais deviné
+   ```
+5. Arbre providers (`main.jsx`) : `ErrorBoundary > ConfigProvider >
+   AuthProvider > QueryClientProvider` — tout importé de `@poulidor/hub-socle`
+   (index.js exporte ErrorBoundary/LoginPrompt/MessageBanner/queryClient…).
+6. Design : liens `/design-system/current/*` (HUBCSS) dans `index.html`.
+   Pas de tailwind dans l'app générée — les composants socle restent stylés
+   via HUBCSS uniquement.
+
+## 6. Docker compose durci
+
+- **Volumes** : `name: ${APP_SLUG}-postgres-data` / `${APP_SLUG}-uploads-data`
+  (slug-based, jamais de nom de dossier implicite).
+- **Build api** : `SOCLE_VERSION=${APP_SOCLE_VERSION:?}` (échoue si .env régressé) ;
+  `Dockerfile.backend` = `FROM poulidor/socle-api:${SOCLE_VERSION}` + `COPY backend/ /app/` + `COPY VERSION /app/VERSION`.
+- **Réseau** : `subnet: ${APP_SUBNET:?}` épinglé (pool 10.50.0.0/16) — le pool
+  Docker par défaut est saturé et retombe sur 192.168.16.0/20 (conflit VPN).
+- **Durcissement audit #21** : `no-new-privileges`, `cap_drop: ALL`
+  (`NET_BIND_SERVICE` seulement pour nginx, caps fichiers pour postgres).
+- **Piège ssl/** : monter `./ssl:/app/ssl` sans `ssl/.gitkeep` → Docker crée le
+  dossier en `root:root` avant le premier commit. Toujours créer `ssl/.gitkeep`.
+- **`.env` AVANT compose** : les `:?` exigent un `.env` complet — `python3
+  scripts/update_env.py` (depuis `.env.example`) AVANT `docker compose config/build`.
+
+## 7. Jeu de tests minimal d'une app fine (7 tests, miroir canari)
+
+1. `test_health_exposes_socle_version` — health 200, `socle_version` littéral.
+2. `test_create_item_visible_by_independent_session` — **2-sessions** : handler
+   appelé directement avec session A (SQLite **fichier** tmp — jamais `:memory:`,
+   `StaticPool` partagerait une connexion et masquerait la course), lecture
+   immédiate par session B indépendante → écriture visible (preuve du commit
+   explicite, miroir `test_commit_visibility.py` HFT).
+3. `test_create_item_via_api_201` — POST 201 + visible en liste.
+4. `test_list_items_filtered_by_owner` — cloisonnement owner == token sub.
+5. `test_create_item_name_too_long_422` — garde `ITEMS_MAX_NAME_LENGTH` lue
+   via `get_settings()` → 422, message contient la limite.
+6. `test_get_unknown_item_404` — 404 propre « Item introuvable ».
+7. `test_delete_item_then_404` — DELETE 200 puis GET 404.
+
+## 8. Pièges connus (payés une fois, ne pas repayer)
+
+| Piège | Symptôme | Parade |
+|---|---|---|
+| **Item démo du socle** (`hub_socle.models_core.Item`, table `items`, router `/api/items` monté AVANT les routers métier) | `InvalidRequestError: Table 'items' is already defined` au 1er import ; sinon CRUD métier masqué par le démo | modèle métier sur table `app_items` + retrait explicite des routes démo dans `main.py` (filtre `endpoint.__module__`) |
+| `register_settings_extra` après import routes | `AttributeError` sur champ métier | ordre d'init §2 |
+| Pas de commit explicite | écriture invisible juste après la réponse (404 en cascade) | §3 + test 2-sessions |
+| `preserveSymlinks` absent | build vite cassé (doublon react) | §5.2 |
+| `COPY --from=socle` après npm install | dep `file:../socle/frontend` introuvable au build | §5.3 |
+| `additional_contexts` relatif codé en dur | build cassé si l'app n'est pas dans `POULIDOR/APPS/` | calculer `os.path.relpath` |
+| Volumes sans `name:` slug-based | collisions de volumes entre apps | §6 |
+| `ssl/` sans `.gitkeep` | dossier root:root créé par Docker | §6 |
+| `.env` créé après compose | `:?` en erreur | `update_env.py` d'abord |
+| SQLite `:memory:` dans le test 2-sessions | la course n'est jamais détectée | fichier tmp (§7.2) |
+| conftest avec `setdefault` | fuite d'env atelier dans les tests | écrasement (§4) |
+| Endpoint approve Hub | `POST /api/apps/{slug}/approve` **exige** `{"approve": true}` ; assignments via clé `assignments` | cf. HUB_base |
