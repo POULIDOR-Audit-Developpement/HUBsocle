@@ -681,25 +681,30 @@ ReactDOM.createRoot(document.getElementById('root')).render(
 )
 """
 
-FRONTEND_APP_JSX = """import { useEffect, useState } from 'react'
-import { useAuth, useConfig } from '@poulidor/hub-socle'
+FRONTEND_APP_JSX = """import { useState } from 'react'
+import { useAuth, useConfig, useApiQuery, useApiMutation } from '@poulidor/hub-socle'
 import { LoginPrompt } from '@poulidor/hub-socle'
 import { MessageBanner } from '@poulidor/hub-socle'
 
 function App() {
   const config = useConfig()
   const { isAuthenticated } = useAuth()
-  const [items, setItems] = useState([])
   const [name, setName] = useState('')
-  const [error, setError] = useState(null)
 
-  useEffect(() => {
-    if (!isAuthenticated) return
-    fetch('/api/items')
-      .then((r) => (r.ok ? r.json() : Promise.reject(new Error(`Erreur ${r.status}`))))
-      .then(setItems)
-      .catch((e) => setError(e.message))
-  }, [isAuthenticated])
+  // Lecture authentifiée : Bearer injecté automatiquement, no-op si non connecté
+  // (auth: true → requête désactivée sans token), refresh auto sur 401.
+  const itemsQuery = useApiQuery({ queryKey: ['items'], endpoint: '/api/items', auth: true })
+  const items = itemsQuery.data || []
+
+  // Mutations authentifiées (Bearer auto) + invalidation du cache ['items'].
+  const addItem = useApiMutation({ endpoint: '/api/items', method: 'POST', invalidateKeys: [['items']] })
+  const removeItem = useApiMutation({
+    endpoint: ({ id }) => `/api/items/${id}`,
+    method: 'DELETE',
+    invalidateKeys: [['items']],
+  })
+
+  const error = itemsQuery.error?.message || addItem.error?.message || removeItem.error?.message
 
   if (!config.loaded) {
     return (
@@ -709,26 +714,9 @@ function App() {
     )
   }
 
-  const addItem = async (e) => {
+  const submitAdd = (e) => {
     e.preventDefault()
-    setError(null)
-    const r = await fetch('/api/items', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ name }),
-    })
-    if (!r.ok) {
-      const body = await r.json().catch(() => ({}))
-      setError(typeof body.detail === 'string' ? body.detail : `Erreur ${r.status}`)
-      return
-    }
-    setItems([await r.json(), ...items])
-    setName('')
-  }
-
-  const removeItem = async (id) => {
-    const r = await fetch(`/api/items/${id}`, { method: 'DELETE' })
-    if (r.ok) setItems(items.filter((i) => i.id !== id))
+    addItem.mutate({ name }, { onSuccess: () => setName('') })
   }
 
   return (
@@ -739,21 +727,22 @@ function App() {
       ) : (
         <>
           <h1>__NAME__</h1>
-          <form onSubmit={addItem} style={{ display: 'flex', gap: 8, margin: '16px 0' }}>
+          <form onSubmit={submitAdd} style={{ display: 'flex', gap: 8, margin: '16px 0' }}>
             <input
               value={name}
               onChange={(e) => setName(e.target.value)}
               placeholder="Nouvel item"
               style={{ flex: 1, padding: 8 }}
             />
-            <button type="submit">Ajouter</button>
+            <button type="submit" disabled={addItem.isPending}>Ajouter</button>
           </form>
           {error && <p role="alert">{error}</p>}
+          {itemsQuery.isLoading && <p>Chargement...</p>}
           <ul style={{ listStyle: 'none', padding: 0 }}>
             {items.map((i) => (
               <li key={i.id} style={{ display: 'flex', justifyContent: 'space-between', padding: 8, borderBottom: '1px solid #e2e8f0' }}>
                 <span>{i.name}</span>
-                <button onClick={() => removeItem(i.id)}>Supprimer</button>
+                <button onClick={() => removeItem.mutate({ id: i.id })}>Supprimer</button>
               </li>
             ))}
           </ul>
