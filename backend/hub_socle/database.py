@@ -40,7 +40,20 @@ async_session_maker = async_sessionmaker(
 async def get_db() -> AsyncGenerator[AsyncSession, None]:
     """
     Dépendance FastAPI pour obtenir une session de base de données.
-    
+
+    Sémantique commit :
+    - FastAPI (≥ 0.106) exécute le teardown de cette dépendance APRÈS l'envoi
+      de la réponse : le teardown commite après l'envoi de la réponse — les
+      handlers d'écriture (POST/PUT/DELETE qui mutent via db) doivent donc
+      commiter explicitement AVANT de répondre (`await db.commit()` en
+      dernière instruction, point de commit unique qui préserve l'atomicité
+      des handlers multi-écritures) pour que les clients automatisés
+      enchaînant écriture → lecture voient leurs écritures dès le retour du
+      handler (observé en prod : POST 201 → PUT immédiat → 404, ligne pas
+      encore commitée).
+    - Le commit du teardown est conservé en filet de sécurité : un second
+      commit sans changement en attente est un no-op.
+
     Usage:
         @app.get("/items")
         async def get_items(db: AsyncSession = Depends(get_db)):

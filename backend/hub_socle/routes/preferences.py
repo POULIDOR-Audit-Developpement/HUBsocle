@@ -34,7 +34,10 @@ async def get_preferences(
         db.add(prefs)
         await db.flush()
         await db.refresh(prefs)
-    
+        # Commit explicite : le lazy-create doit être visible immédiatement
+        # (le teardown de get_db commite après l'envoi de la réponse)
+        await db.commit()
+
     return UserPreferenceResponse.model_validate(prefs)
 
 
@@ -61,5 +64,9 @@ async def update_preferences(
     
     await db.flush()
     await db.refresh(prefs)
-    
+    # Commit explicite en fin de handler d'écriture : visible immédiatement
+    # par les clients qui enchaînent écriture → lecture (le teardown de
+    # get_db commite après l'envoi de la réponse)
+    await db.commit()
+
     return UserPreferenceResponse.model_validate(prefs)

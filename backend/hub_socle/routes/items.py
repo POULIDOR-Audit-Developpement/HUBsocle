@@ -87,7 +87,11 @@ async def create_item(
     db.add(item)
     await db.flush()
     await db.refresh(item)
-    
+    # Commit explicite en fin de handler d'écriture : visible immédiatement
+    # par les clients qui enchaînent écriture → lecture (le teardown de
+    # get_db commite après l'envoi de la réponse)
+    await db.commit()
+
     return ItemResponse.model_validate(item)
 
 
@@ -143,7 +147,11 @@ async def update_item(
     
     await db.flush()
     await db.refresh(item)
-    
+    # Commit explicite en fin de handler d'écriture : visible immédiatement
+    # par les clients qui enchaînent écriture → lecture (le teardown de
+    # get_db commite après l'envoi de la réponse)
+    await db.commit()
+
     return ItemResponse.model_validate(item)
 
 
@@ -169,5 +177,9 @@ async def delete_item(
         raise HTTPException(status_code=403, detail="Seul le propriétaire peut supprimer")
     
     await db.delete(item)
-    
+    # Commit explicite en fin de handler d'écriture : visible immédiatement
+    # par les clients qui enchaînent écriture → lecture (le teardown de
+    # get_db commite après l'envoi de la réponse)
+    await db.commit()
+
     return MessageResponse(message="Item supprimé", detail=f"Item #{item_id} supprimé avec succès")

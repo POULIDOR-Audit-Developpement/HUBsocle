@@ -66,7 +66,11 @@ async def create_test_data(
     db.add(test_data)
     await db.flush()
     await db.refresh(test_data)
-    
+    # Commit explicite en fin de handler d'écriture : visible immédiatement
+    # par les clients qui enchaînent écriture → lecture (le teardown de
+    # get_db commite après l'envoi de la réponse)
+    await db.commit()
+
     return TestDataResponse.model_validate(test_data)
 
 
@@ -97,7 +101,11 @@ async def update_test_data(
     
     await db.flush()
     await db.refresh(test_data)
-    
+    # Commit explicite en fin de handler d'écriture : visible immédiatement
+    # par les clients qui enchaînent écriture → lecture (le teardown de
+    # get_db commite après l'envoi de la réponse)
+    await db.commit()
+
     return TestDataResponse.model_validate(test_data)
 
 
@@ -118,7 +126,11 @@ async def delete_test_data(
         raise HTTPException(status_code=404, detail="Donnée non trouvée")
     
     await db.delete(test_data)
-    
+    # Commit explicite en fin de handler d'écriture : visible immédiatement
+    # par les clients qui enchaînent écriture → lecture (le teardown de
+    # get_db commite après l'envoi de la réponse)
+    await db.commit()
+
     return MessageResponse(message="Donnée supprimée", detail=f"Donnée #{data_id} supprimée avec succès")
 
 
@@ -165,7 +177,12 @@ async def seed_test_data(
         await db.flush()
         await db.refresh(test_data)
         created.append(test_data)
-    
+
+    # Commit explicite en fin de handler d'écriture : visible immédiatement
+    # par les clients qui enchaînent écriture → lecture (le teardown de
+    # get_db commite après l'envoi de la réponse)
+    await db.commit()
+
     return TestDataListResponse(
         items=[TestDataResponse.model_validate(item) for item in created],
         total=len(created)
