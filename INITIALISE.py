@@ -24,9 +24,11 @@ socle 2.22.5) — cf. docs/REFERENCE-APP-FINE.md :
     uniquement interrogé localement si --subnet est absent).
 
 Usage :
-  python3 INITIALISE.py --name "Mon App" --slug mon-app --description "Desc" \
+  python3 INITIALISE.py --name "Mon App" --slug mon-app [--description "Desc"] \
       [--target DIR] [--template-root DIR] [--api-port P] [--frontend-port P] \
       [--subnet 10.50.N.0/24] [--no-symlink]
+
+--description est optionnel (défaut : le nom).
 """
 import argparse
 import datetime as _dt
@@ -1233,16 +1235,56 @@ def fr_date(today: "object") -> str:
     return f"{today.day} {MONTHS_FR[today.month - 1]} {today.year}"
 
 
-def find_free_port(start: int, end: int) -> int | None:
-    """Premier port libre de [start, end] (bind socket 127.0.0.1 — local uniquement)."""
-    for port in range(start, end + 1):
+def _bindable(port: int) -> bool:
+    """True si le port peut être bindé sur 127.0.0.1 (socket éphémère)."""
+    try:
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-            try:
-                s.bind(("127.0.0.1", port))
-            except OSError:
-                continue
-        return port
+            s.bind(("127.0.0.1", port))
+        return True
+    except OSError:
+        return False
+
+
+def find_free_port(start: int, end: int, block: int = 1,
+                   taken: set[int] | None = None) -> int | None:
+    """Premier port libre de [start, end] (bind socket 127.0.0.1 — local uniquement).
+
+    `block` : nombre de ports consécutifs requis libres. Le frontend réserve
+    P ET P+1 (port HTTPS = FRONTEND_PORT + 1, requis par docker-compose.yml
+    mais bindé plus tard par l'app — un sweep qui ne regarderait que P
+    attribuerait à une app B le port HTTPS futur d'une app A).
+    `taken` : ports DÉCLARÉS par des apps existantes (APPS/*/.env, cf.
+    declared_app_ports) — exclus même s'ils sont libres au bind (une app
+    arrêtée ne bind pas ses ports mais les a réservés).
+
+    NB TOCTOU : course classique acceptée (un autre process peut binder
+    entre le sweep et le docker compose up) — la vérification finale reste
+    le bind réel du conteneur."""
+    taken = taken or set()
+    for port in range(start, end + 2 - block):
+        if any(p in taken for p in range(port, port + block)):
+            continue
+        if all(_bindable(p) for p in range(port, port + block)):
+            return port
     return None
+
+
+def declared_app_ports(apps_root: Path) -> set[int]:
+    """Ports déclarés dans les .env des apps existantes (APPS/*/.env) :
+    API_PORT, FRONTEND_PORT, FRONTEND_HTTPS_PORT. Une valeur vide ou absente
+    est ignorée. Ces ports sont réservés pour le sweep même s'ils sont
+    libres au bind socket (app arrêtée)."""
+    ports: set[int] = set()
+    if not apps_root.is_dir():
+        return ports
+    for env in sorted(apps_root.glob("*/.env")):
+        for line in env.read_text(encoding="utf-8", errors="replace").splitlines():
+            m = re.match(
+                r"^(API_PORT|FRONTEND_PORT|FRONTEND_HTTPS_PORT)=(\d+)\s*$",
+                line.strip())
+            if m:
+                ports.add(int(m.group(2)))
+    return ports
 
 
 def find_free_subnet() -> str:
@@ -1389,7 +1431,7 @@ def parse_args(argv=None):
     parser.add_argument("--slug", required=True,
                         help="Identifiant technique (minuscules, chiffres, tirets)")
     parser.add_argument("--description", default=None,
-                        help="Description courte (défaut : le nom)")
+                        help="Description courte (optionnel, défaut : le nom)")
     parser.add_argument("--target", default=None,
                         help="Répertoire cible (défaut : POULIDOR/APPS/<slug>)")
     parser.add_argument("--template-root", default=None,
@@ -1427,10 +1469,15 @@ def main(argv=None) -> None:
     target.parent.mkdir(parents=True, exist_ok=True)
 
     # --- ressources locales (aucun réseau) ---
-    api_port = args.api_port or find_free_port(*API_PORT_RANGE)
+    # Ports déclarés par les apps existantes (APPS/*/.env) : réservés même
+    # s'ils sont libres au bind socket (app arrêtée) — review Important 2.
+    declared = declared_app_ports(target.parent)
+    api_port = args.api_port or find_free_port(*API_PORT_RANGE, taken=declared)
     if not api_port:
         fail(f"Aucun port API libre dans {API_PORT_RANGE}", 2)
-    frontend_port = args.frontend_port or find_free_port(*FRONT_PORT_RANGE)
+    # block=2 : le frontend réserve P ET P+1 (son futur port HTTPS).
+    frontend_port = args.frontend_port or find_free_port(
+        *FRONT_PORT_RANGE, block=2, taken=declared)
     if not frontend_port:
         fail(f"Aucun port frontend libre dans {FRONT_PORT_RANGE}", 2)
     subnet = args.subnet or find_free_subnet()
@@ -1458,17 +1505,22 @@ def main(argv=None) -> None:
     # --- arborescence ---
     target.mkdir(parents=True)
     for rel, content in build_files(tokens).items():
+        if content is None:  # .gitignore : assemblé APRÈS copy_infra
+            continue
         path = target / rel
         path.parent.mkdir(parents=True, exist_ok=True)
-        if content is None:  # .gitignore : template + append
-            gitignore = target / ".gitignore"
-            base_content = gitignore.read_text(encoding="utf-8") if gitignore.is_file() else ""
-            gitignore.write_text(base_content + GITIGNORE_APPEND, encoding="utf-8")
-            continue
         path.write_text(content, encoding="utf-8")
 
     # --- infra du template (optionnelle, warnings) ---
     copy_infra(template_root, target, warnings)
+
+    # --- .gitignore final : contenu template (copié ci-dessus par
+    # copy_infra) + entrées app. L'assemblage DOIT se faire APRÈS
+    # copy_infra : sinon la copie infra écrase l'append et le symlink dev
+    # `socle` finit commité (review Critical 1).
+    gitignore = target / ".gitignore"
+    base = gitignore.read_text(encoding="utf-8") if gitignore.is_file() else ""
+    gitignore.write_text(base + GITIGNORE_APPEND, encoding="utf-8")
 
     # --- symlink dev socle (chemin CALCULÉ, jamais deviné) ---
     if not args.no_symlink:

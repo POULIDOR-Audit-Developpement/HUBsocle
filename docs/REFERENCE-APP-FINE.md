@@ -31,6 +31,9 @@ mon-app/
 ├── hub_mcp/  docs/  .github/instructions/  .opencode/
 ├── ssl/.gitkeep                 # OBLIGATOIRE sinon Docker crée ssl/ en root:root (bind mount)
 ├── socle -> ../../HUBsocle      # symlink dev (os.path.relpath, gitignore)
+│                                 #   NB : exemple pour une app dans APPS/ ;
+│                                 #   le chemin est calculé par l'outil
+│                                 #   (os.path.relpath), jamais en dur
 ├── backend/                     # MINCE — aucune copie du socle
 │   ├── main.py                  # register_settings_extra AVANT imports de routes + create_app
 │   ├── models.py                # Base = hub_socle.models_core.Base (même registry que database.Base)
