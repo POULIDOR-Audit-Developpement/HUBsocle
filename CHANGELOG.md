@@ -3,6 +3,25 @@
 Toutes les évolutions du socle applicatif POULIDOR.
 Format Keep a Changelog, versioning SemVer. VERSION = source de vérité.
 
+## [2.23.0] - 10 septembre 2026
+
+### ⚡ INITIALISE v2 — générateur d'apps fines (phase 3)
+
+- **Ajouté** : `HUBsocle/INITIALISE.py` — génère une app fine nouvelle en une
+  commande (pattern canari/pilote embarqué) : backend `create_app()` avec
+  `register_settings_extra` **avant** l'import des routes, CRUD d'exemple avec
+  **commits explicites**, migration 001, tests hermétiques (2-sessions),
+  frontend `@poulidor/hub-socle` (`file:` + `additional_contexts` calculé),
+  compose durci volumes slug-based, `.env`/`.env.example` identité +
+  `APP_SOCLE_VERSION`, git init + commit 0.1.0, next steps affichés.
+- **Ajouté** : auto-détection ports libres (réserve front+1 pour HTTPS, ports
+  déclarés des APPS/* exclus) et subnet libre ; `--template-root`,
+  `--target`, `--no-symlink`.
+- **Ajouté** : `docs/REFERENCE-APP-FINE.md` — documentation vivante du pattern
+  (référence INITIALISE v2).
+- **Corrigé** : assemblage `.gitignore` après copie infra (le symlink dev
+  `socle` n'est jamais commité).
+
 ## [2.22.5] - 10 septembre 2026
 
 ### ⚡ Ticket get_db — commit explicite en fin des handlers d'écriture
