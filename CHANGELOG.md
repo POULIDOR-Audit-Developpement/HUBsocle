@@ -3,6 +3,19 @@
 Toutes les évolutions du socle applicatif POULIDOR.
 Format Keep a Changelog, versioning SemVer. VERSION = source de vérité.
 
+## [2.23.1] - 10 septembre 2026
+
+### ⚡ INITIALISE v2 — 2 fixes attrapés par le test réel de génération
+
+- **Corrigé** : imports nommés pour ErrorBoundary/LoginPrompt/MessageBanner
+  dans le frontend généré — les imports par défaut cassaient `npm run build`
+  (`index.js` exporte en named).
+- **Corrigé** : retrait des routes démo AVANT `create_app` — le filtre
+  post-create était no-op sur fastapi ≥0.141 (`_IncludedRouter`) et masquait
+  le CRUD métier `/api/items` au runtime (le test réel de génération a
+  remplacé le smoke initial comme filet).
+- **Tests** : 188 + validation réelle régénérée.
+
 ## [2.23.0] - 10 septembre 2026
 
 ### ⚡ INITIALISE v2 — générateur d'apps fines (phase 3)
