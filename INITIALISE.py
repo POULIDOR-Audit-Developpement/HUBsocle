@@ -112,18 +112,19 @@ register_settings_extra({
     "ITEMS_MAX_NAME_LENGTH": (int, __ITEMS_MAX_NAME_LENGTH__),
 })
 
+# Le socle monte un CRUD démo /api/items (hub_socle.routes.items, table
+# "items" du registry) AVANT les routers métier — le premier enregistrement
+# gagne le matching. L'app définit le sien : on vide le router démo AVANT
+# create_app. Robuste toutes versions FastAPI (>= 0.141 représente les
+# include_router par des _IncludedRouter paresseux : filtrer
+# app.router.routes APRÈS create_app devient un no-op).
+from hub_socle.routes.items import router as _demo_items_router  # noqa: E402
+
+_demo_items_router.routes.clear()
+
 from routes.items import router as items_router  # noqa: E402
 
 app = create_app(routers=[items_router])
-
-# Le socle monte un CRUD démo /api/items (hub_socle.routes.items, table
-# "items" du registry) AVANT les routers métier — le premier enregistrement
-# gagne le matching. L'app définit le sien : on retire le démo.
-app.router.routes[:] = [
-    route for route in app.router.routes
-    if getattr(getattr(route, "endpoint", None), "__module__", "")
-    != "hub_socle.routes.items"
-]
 '''
 
 BACKEND_MODELS = '''"""

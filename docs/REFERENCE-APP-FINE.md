@@ -84,19 +84,25 @@ test_register_settings_extra_before_module_capture` et
 **Item démo du socle** : `create_app` monte toujours le CRUD démo
 `hub_socle.routes.items` (table `items`, Integer pk, title/is_public) — avant
 les routers métier. Une app qui définit son propre `/api/items` doit : nommer
-sa table autrement (`app_items`) et retirer les routes démo après
+sa table autrement (`app_items`) et vider le router démo **avant**
 `create_app` :
 
 ```python
-app = create_app(routers=[items_router])
+from hub_socle.routes.items import router as _demo_items_router
 
-# Retirer le CRUD démo du socle (monté avant les routers métier).
-app.router.routes[:] = [
-    route for route in app.router.routes
-    if getattr(getattr(route, "endpoint", None), "__module__", "")
-    != "hub_socle.routes.items"
-]
+# Vider le CRUD démo du socle AVANT create_app (include_router ne monte
+# alors plus rien) — robuste toutes versions FastAPI.
+_demo_items_router.routes.clear()
+
+app = create_app(routers=[items_router])
 ```
+
+> ⚠️ L'ancien pattern « filtre `app.router.routes[:]` APRÈS `create_app` »
+> (test `endpoint.__module__`) est un **no-op depuis fastapi 0.141 /
+> starlette 1.x** (image socle-api ≥ 2.23.0) : les `include_router` y sont
+> représentés par des objets `_IncludedRouter` paresseux sans attribut
+> `endpoint` — le démo restait monté et **masquait le CRUD métier** (contrat
+> `title` répondu à la place de `name`). Ne plus utiliser.
 
 ## 3. Commits explicites en fin de handler d'écriture (socle ≥ 2.22.5)
 
@@ -188,7 +194,7 @@ from hub_socle.database import Base, get_db
 
 | Piège | Symptôme | Parade |
 |---|---|---|
-| **Item démo du socle** (`hub_socle.models_core.Item`, table `items`, router `/api/items` monté AVANT les routers métier) | `InvalidRequestError: Table 'items' is already defined` au 1er import ; sinon CRUD métier masqué par le démo | modèle métier sur table `app_items` + retrait explicite des routes démo dans `main.py` (filtre `endpoint.__module__`) |
+| **Item démo du socle** (`hub_socle.models_core.Item`, table `items`, router `/api/items` monté AVANT les routers métier) | `InvalidRequestError: Table 'items' is already defined` au 1er import ; sinon CRUD métier masqué par le démo | modèle métier sur table `app_items` + router démo **vidé avant `create_app`** (`_demo_items_router.routes.clear()`) |
 | `register_settings_extra` après import routes | `AttributeError` sur champ métier | ordre d'init §2 |
 | Pas de commit explicite | écriture invisible juste après la réponse (404 en cascade) | §3 + test 2-sessions |
 | `preserveSymlinks` absent | build vite cassé (doublon react) | §5.2 |
