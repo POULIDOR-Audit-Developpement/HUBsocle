@@ -3,6 +3,23 @@
 Toutes les évolutions du socle applicatif POULIDOR.
 Format Keep a Changelog, versioning SemVer. VERSION = source de vérité.
 
+## [2.22.5] - 10 septembre 2026
+
+### ⚡ Ticket get_db — commit explicite en fin des handlers d'écriture
+
+- **Corrigé** : race de visibilité pour les clients automatisés — `get_db`
+  commite en teardown (après envoi de la réponse) ; un client enchaînant
+  écriture→lecture plus vite que le commit lisait l'état pré-commit (observé
+  en prod : session d'upload créée puis « inexistante » au chunk suivant).
+- **Modifié** : `await db.commit()` en fin de chaque handler mutateur du socle
+  (preferences PUT + lazy-create GET, items POST/PUT/DELETE, test_data) —
+  point de commit unique avant réponse, atomicité préservée.
+- **Documenté** : convention dans la docstring `get_db` (le teardown reste en
+  filet de sécurité, double commit no-op). Handlers sans mutation db injectée
+  vérifiés (backup commite dans restore, outbox service commite en interne).
+- **Tests** : visibilité 2-sessions indépendantes sur handlers réels (SQLite
+  fichier) — 182 tests.
+
 ## [2.22.4] - 10 septembre 2026
 
 ### ⚡ register_settings_extra public — enregistrement avant l'import des routes
