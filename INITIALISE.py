@@ -658,7 +658,7 @@ import { QueryClientProvider } from '@tanstack/react-query'
 import App from './App'
 // Tout le socle est importé du paquet @poulidor/hub-socle (index.js exporte
 // ErrorBoundary, ConfigProvider, AuthProvider, queryClient, LoginPrompt...).
-import ErrorBoundary from '@poulidor/hub-socle'
+import { ErrorBoundary } from '@poulidor/hub-socle'
 import { ConfigProvider } from '@poulidor/hub-socle'
 import { AuthProvider } from '@poulidor/hub-socle'
 import { queryClient } from '@poulidor/hub-socle'
@@ -682,8 +682,8 @@ ReactDOM.createRoot(document.getElementById('root')).render(
 
 FRONTEND_APP_JSX = """import { useEffect, useState } from 'react'
 import { useAuth, useConfig } from '@poulidor/hub-socle'
-import LoginPrompt from '@poulidor/hub-socle'
-import MessageBanner from '@poulidor/hub-socle'
+import { LoginPrompt } from '@poulidor/hub-socle'
+import { MessageBanner } from '@poulidor/hub-socle'
 
 function App() {
   const config = useConfig()
