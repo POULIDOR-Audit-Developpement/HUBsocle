@@ -1,4 +1,5 @@
 """Endpoints socle : santé, version, config, rôles, outbox admin."""
+import logging
 from datetime import datetime, timezone
 from typing import Any
 
@@ -13,6 +14,7 @@ from hub_socle.schemas_core import UserInfo
 
 router = APIRouter()
 settings = get_settings()
+logger = logging.getLogger(__name__)
 
 
 @router.get("/api/health", tags=["Public"])
@@ -52,10 +54,21 @@ async def health_check_detailed(request: Request):
         except Exception:
             pass
 
-    # Services découverts
+    # Services découverts — lecture LIVE (comme /api/m2m/discover) tant que
+    # l'app est enregistrée. Valeur figée au démarrage (app.state) utilisée
+    # uniquement en fallback si l'appel live échoue (Hub injoignable).
     discovered_services = []
-    if settings.IS_SHARED:
-        discovered_services = await hub_client.list_discovered_services()
+    discovered_count = 0
+    if hub_client.is_registered:
+        try:
+            discovered_services = await hub_client.list_discovered_services()
+            discovered_count = len(discovered_services)
+        except Exception as e:
+            discovered_count = getattr(request.app.state, "discovered_services_count", 0)
+            logger.warning(
+                f"⚠️ Découverte live impossible pour health/detailed, "
+                f"fallback state démarrage ({discovered_count}): {e}"
+            )
     services_cache_age = None
     if hub_client._discovered_services_fetched_at:
         services_cache_age = (now - hub_client._discovered_services_fetched_at).total_seconds()
@@ -82,7 +95,7 @@ async def health_check_detailed(request: Request):
             "api_url": settings.hub_api_url,
         },
         "services": {
-            "discovered_count": len(discovered_services),
+            "discovered_count": discovered_count,
             "cache_age_seconds": services_cache_age,
             "services": [
                 {"slug": s.slug, "status": s.status, "is_healthy": s.is_healthy}

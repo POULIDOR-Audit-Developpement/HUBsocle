@@ -704,7 +704,13 @@ function App() {
     invalidateKeys: [['items']],
   })
 
-  const error = itemsQuery.error?.message || addItem.error?.message || removeItem.error?.message
+  // Erreurs toujours affichables : detail (string OU tableau 422) / message / String
+  // (évite le rendu « [object Object] » quand detail est un objet de validation).
+  const formatError = (err) => {
+    if (!err) return null
+    return err.detail || err.message || String(err)
+  }
+  const error = formatError(itemsQuery.error) || formatError(addItem.error) || formatError(removeItem.error)
 
   if (!config.loaded) {
     return (

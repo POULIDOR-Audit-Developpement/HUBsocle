@@ -25,6 +25,17 @@ os.environ.setdefault("ENABLE_DEMO_ENDPOINTS", "true")
 # Slug cohérent pour toute la suite (settings évalués au 1er import).
 os.environ.setdefault("APP_SLUG", "test-socle")
 
+# Offline déterministe : les settings sont cachés au 1er import de hub_socle
+# (database.py lit get_settings() au niveau module, AVANT que les modules de
+# test n'aient posé leur env). Sans ces défauts, hub_host retombe sur l'IP
+# locale : les tests « register » parlaient alors au VRAI Hub du LAN.
+# Défaillances instantanées (port 1) = aucun appel réseau réel dans la suite.
+os.environ.setdefault("HUB_HOST", "127.0.0.1")
+os.environ.setdefault("HUB_INTERNAL_HOST", "127.0.0.1")
+os.environ.setdefault("HUB_API_PORT", "1")
+os.environ.setdefault("POSTGRES_HOST", "127.0.0.1")
+os.environ.setdefault("POSTGRES_PORT", "1")
+
 from hub_socle.database import Base, get_db
 from hub_socle.config import get_settings
 

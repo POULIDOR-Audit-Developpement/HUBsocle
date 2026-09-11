@@ -1,6 +1,7 @@
 import { useQuery } from '@tanstack/react-query'
 import { useConfig } from '../context/ConfigContext'
 import { useAuth } from '../context/AuthContext'
+import { formatApiError } from './apiError'
 
 /**
  * Hook wrapper autour de useQuery pour les appels API.
@@ -55,7 +56,7 @@ export function useApiQuery({ queryKey, endpoint, params, auth = false, ...query
 
       if (!response.ok) {
         const body = await response.json().catch(() => ({}))
-        throw new Error(body.detail || `Erreur ${response.status}`)
+        throw new Error(formatApiError(body.detail, `Erreur ${response.status}`))
       }
 
       return response.json()

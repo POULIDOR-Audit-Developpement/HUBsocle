@@ -1,6 +1,7 @@
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { useConfig } from '../context/ConfigContext'
 import { useAuth } from '../context/AuthContext'
+import { formatApiError } from './apiError'
 
 /**
  * Hook wrapper autour de useMutation pour les mutations API (POST/PUT/DELETE).
@@ -99,7 +100,7 @@ export function useApiMutation({
 
       if (!response.ok) {
         const errBody = await response.json().catch(() => ({}))
-        throw new Error(errBody.detail || `Erreur ${response.status}`)
+        throw new Error(formatApiError(errBody.detail, `Erreur ${response.status}`))
       }
 
       // Certaines réponses 204 n'ont pas de body
