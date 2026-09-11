@@ -3,6 +3,28 @@
 Toutes les évolutions du socle applicatif POULIDOR.
 Format Keep a Changelog, versioning SemVer. VERSION = source de vérité.
 
+## [2.23.2] - 10 septembre 2026
+
+### ⚡ Vague de fixes issue de la campagne de banc (24✅/0❌/4⚠️)
+
+- **Corrigé (AN-3)** : `IS_SHARED` est désormais propagé au Hub à CHAQUE register
+  réussi (y compris credentials en cache) via `_sync_state_to_hub()` —
+  précédemment le flag n'était envoyé qu'au premier enregistrement.
+- **Corrigé** : deadlock flock ré-entrant dans le cascade 403 de
+  `get_m2m_token` (register dans un register — event loop figée).
+- **Corrigé (AN-4)** : liste backups triée `created_at` desc, metadata relues
+  du data.json (created_by/checksum/includes_files cohérents), ZIP illisible
+  → dégradé au lieu de 500.
+- **Corrigé (AN-5)** : `/api/health/detailed` reflète le `discovered_count`
+  LIVE (plus la valeur figée au démarrage ; fallback sur le state + WARNING).
+- **Corrigé (AN-7)** : restore — les erreurs nested par table sont agrégées
+  et surfacées dans la réponse (log WARNING + `errors_detail`), sémantique
+  200/continue conservée.
+- **Corrigé** : template INITIALISE v2 — erreurs front formatées
+  (`formatApiError`) au lieu de `[object Object]`.
+- **Tests** : conftest hermétique (la suite ne parle plus au vrai Hub du LAN)
+  — 191 tests.
+
 ## [2.23.1] - 10 septembre 2026
 
 ### ⚡ INITIALISE v2 — 2 fixes attrapés par le test réel de génération
