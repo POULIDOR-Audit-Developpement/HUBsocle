@@ -3,6 +3,28 @@
 Toutes les évolutions du socle applicatif POULIDOR.
 Format Keep a Changelog, versioning SemVer. VERSION = source de vérité.
 
+## [2.23.3] - 12 septembre 2026
+
+### ⚡ Corrigé : discovery hub_data en 500 sur les 3 endpoints
+
+- `/api/hub/data/tables`, `/columns` et `/values` utilisaient
+  `async with get_db()` — or `get_db()` est une **dépendance FastAPI**
+  (async generator `yield session`), pas un context manager async :
+  `TypeError: 'async_generator' object does not support the asynchronous
+  context manager protocol` → 500 systématique, après la garde admin
+  (les dépendances sont résolues avant le handler, d'où 500 et non 403).
+- **Corrigé** : session injectée via `db: AsyncSession = Depends(get_db)`
+  (pattern des autres routes : backup.py, items.py) et introspection via
+  `await conn.run_sync(...)` sur la Connection SQLAlchemy (le raw DBAPI
+  connection n'expose pas `run_sync`).
+- Détecté en conditions réelles par le socle-check du Hub (contrôle
+  discovery, v3.53.0) sur l'app `controle-socle`.
+- **Tests** : `backend/tests/test_hub_data.py` — 5 tests (tables, flux
+  complet tables→columns→values, garde 403 non-admin, 404 table inconnue,
+  400 identifiant SQL invalide) ; suite complète **196 passed**.
+
+---
+
 ## [2.23.2] - 10 septembre 2026
 
 ### ⚡ Vague de fixes issue de la campagne de banc (24✅/0❌/4⚠️)
