@@ -100,6 +100,17 @@ EXCLUDED_PATHS = {
     "/api/m2m/catalog",  # auto-référence
 }
 
+# Préfixes de routes techniques exclues du catalogue (match par segment complet :
+# "/api/admin" exclut "/api/admin/x" mais pas "/api/administrator").
+EXCLUDED_PREFIXES = ("/api/admin", "/api/dispatch/admin")
+
+
+def _path_excluded(path: str) -> bool:
+    if path in EXCLUDED_PATHS:
+        return True
+    return any(path == p or path.startswith(p.rstrip("/") + "/")
+               for p in EXCLUDED_PREFIXES)
+
 
 def _extract_request_body(op: dict) -> dict | None:
     rb = op.get("requestBody")
@@ -169,7 +180,7 @@ def build_app_catalog(
 
     endpoints = []
     for path, methods in resolved["paths"].items():
-        if path in EXCLUDED_PATHS:
+        if _path_excluded(path):
             continue
         for method, op in methods.items():
             if method not in HTTP_METHODS:

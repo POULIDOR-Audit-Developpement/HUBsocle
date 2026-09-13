@@ -169,6 +169,33 @@ class TestBuildAppCatalog:
         assert all("/docs" != e["path"] for e in catalog["endpoints"])
         assert all("/openapi.json" != e["path"] for e in catalog["endpoints"])
 
+    def test_excluded_prefixes_filter(self):
+        """Les routes sous un préfixe exclu disparaissent du catalogue (segment complet)."""
+        def _public():
+            return {"message": "ok"}
+
+        def _admin_thing():
+            return {"secret": True}
+
+        def _admin_nested():
+            return {"secret": True}
+
+        def _adminish():
+            return {"secret": True}
+
+        app = FastAPI()
+        app.add_api_route("/api/items", _public, methods=["GET"])
+        app.add_api_route("/api/admin/storage", _admin_thing, methods=["GET"])
+        app.add_api_route("/api/admin/storage/clear", _admin_nested, methods=["POST"])
+        app.add_api_route("/api/administrator", _adminish, methods=["GET"])  # pseudo-préfixe : NON exclu
+
+        catalog = build_app_catalog(app, slug="t", name="T")
+        paths = {e["path"] for e in catalog["endpoints"]}
+        assert "/api/items" in paths
+        assert "/api/admin/storage" not in paths
+        assert "/api/admin/storage/clear" not in paths
+        assert "/api/administrator" in paths  # pas de masquage par simple startswith
+
     def test_auth_levels_assigned(self):
         from fastapi import FastAPI
         from hub_socle.auth import require_role, require_service_account, get_current_user, TokenPayload
