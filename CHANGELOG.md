@@ -3,6 +3,24 @@
 Toutes les évolutions du socle applicatif POULIDOR.
 Format Keep a Changelog, versioning SemVer. VERSION = source de vérité.
 
+## [2.23.4] - 14 septembre 2026
+
+### ⚡ Corrigé : restore — colonnes jsonb/json rejetées par asyncpg
+
+- `_import_table_data` passait aux requêtes les dict/list reconstruits par
+  `_deserialize_value` (contenu JSON des colonnes jsonb) : asyncpg exige une
+  **chaîne JSON** pour ces types → DataError
+  « invalid input for query argument $N: {} » → ligne rejetée,
+  « importés: 0 » rapporté en succès par le restore.
+- **Corrigé** : nouvelle `_normalize_db_value()` (dict/list → `json.dumps`,
+  scalaires inchangés) branchée sur chaque valeur importée.
+- **Tests** : `backend/tests/test_backup_jsonb_values.py` — 7 tests
+  (dict/list/`{}` sérialisés, scalaires/datetimes/Decimal/bytes inchangés,
+  wiring `_import_table_data` vérifié par capture des params driver) ;
+  suite complète **203 passed**.
+- Détecté en conditions réelles par les tests de transfert des bancs
+  (2026-09-13) sur `exemple-app`, `exemple-app`, `exemple-app`.
+
 ## [2.23.3] - 12 septembre 2026
 
 ### ⚡ Corrigé : discovery hub_data en 500 sur les 3 endpoints
