@@ -3,6 +3,22 @@
 Toutes les évolutions du socle applicatif POULIDOR.
 Format Keep a Changelog, versioning SemVer. VERSION = source de vérité.
 
+## [2.25.0] - 13 septembre 2026
+
+### ⚡ Ajouté : catalogue M2M — exclusions par préfixes + description multipart
+
+- **`EXCLUDED_PREFIXES`** (module `m2m_catalog`) : les routes sous un préfixe
+  exclu (défaut : `/api/admin`, `/api/dispatch/admin`) sortent du catalogue
+  M2M — match par segment complet (`/api/admin/x` exclu, `/api/administrator`
+  préservé). `EXCLUDED_PATHS` reste en match exact (inchangé).
+- **`_extract_request_body` multipart** : les endpoints `multipart/form-data`
+  (upload de fichiers) sont désormais décrits dans le catalogue —
+  `content_type: "multipart/form-data"` + liste des `fields` (type `binary`
+  pour les fichiers). Forme de retour étendue avec le champ `fields`
+  (`None` pour JSON — inchangé fonctionnellement pour JSON).
+- Tests : exclusion par préfixe (pseudo-préfixe non masqué), multipart,
+  non-régression JSON.
+
 ## [2.24.0] - 13 septembre 2026
 
 ### ⚡ Ajouté : socle — hub_transfert opt-in + M2M binaire (miroir template)
