@@ -255,6 +255,21 @@ def _topological_table_order(table_names: list, fk_deps: dict) -> list:
     return ordered
 
 
+def _normalize_db_value(value: Any) -> Any:
+    """
+    Sérialise les valeurs composites pour le driver asyncpg.
+
+    asyncpg exige une chaîne JSON pour les colonnes jsonb/json : lui passer
+    un dict/list reconstruit par `_deserialize_value` déclenche DataError
+    (« invalid input for query argument $N: {} »). Les scalaires natifs
+    (str, int, float, bool, None, datetime, date, Decimal, bytes) passent
+    tels quels.
+    """
+    if isinstance(value, (dict, list)):
+        return json.dumps(value)
+    return value
+
+
 async def _import_table_data(
     db: AsyncSession, 
     table_name: str, 
@@ -288,7 +303,7 @@ async def _import_table_data(
     # échouer toutes les lignes suivantes en cascade.
     for row_idx, row_data in enumerate(data):
         # Désérialiser les valeurs
-        deserialized = {k: _deserialize_value(v) for k, v in row_data.items()}
+        deserialized = {k: _normalize_db_value(_deserialize_value(v)) for k, v in row_data.items()}
 
         # Filtrer les colonnes qui existent dans la table
         filtered_data = {k: v for k, v in deserialized.items() if k in existing_columns and _SAFE_IDENTIFIER_RE.match(k)}
