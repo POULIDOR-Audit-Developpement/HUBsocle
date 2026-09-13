@@ -116,11 +116,35 @@ def _extract_request_body(op: dict) -> dict | None:
     rb = op.get("requestBody")
     if not rb:
         return None
-    json_media = rb.get("content", {}).get("application/json", {})
+    content = rb.get("content", {})
+    if "application/json" in content:
+        return {
+            "required": rb.get("required", False),
+            "content_type": "application/json",
+            "schema": content["application/json"].get("schema"),
+            "fields": None,
+        }
+    if "multipart/form-data" in content:
+        schema = content["multipart/form-data"].get("schema") or {}
+        props = schema.get("properties") or {}
+        fields = [
+            {"name": name,
+             "type": "binary" if prop.get("format") == "binary" else "string"}
+            for name, prop in props.items()
+        ]
+        return {
+            "required": rb.get("required", False),
+            "content_type": "multipart/form-data",
+            "schema": schema,
+            "fields": fields,
+        }
+    # Autre media type : premier disponible, décrit tel quel.
+    media_type = next(iter(content), None)
     return {
         "required": rb.get("required", False),
-        "content_type": "application/json",
-        "schema": json_media.get("schema"),
+        "content_type": media_type,
+        "schema": content.get(media_type, {}).get("schema"),
+        "fields": None,
     }
 
 

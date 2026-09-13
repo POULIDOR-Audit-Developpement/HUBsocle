@@ -8,7 +8,9 @@ from httpx import AsyncClient
 from hub_socle.auth import (
     require_role, require_service_account, get_current_user, TokenPayload,
 )
-from hub_socle.m2m_catalog import deduce_auth_level, resolve_refs, build_app_catalog
+from hub_socle.m2m_catalog import (
+    deduce_auth_level, resolve_refs, build_app_catalog, _extract_request_body,
+)
 
 
 class TestDeduceAuthLevel:
@@ -135,6 +137,33 @@ class TestResolveRefs:
         # La référence circulaire (Node dans Node) est marquée, pas bouclée
         children_items = node["properties"]["children"]["items"]
         assert children_items.get("$ref_circular") == "Node"
+
+
+class TestExtractRequestBody:
+    """_extract_request_body décrit le body : JSON inchangé, multipart avec champs."""
+
+    def test_json_unchanged(self):
+        op = {"requestBody": {"required": True, "content": {
+            "application/json": {"schema": {"$ref": "#/components/schemas/Item"}}}}}
+        body = _extract_request_body(op)
+        assert body == {"required": True, "content_type": "application/json",
+                        "schema": {"$ref": "#/components/schemas/Item"}, "fields": None}
+
+    def test_multipart_describes_file_fields(self):
+        op = {"requestBody": {"required": True, "content": {
+            "multipart/form-data": {"schema": {
+                "type": "object",
+                "properties": {
+                    "file": {"type": "string", "format": "binary"},
+                    "filename": {"type": "string"},
+                },
+                "required": ["file"],
+            }}}}}
+        body = _extract_request_body(op)
+        assert body["content_type"] == "multipart/form-data"
+        assert body["required"] is True
+        assert {"name": "file", "type": "binary"} in body["fields"]
+        assert {"name": "filename", "type": "string"} in body["fields"]
 
 
 class TestBuildAppCatalog:
