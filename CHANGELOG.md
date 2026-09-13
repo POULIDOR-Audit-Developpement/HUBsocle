@@ -3,6 +3,19 @@
 Toutes les évolutions du socle applicatif POULIDOR.
 Format Keep a Changelog, versioning SemVer. VERSION = source de vérité.
 
+## [2.24.0] - 13 septembre 2026
+
+### ⚡ Ajouté : socle — hub_transfert opt-in + M2M binaire (miroir template)
+
+- **Module `hub_transfert` (opt-in)** : client du service partagé `exemple-app` —
+  `upload_file` (push flux + upload chunké au-dessus de 50 Mo), `download_file`
+  (streaming), `list_flux`, `transfer_status`, `wait_transfer`. Désactivé par
+  défaut (`HUB_TRANSFERT_ENABLED=false`), erreurs `HubTransfertError`/`HubTransfertDisabledError`.
+- **`call_discovered_service` : support binaire** — nouveaux paramètres keyword-only
+  `timeout` (défaut 30 s, inchangé) et `response_format` (`json`|`bytes`|`stream`,
+  défaut `json` = comportement antérieur). Outbox désactivée en modes binaires (JSON-only).
+- Tests : `backend/tests/test_hub_transfert.py`, `backend/tests/test_hub_client_binary.py`.
+
 ## [2.23.4] - 14 septembre 2026
 
 ### ⚡ Corrigé : restore — colonnes jsonb/json rejetées par asyncpg
