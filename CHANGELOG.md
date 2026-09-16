@@ -3,6 +3,17 @@
 Toutes les évolutions du socle applicatif POULIDOR.
 Format Keep a Changelog, versioning SemVer. VERSION = source de vérité.
 
+## [2.25.1] - 17 septembre 2026
+
+### ⚡ Documentation — refonte du README
+
+- **Réécrit** : le README (9 lignes) devient une porte d'entrée complète — socle backend
+  `hub-socle` (factory `create_app`, hub_client, outbox, hub_transfert), frontend
+  `@poulidor/hub-socle` (exports réels), images `poulidor/socle-api`/`socle-web`, place
+  dans le parc (Mermaid), build offline (`hubctl socle build`), drift `APP_SOCLE_VERSION`,
+  CI (`test.yml`, `publish.yml`), tests backend, versionnage.
+- Exemple d'import npm corrigé (entrée principale `@poulidor/hub-socle`, pas `/context`).
+
 ## [2.25.0] - 13 septembre 2026
 
 ### ⚡ Ajouté : catalogue M2M — exclusions par préfixes + description multipart
