@@ -53,6 +53,26 @@ def _apply_settings_overrides(settings_overrides: Optional[dict]) -> None:
         os.environ.setdefault(key, str(value))
 
 
+async def hub_time_sync_loop():
+    """Resynchronise périodiquement l'horloge de logging sur l'heure du Hub.
+
+    No-op tant que l'app n'est pas enregistrée ; en cas d'échec, le
+    dernier offset reste appliqué (fallback heure locale UTC au boot).
+    """
+    from hub_socle.config import get_settings as _gs
+    interval = max(30, _gs().HUB_TIME_SYNC_INTERVAL)
+    while True:
+        try:
+            await asyncio.sleep(interval)
+            if hub_client.is_registered:
+                await hub_client.sync_hub_time()
+        except asyncio.CancelledError:
+            logger.debug("🛑 Arrêt de la boucle de synchro heure Hub")
+            break
+        except Exception as e:
+            logger.debug(f"Erreur boucle synchro heure Hub: {e}")
+
+
 async def hub_reconnection_loop():
     """Reconnexion auto au Hub (porté du template main.py, inchangé)."""
     from hub_socle.config import get_settings as _gs
@@ -88,8 +108,18 @@ def create_app(
     settings_overrides: Optional[dict[str, Any]] = None,
     settings_extra: Optional[dict[str, tuple[type, Any]]] = None,
     services_overrides: Optional[dict[str, Any]] = None,
+    setup_logging: bool = True,
 ) -> FastAPI:
-    """Construit l'application FastAPI : socle + extensions métier."""
+    """Construit l'application FastAPI : socle + extensions métier.
+
+    setup_logging=True (défaut) configure le logging horodaté à l'heure
+    du Hub (format ISO 8601 UTC, niveau LOG_LEVEL) pour toute l'app.
+    Passer False si l'app consommatrice gère elle-même sa configuration
+    de logging (cf. hub_socle.logging_config.setup_logging).
+    """
+    if setup_logging:
+        from hub_socle.logging_config import setup_logging as _setup_logging
+        _setup_logging()
     _apply_settings_overrides(settings_overrides)
     register_settings_extra(settings_extra)
     from hub_socle import services as _services_registry
@@ -113,6 +143,10 @@ def create_app(
         registered = await hub_client.register()
         if not registered:
             logger.warning("⚠️ Enregistrement Hub impossible. Mode dégradé.")
+        else:
+            # Aligner l'horloge de logging sur l'heure du Hub (best-effort :
+            # en cas d'échec le fallback heure locale UTC reste appliqué)
+            await hub_client.sync_hub_time()
         await hub_auth.initialize()
         try:
             for hook in (migration_hooks or []):
@@ -144,13 +178,14 @@ def create_app(
         outbox_service.set_auth_provider(_outbox_auth_provider)
         outbox_service.start_worker()
         app.state.cert_sync_task = asyncio.create_task(cert_sync_loop())
+        app.state.hub_time_sync_task = asyncio.create_task(hub_time_sync_loop())
         if lifespan_extra is not None:
             async with lifespan_extra(app):
                 yield
         else:
             yield
         logger.info("🛑 Arrêt de l'application...")
-        for attr in ("hub_reconnect_task", "cert_sync_task"):
+        for attr in ("hub_reconnect_task", "cert_sync_task", "hub_time_sync_task"):
             t = getattr(app.state, attr, None)
             if t and not t.done():
                 t.cancel()

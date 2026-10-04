@@ -3,6 +3,28 @@
 Toutes les évolutions du socle applicatif POULIDOR.
 Format Keep a Changelog, versioning SemVer. VERSION = source de vérité.
 
+## [2.25.2] - 4 octobre 2026
+
+### ⚡ Logging horodaté à l'heure du Hub dans le socle
+
+- **`hub_socle/logging_config.py`** (nouveau) : `setup_logging()` (root +
+  loggers uvicorn, format parc `2026-10-04T12:34:56.789Z | LEVEL | logger |
+  message`, ISO 8601 UTC règle n°10), `HubClock` (offset heure hub − heure
+  locale, `apply_epoch_ms` au point médian, fallback UTC local),
+  `HubTimeFormatter`. Niveau via `LOG_LEVEL` (défaut INFO). Idempotent.
+- **`hub_client.sync_hub_time()`** : synchro `GET /api/system/time`
+  (`epoch_ms`, public) — INFO au premier succès, DEBUG ensuite, WARNING en
+  échec (offset conservé).
+- **`create_app(setup_logging=True)`** (nouveau paramètre) : configure le
+  logging horodaté pour toute l'app consommatrice ; opt-out explicite via
+  `setup_logging=False`. Sync immédiate en lifespan après register +
+  boucle de fond `hub_time_sync_loop` (`HUB_TIME_SYNC_INTERVAL`, défaut
+  300 s, tâche annulée au shutdown).
+- **`config.py`** : `HUB_TIME_SYNC_INTERVAL: int = 300`.
+- **Tests** : `tests/test_logging_config.py` (14 tests — clock, format,
+  setup, create_app défaut/opt-out, sync mockée). Suite complète :
+  246 passed.
+
 ## [2.25.1] - 17 septembre 2026
 
 ### ⚡ Documentation — refonte du README
