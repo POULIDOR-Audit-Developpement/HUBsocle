@@ -3,6 +3,66 @@
 Toutes les évolutions du socle applicatif POULIDOR.
 Format Keep a Changelog, versioning SemVer. VERSION = source de vérité.
 
+## [2.27.0] - 14 octobre 2026
+
+### ⚡ Setting BACKUP_INCLUDE_FILES — exclure les binaires du backup (apps stockage)
+
+- **Nouveau setting** `BACKUP_INCLUDE_FILES: bool = True` (Settings) :
+  `false` exclut les binaires du volume du backup ZIP — celui-ci ne
+  contient alors que la base (data.json : toutes les tables, dont
+  `uploaded_files` avec les **chemins**). Cible : les apps STOCKAGE de
+  fichiers (exemple-app, 26 Go admissibles) dont la donnée primaire
+  est le volume lui-même — l'inclure dans le ZIP est redondant et
+  inopérant. Défaut `True` inchangé : rétrocompatibilité totale des
+  autres apps (le restore d'une app embarque ses documents).
+- **Estimate aligné** : `files_size`/`files_count` à zéro quand exclus —
+  l'estimation reflète le contenu réel du backup.
+- **Restore** : aucune modification nécessaire — l'absence du dossier
+  `files/` dans le ZIP restaure 0 fichier sans erreur (comportement
+  existant vérifié).
+- **Tests** : +2 (exclusion avec chemins conservés dans data.json ;
+  défaut True inchangé) — suite complète **256 passed**.
+
+---
+
+## [2.26.0] - 14 octobre 2026
+
+### ⚡ Backport template : backup/restore en streaming disque + auto-réparation volumes root (opt-in)
+
+- **Backup ZIP en streaming disque** : fin du `io.BytesIO` (ZIP entier en
+  RAM, OOM au-delà de ~150 Mo de données) — data.json écrit sur DISQUE
+  table par table, lignes par batchs (`yield_per`, batch 1000) ; ZIP écrit
+  sur disque (data.json copié par chunks 1 Mo, binaires streamés par le
+  compresseur) ; stockage final par copie de chunks. **Format du backup
+  inchangé** (data.json `{metadata, data}`) — contrat préservé. Interface
+  `StorageManager` étendue de `resolve_path(relative_path)` et
+  `import_file(src_path, filename, owner, category)` — alignée sur le
+  template (gardes anti-traversée identiques à `read_file`).
+- **Restore en streaming** : l'upload est streamé vers un fichier
+  temporaire (chunks 8 Mo) et ZipFile lit depuis le disque — plus jamais
+  le ZIP entier en RAM. Nettoyage garanti via `finally`.
+- **Auto-réparation des volumes root (opt-in)** : gosu installé dans
+  socle-api ; l'entrypoint gère un démarrage root (répare le propriétaire
+  des volumes storage/uploads/data/certs → appuser, puis drop de
+  privilèges **fail-fast** : refuse de tourner en root si
+  SETUID/SETGID absents). **RÉTROCOMPATIBLE** : `USER appuser` conservé
+  par défaut — les apps existantes ne changent pas. Opt-in par app :
+  compose `user: "0"` + `cap_add: [CHOWN, SETUID, SETGID]` (pattern
+  template ; incident exemple-app 2026-08-22 — PermissionError volumes
+  root sans réparation possible en mode strict).
+- **Pin SQLAlchemy <2.1** : la borne large `<3.0` résout désormais vers
+  SA 2.1.x au build, qui casse le test outbox de concurrence (AsyncSession
+  partagée, 3 ids uniques/10). Épinglé `>=2.0.25,<2.1` jusqu'à
+  qualification SA 2.1 (drift constaté au build — cf. exemple-app
+  1.7.0, pin identique côté app).
+- **Tests** : +9 tests streaming (portage `test_backup_streaming.py` du
+  template), fixtures backup/restore complétées (`resolve_path` /
+  `import_file` réels adossés à un tmp dir) ; suite complète **254 passed**.
+- Motivation : exemple-app (26 Go cumulés admissibles — backup RAM →
+  OOM au prochain backup_all du coffre ; volumes root sans réparation).
+
+---
+
 ## [2.25.2] - 4 octobre 2026
 
 ### ⚡ Logging horodaté à l'heure du Hub dans le socle
