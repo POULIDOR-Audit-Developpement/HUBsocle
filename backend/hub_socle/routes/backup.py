@@ -18,11 +18,16 @@ import base64
 import re
 import zipfile
 import io
+import os
 import uuid
 import hashlib
+import shutil
+import tempfile
+import asyncio
 from datetime import datetime, date, timezone
 from typing import Any, Dict, List
 from decimal import Decimal
+from pathlib import Path
 from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Form
 from fastapi.responses import StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -444,6 +449,154 @@ async def estimate_backup(
 # CRÉATION DU BACKUP
 # ============================================================
 
+# ============================================================
+# BACKUP — streaming disque (RAM bornée)
+#
+# Backport du template HUBapp_TEMPLATE_base (2.25.0 → 2.27.1) :
+# l'ancienne implémentation construisait le ZIP entier en RAM
+# (io.BytesIO + writestr) → OOM au-delà de ~150 Mo de données.
+# Désormais : data.json écrit sur DISQUE table par table (batchs
+# de lignes via yield_per), ZIP écrit sur disque (binaires streamés
+# par le compresseur), stockage par copie de chunks. Format inchangé
+# (data.json : {metadata, data}) — contrat préservé avec les backups
+# existants.
+# ============================================================
+
+EXPORT_BATCH_SIZE = 1000
+
+
+async def _get_table_row_count(db: AsyncSession, table_name: str) -> int:
+    """Compte le nombre de lignes dans une table."""
+    result = await db.execute(text(f'SELECT COUNT(*) FROM "{table_name}"'))
+    return result.scalar() or 0
+
+
+async def _iter_table_rows(db: AsyncSession, table_name: str, batch_size: int = EXPORT_BATCH_SIZE):
+    """
+    Itère les lignes d'une table PAR BATCHS (streaming côté driver).
+
+    RAM bornée à `batch_size` lignes : yield_per active le streaming du
+    curseur (serveur sur asyncpg, client par lots sur aiosqlite) — jamais
+    `fetchall()` de la table entière.
+
+    Yields:
+        list[dict] : un batch de lignes sérialisées (_serialize_value)
+    """
+    columns_info = await _get_table_columns(db, table_name)
+    column_names = [c["name"] for c in columns_info]
+
+    # stream() + yield_per : curseur serveur (asyncpg) / lots client
+    # (aiosqlite) — la table n'est jamais fetchallée en RAM
+    result = await db.stream(
+        text(f'SELECT * FROM "{table_name}"'),
+        execution_options={"yield_per": batch_size},
+    )
+    async for partition in result.partitions():
+        batch = []
+        for row in partition:
+            row_dict = {}
+            for i, col_name in enumerate(column_names):
+                row_dict[col_name] = _serialize_value(row[i])
+            batch.append(row_dict)
+        yield batch
+
+
+async def _write_data_json_stream(
+    db: AsyncSession,
+    path: str | Path,
+    tables: List[str],
+    metadata: Dict[str, Any],
+) -> Dict[str, int]:
+    """
+    Écrit data.json SUR DISQUE table par table, lignes par batchs.
+
+    Le dump complet n'est JAMAIS matérialisé en RAM (le json.dumps global
+    de l'ancienne implémentation doublait la mémoire : dict + string).
+    Le format produit reste un JSON standard {metadata, data} — contrat
+    inchangé avec les backups existants (consommateurs : json.loads).
+
+    Returns:
+        table_stats : {table: nb de lignes}
+    """
+    # Stats par table : COUNT(*) avant l'export (metadata écrite en premier)
+    table_stats: Dict[str, int] = {}
+    for t in tables:
+        table_stats[t] = await _get_table_row_count(db, t)
+
+    metadata_complete = {**metadata, "table_stats": table_stats}
+
+    with open(path, "w", encoding="utf-8") as f:
+        f.write('{\n  "metadata": ')
+        f.write(json.dumps(metadata_complete, indent=2, ensure_ascii=False))
+        f.write(',\n  "data": {\n')
+
+        first_table = True
+        for t in tables:
+            prefix = "" if first_table else ",\n"
+            first_table = False
+            f.write(f'{prefix}    {json.dumps(t)}: [')
+            first_row = True
+            async for batch in _iter_table_rows(db, t):
+                for row in batch:
+                    separator = "" if first_row else ","
+                    first_row = False
+                    f.write(separator + "\n      " + json.dumps(row, ensure_ascii=False))
+            f.write("\n    ]")
+
+        f.write("\n  }\n}")
+
+    return table_stats
+
+
+def _build_backup_zip_sync(
+    zip_path: str | Path,
+    data_json_path: str | Path,
+    file_relative_paths: List[str],
+    resolve_source: Any,
+) -> int:
+    """
+    Écrit le ZIP de backup directement sur disque, en streaming.
+
+    RAM bornée : data.json est copié depuis le disque vers l'archive par
+    chunks (1 Mo), les fichiers uploadés sont copiés par le compresseur —
+    jamais chargés intégralement en mémoire. Conçu pour être exécuté dans
+    un thread (asyncio.to_thread) afin de ne pas bloquer la boucle.
+
+    Args:
+        zip_path: Chemin du ZIP à écrire
+        data_json_path: Chemin du data.json déjà écrit sur disque (streaming)
+        file_relative_paths: Chemins relatifs des fichiers à inclure
+        resolve_source: Callable relative_path -> Path|None (StorageManager.resolve_path)
+
+    Returns:
+        Nombre de fichiers ajoutés au ZIP
+    """
+    files_added = 0
+    with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
+        # JSON principal : copié depuis le disque par chunks
+        with open(data_json_path, "rb") as src, zf.open("data.json", "w") as dst:
+            shutil.copyfileobj(src, dst, 1024 * 1024)
+
+        # Fichiers binaires : streamés depuis le disque vers l'archive
+        for relative_path in file_relative_paths:
+            source = resolve_source(relative_path)
+            if source is None:
+                logger.warning(f"⚠️ Impossible de lire {relative_path}")
+                continue
+            zf.write(str(source), arcname=f"files/{relative_path}")
+            files_added += 1
+    return files_added
+
+
+def _compute_checksum_file(path: str | Path) -> str:
+    """Calcule le SHA-256 d'un fichier sur disque (par chunks — RAM bornée)."""
+    hash_obj = hashlib.sha256()
+    with open(path, "rb") as f:
+        while chunk := f.read(1024 * 1024):
+            hash_obj.update(chunk)
+    return hash_obj.hexdigest()
+
+
 @router.post("/backup")
 async def create_backup(
     db: AsyncSession = Depends(get_db),
@@ -473,74 +626,68 @@ async def create_backup(
         # 1. Découvrir toutes les tables de la base de données
         tables = await _get_all_tables(db)
         logger.info(f"📊 Tables découvertes: {tables}")
-        
-        # 2. Exporter chaque table
-        data_export = {}
-        table_stats = {}
-        
-        for table_name in tables:
-            try:
-                table_data = await _export_table_data(db, table_name)
-                data_export[table_name] = table_data
-                table_stats[table_name] = len(table_data)
-                if len(table_data) > 0:
-                    logger.debug(f"  ✓ {table_name}: {len(table_data)} enregistrements")
-            except Exception as e:
-                logger.warning(f"  ⚠️ Erreur export {table_name}: {e}")
-                data_export[table_name] = []
-                table_stats[table_name] = 0
-        
-        # 3. Construire le JSON principal
-        backup_data = {
-            "metadata": {
-                "backup_id": backup_id,
-                "app_slug": settings.APP_SLUG,
-                "app_version": APP_VERSION,
-                "created_at": created_at,
-                "created_by": user.sub,
-                "format_version": "3.0",  # Version 3.0 = format générique
-                "tables": list(tables),
-                "table_stats": table_stats
-            },
-            "data": data_export
-        }
-        
-        # 4. Créer le fichier ZIP en mémoire
-        zip_buffer = io.BytesIO()
-        files_added = 0
-        
-        with zipfile.ZipFile(zip_buffer, "w", zipfile.ZIP_DEFLATED) as zf:
-            # Ajouter le JSON principal
-            data_json = json.dumps(backup_data, indent=2, ensure_ascii=False)
-            zf.writestr("data.json", data_json)
-            
-            # Ajouter les fichiers binaires (si la table uploaded_files existe)
-            if "uploaded_files" in data_export:
-                for file_meta in data_export["uploaded_files"]:
-                    relative_path = file_meta.get("relative_path")
-                    if relative_path:
-                        try:
-                            content = await storage_manager.read_file(relative_path)
-                            if content:
-                                zf.writestr(f"files/{relative_path}", content)
-                                files_added += 1
-                        except Exception as e:
-                            logger.warning(f"⚠️ Impossible de lire {relative_path}: {e}")
-        
-        zip_buffer.seek(0)
-        zip_data = zip_buffer.getvalue()
-        total_size = len(zip_data)
-        checksum = _compute_checksum(zip_data)
-        
-        # 5. Stocker le backup temporairement
+
         backup_filename = f"backup_{backup_id}.zip"
-        await storage_manager.save_bytes(
-            data=zip_data,
-            filename=backup_filename,
-            owner="_system",
-            category="backups"
+        metadata = {
+            "backup_id": backup_id,
+            "app_slug": settings.APP_SLUG,
+            "app_version": APP_VERSION,
+            "created_at": created_at,
+            "created_by": user.sub,
+            "format_version": "3.0",  # Version 3.0 = format générique
+            "tables": list(tables),
+        }
+
+        # 2. data.json écrit sur DISQUE table par table, lignes par batchs
+        #    (RAM bornée : ni fetchall des tables, ni dump complet en string)
+        json_fd, tmp_json_path = tempfile.mkstemp(
+            prefix=f"backup_{backup_id}_", suffix=".json",
+            dir=str(storage_manager.base_path)
         )
-        
+        os.close(json_fd)
+        tmp_fd, tmp_zip_path = tempfile.mkstemp(
+            prefix=f"backup_{backup_id}_", suffix=".zip",
+            dir=str(storage_manager.base_path)
+        )
+        os.close(tmp_fd)
+
+        try:
+            table_stats = await _write_data_json_stream(db, tmp_json_path, tables, metadata)
+
+            # 3. Chemins des fichiers uploadés à inclure (liste légère)
+            file_relative_paths = []
+            if "uploaded_files" in tables:
+                result = await db.execute(text("SELECT relative_path FROM uploaded_files"))
+                file_relative_paths = [r[0] for r in result.fetchall() if r[0]]
+
+            # 4. Créer le fichier ZIP sur disque (streaming — RAM bornée au
+            #    plus gros chunk : data.json copié depuis le disque, binaires
+            #    compressés en flux ; incident OOM 512M)
+            files_added = await asyncio.to_thread(
+                _build_backup_zip_sync,
+                tmp_zip_path,
+                tmp_json_path,
+                file_relative_paths,
+                storage_manager.resolve_path,
+            )
+
+            total_size = os.path.getsize(tmp_zip_path)
+            checksum = _compute_checksum_file(tmp_zip_path)
+
+            # 5. Stocker le backup (copie par chunks — pas de chargement RAM)
+            await storage_manager.import_file(
+                src_path=tmp_zip_path,
+                filename=backup_filename,
+                owner="_system",
+                category="backups"
+            )
+        finally:
+            for tmp_path in (tmp_zip_path, tmp_json_path):
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    logger.warning(f"⚠️ Fichier temporaire non supprimé: {tmp_path}")
+
         # Log détaillé
         total_rows = sum(table_stats.values())
         non_empty_tables = [t for t, c in table_stats.items() if c > 0]
@@ -641,196 +788,204 @@ async def restore_backup(
     warnings = []
     tables_restored = {}
     files_restored = 0
+    tmp_zip_path = None
     
     logger.info(f"🔄 Restauration générique démarrée par {user.sub} (clear_existing={clear_existing_bool})")
     
     try:
-        # 1. Lire le fichier ZIP
-        content = await file.read()
-        zip_buffer = io.BytesIO(content)
+        # 1. Streamer l'upload vers un fichier temporaire (RAM bornée au
+        #    chunk — l'ancienne implémentation chargeait tout le ZIP en
+        #    RAM d'un seul coup). ZipFile lit ensuite depuis le disque.
+        tmp_fd, tmp_zip_path = tempfile.mkstemp(
+            prefix="restore_", suffix=".zip", dir=str(storage_manager.base_path)
+        )
+        with os.fdopen(tmp_fd, "wb") as f:
+            while chunk := await file.read(8 * 1024 * 1024):
+                f.write(chunk)
+
         
-        with zipfile.ZipFile(zip_buffer, "r") as zf:
-            # 2. Lire le JSON principal
-            if "data.json" not in zf.namelist():
-                raise HTTPException(status_code=400, detail="Fichier de backup invalide: data.json manquant")
+        with zipfile.ZipFile(tmp_zip_path, "r") as zf:
+                # 2. Lire le JSON principal
+                if "data.json" not in zf.namelist():
+                    raise HTTPException(status_code=400, detail="Fichier de backup invalide: data.json manquant")
             
-            data_json = zf.read("data.json").decode("utf-8")
-            backup_data = json.loads(data_json)
+                data_json = zf.read("data.json").decode("utf-8")
+                backup_data = json.loads(data_json)
             
-            metadata = backup_data.get("metadata", {})
-            data = backup_data.get("data", {})
-            format_version = metadata.get("format_version", "1.0")
+                metadata = backup_data.get("metadata", {})
+                data = backup_data.get("data", {})
+                format_version = metadata.get("format_version", "1.0")
             
-            logger.info(f"📂 Backup {metadata.get('backup_id', 'inconnu')} - "
-                       f"App: {metadata.get('app_slug')}, Version: {metadata.get('app_version')}, "
-                       f"Format: {format_version}")
+                logger.info(f"📂 Backup {metadata.get('backup_id', 'inconnu')} - "
+                           f"App: {metadata.get('app_slug')}, Version: {metadata.get('app_version')}, "
+                           f"Format: {format_version}")
             
-            # 3. Vérifier la compatibilité
-            if metadata.get("app_slug") != settings.APP_SLUG:
-                warnings.append(f"Le backup provient d'une application différente ({metadata.get('app_slug')})")
+                # 3. Vérifier la compatibilité
+                if metadata.get("app_slug") != settings.APP_SLUG:
+                    warnings.append(f"Le backup provient d'une application différente ({metadata.get('app_slug')})")
             
-            # 4. Découvrir les tables dans le backup
-            backup_tables = list(data.keys())
-            logger.info(f"📊 Tables dans le backup: {backup_tables}")
+                # 4. Découvrir les tables dans le backup
+                backup_tables = list(data.keys())
+                logger.info(f"📊 Tables dans le backup: {backup_tables}")
             
-            # 5. Découvrir les tables existantes dans la base
-            existing_tables = await _get_all_tables(db)
-            logger.info(f"📊 Tables existantes dans la base: {existing_tables}")
+                # 5. Découvrir les tables existantes dans la base
+                existing_tables = await _get_all_tables(db)
+                logger.info(f"📊 Tables existantes dans la base: {existing_tables}")
             
-            # 6. Clear existing si demandé
-            if clear_existing_bool:
-                logger.warning("🗑️ Suppression des données existantes...")
-                # Désactiver les contraintes FK temporairement (PostgreSQL uniquement)
-                if db.get_bind().dialect.name != "sqlite":
-                    await db.execute(text("SET CONSTRAINTS ALL DEFERRED"))
+                # 6. Clear existing si demandé
+                if clear_existing_bool:
+                    logger.warning("🗑️ Suppression des données existantes...")
+                    # Désactiver les contraintes FK temporairement (PostgreSQL uniquement)
+                    if db.get_bind().dialect.name != "sqlite":
+                        await db.execute(text("SET CONSTRAINTS ALL DEFERRED"))
                 
-                for table_name in existing_tables:
-                    if table_name in backup_tables:
-                        try:
-                            await db.execute(text(f'DELETE FROM "{table_name}"'))
-                            logger.debug(f"  🗑️ Table {table_name} vidée")
-                        except Exception as e:
-                            warnings.append(f"Impossible de vider {table_name}: {str(e)}")
+                    for table_name in existing_tables:
+                        if table_name in backup_tables:
+                            try:
+                                await db.execute(text(f'DELETE FROM "{table_name}"'))
+                                logger.debug(f"  🗑️ Table {table_name} vidée")
+                            except Exception as e:
+                                warnings.append(f"Impossible de vider {table_name}: {str(e)}")
                 
-                # PAS de commit ici — on garde tout dans la même transaction
-                # pour pouvoir rollback si l'import échoue
-                await db.flush()
+                    # PAS de commit ici — on garde tout dans la même transaction
+                    # pour pouvoir rollback si l'import échoue
+                    await db.flush()
             
-            # 7. Restaurer chaque table — ordre topologique (dépendances FK)
-            # + SAVEPOINT par table : une table en échec n'empoisonne plus la
-            # transaction des autres (bug exemple-app 06/09/2026 : FK violée
-            # sur la 1ère table alphabétique → « 12 tables, 0 importés »).
-            restore_tables = [t for t in data.keys() if t in existing_tables]
-            for t in data.keys():
-                if t not in existing_tables:
-                    warnings.append(f"Table '{t}' du backup n'existe pas dans la base actuelle")
+                # 7. Restaurer chaque table — ordre topologique (dépendances FK)
+                # + SAVEPOINT par table : une table en échec n'empoisonne plus la
+                # transaction des autres (bug exemple-app 06/09/2026 : FK violée
+                # sur la 1ère table alphabétique → « 12 tables, 0 importés »).
+                restore_tables = [t for t in data.keys() if t in existing_tables]
+                for t in data.keys():
+                    if t not in existing_tables:
+                        warnings.append(f"Table '{t}' du backup n'existe pas dans la base actuelle")
 
-            if db.get_bind().dialect.name == "sqlite":
-                fk_deps = await _get_fk_dependencies_sqlite(db)
-            else:
-                fk_deps = await _get_fk_dependencies(db)
-            ordered_tables = _topological_table_order(restore_tables, fk_deps)
-            logger.info(f"📊 Ordre d'import topologique: {ordered_tables}")
+                if db.get_bind().dialect.name == "sqlite":
+                    fk_deps = await _get_fk_dependencies_sqlite(db)
+                else:
+                    fk_deps = await _get_fk_dependencies(db)
+                ordered_tables = _topological_table_order(restore_tables, fk_deps)
+                logger.info(f"📊 Ordre d'import topologique: {ordered_tables}")
 
-            # Cycles de FK non déferrables (ex. groupements ↔ voicemails) :
-            # l'ordre seul ne suffit pas → désactiver les triggers FK pendant
-            # l'import (rôle superuser requis ; sinon repli sur l'ordre seul).
-            replication_disabled = False
-            if db.get_bind().dialect.name == "postgresql":
-                try:
-                    await db.execute(text("SET session_replication_role = replica"))
-                    replication_disabled = True
-                except Exception as e:
-                    logger.warning(f"⚠️ session_replication_role=replica refusé: {e}")
-
-            try:
-                for i, table_name in enumerate(ordered_tables):
-                    table_data = data[table_name]
-
-                    if not table_data:
-                        tables_restored[table_name] = {"imported": 0, "updated": 0, "skipped": 0}
-                        continue
-
-                    savepoint = await db.begin_nested()
+                # Cycles de FK non déferrables (ex. groupements ↔ voicemails) :
+                # l'ordre seul ne suffit pas → désactiver les triggers FK pendant
+                # l'import (rôle superuser requis ; sinon repli sur l'ordre seul).
+                replication_disabled = False
+                if db.get_bind().dialect.name == "postgresql":
                     try:
-                        result = await _import_table_data(db, table_name, table_data, clear_existing_bool)
-                        await savepoint.commit()
-                        tables_restored[table_name] = result
-
-                        total = result["imported"] + result["updated"]
-                        if total > 0:
-                            logger.info(f"  ✓ {table_name}: {result['imported']} importés, "
-                                       f"{result['updated']} mis à jour, {result['skipped']} ignorés")
-
-                        # Agréger les erreurs nested (lignes rejetées) dans le
-                        # top-level errors : elles ne doivent pas rester
-                        # silenciées dans tables_restored (bug banc AN-7 :
-                        # outbox errors:2 invisible dans la réponse).
-                        row_errors = result.get("errors", 0)
-                        if row_errors:
-                            summary = (f"Table {table_name}: {row_errors} ligne(s) en échec "
-                                       f"(le reste est restauré)")
-                            errors.append(summary)
-                            logger.warning(f"⚠️ Restore: {summary}")
-                            for detail in result.get("errors_detail", []):
-                                entry = f"Table {table_name} — {detail}"
-                                errors.append(entry)
-                                logger.warning(f"⚠️ Restore: {entry}")
+                        await db.execute(text("SET session_replication_role = replica"))
+                        replication_disabled = True
                     except Exception as e:
-                        await savepoint.rollback()
-                        errors.append(f"Table {table_name}: {str(e)}")
-                        tables_restored[table_name] = {"imported": 0, "updated": 0, "skipped": 0, "error": str(e)}
+                        logger.warning(f"⚠️ session_replication_role=replica refusé: {e}")
 
-            finally:
-                if replication_disabled:
-                    try:
-                        await db.execute(text("SET session_replication_role = DEFAULT"))
-                    except Exception:
-                        logger.warning(
-                            "⚠️ session_replication_role non réinitialisé "
-                            "(transaction abortée) — la connexion poolée sera recyclée."
-                        )
-
-            # Ré-synchroniser les séquences : l'import insère des ids
-            # explicites sans avancer les sequences → le prochain INSERT
-            # de l'app sinon échoue en duplicate key. CHAQUE table est isolée
-            # par un savepoint (tables sans colonne 'id', ex. schema_migrations,
-            # ne doivent pas aborter la transaction).
-            if db.get_bind().dialect.name == "postgresql":
-                for table_name in ordered_tables:
-                    resync = await db.begin_nested()
-                    try:
-                        col = await db.execute(text(
-                            "SELECT 1 FROM information_schema.columns "
-                            "WHERE table_schema = 'public' AND table_name = :t AND column_name = 'id'"
-                        ), {"t": table_name})
-                        if col.scalar() is None:
-                            await resync.rollback()
-                            continue
-                        seq_res = await db.execute(text(
-                            f"SELECT pg_get_serial_sequence('\"{table_name}\"', 'id')"
-                        ))
-                        seq_name = seq_res.scalar()
-                        if not seq_name:
-                            await resync.rollback()
-                            continue
-                        await db.execute(text(
-                            f"SELECT setval('{seq_name}', "
-                            f"COALESCE((SELECT MAX(id) FROM \"{table_name}\"), 1))"
-                        ))
-                        await resync.commit()
-                    except Exception:
-                        await resync.rollback()
-            
-            # 8. Restaurer les fichiers binaires
-            file_entries = [f for f in zf.namelist() if f.startswith("files/") and not f.endswith("/")]
-            for file_path in file_entries:
                 try:
-                    relative_path = file_path[6:]  # Remove "files/" prefix
-                    file_content = zf.read(file_path)
-                    
-                    # Extraire owner/category du chemin
-                    parts = relative_path.split("/")
-                    if len(parts) >= 2:
-                        owner = parts[0]
-                        category = parts[1]
-                        filename = "/".join(parts[2:]) if len(parts) > 2 else parts[-1]
-                    else:
-                        owner = "_restored"
-                        category = "general"
-                        filename = relative_path
-                    
-                    await storage_manager.save_bytes(
-                        data=file_content,
-                        filename=filename,
-                        owner=owner,
-                        category=category
-                    )
-                    files_restored += 1
-                except Exception as e:
-                    errors.append(f"Fichier {file_path}: {str(e)}")
+                    for i, table_name in enumerate(ordered_tables):
+                        table_data = data[table_name]
+
+                        if not table_data:
+                            tables_restored[table_name] = {"imported": 0, "updated": 0, "skipped": 0}
+                            continue
+
+                        savepoint = await db.begin_nested()
+                        try:
+                            result = await _import_table_data(db, table_name, table_data, clear_existing_bool)
+                            await savepoint.commit()
+                            tables_restored[table_name] = result
+
+                            total = result["imported"] + result["updated"]
+                            if total > 0:
+                                logger.info(f"  ✓ {table_name}: {result['imported']} importés, "
+                                           f"{result['updated']} mis à jour, {result['skipped']} ignorés")
+
+                            # Agréger les erreurs nested (lignes rejetées) dans le
+                            # top-level errors : elles ne doivent pas rester
+                            # silenciées dans tables_restored (bug banc AN-7 :
+                            # outbox errors:2 invisible dans la réponse).
+                            row_errors = result.get("errors", 0)
+                            if row_errors:
+                                summary = (f"Table {table_name}: {row_errors} ligne(s) en échec "
+                                           f"(le reste est restauré)")
+                                errors.append(summary)
+                                logger.warning(f"⚠️ Restore: {summary}")
+                                for detail in result.get("errors_detail", []):
+                                    entry = f"Table {table_name} — {detail}"
+                                    errors.append(entry)
+                                    logger.warning(f"⚠️ Restore: {entry}")
+                        except Exception as e:
+                            await savepoint.rollback()
+                            errors.append(f"Table {table_name}: {str(e)}")
+                            tables_restored[table_name] = {"imported": 0, "updated": 0, "skipped": 0, "error": str(e)}
+
+                finally:
+                    if replication_disabled:
+                        try:
+                            await db.execute(text("SET session_replication_role = DEFAULT"))
+                        except Exception:
+                            logger.warning(
+                                "⚠️ session_replication_role non réinitialisé "
+                                "(transaction abortée) — la connexion poolée sera recyclée."
+                            )
+
+                # Ré-synchroniser les séquences : l'import insère des ids
+                # explicites sans avancer les sequences → le prochain INSERT
+                # de l'app sinon échoue en duplicate key. CHAQUE table est isolée
+                # par un savepoint (tables sans colonne 'id', ex. schema_migrations,
+                # ne doivent pas aborter la transaction).
+                if db.get_bind().dialect.name == "postgresql":
+                    for table_name in ordered_tables:
+                        resync = await db.begin_nested()
+                        try:
+                            col = await db.execute(text(
+                                "SELECT 1 FROM information_schema.columns "
+                                "WHERE table_schema = 'public' AND table_name = :t AND column_name = 'id'"
+                            ), {"t": table_name})
+                            if col.scalar() is None:
+                                await resync.rollback()
+                                continue
+                            seq_res = await db.execute(text(
+                                f"SELECT pg_get_serial_sequence('\"{table_name}\"', 'id')"
+                            ))
+                            seq_name = seq_res.scalar()
+                            if not seq_name:
+                                await resync.rollback()
+                                continue
+                            await db.execute(text(
+                                f"SELECT setval('{seq_name}', "
+                                f"COALESCE((SELECT MAX(id) FROM \"{table_name}\"), 1))"
+                            ))
+                            await resync.commit()
+                        except Exception:
+                            await resync.rollback()
             
-            await db.commit()
+                # 8. Restaurer les fichiers binaires
+                file_entries = [f for f in zf.namelist() if f.startswith("files/") and not f.endswith("/")]
+                for file_path in file_entries:
+                    try:
+                        relative_path = file_path[6:]  # Remove "files/" prefix
+                        file_content = zf.read(file_path)
+                    
+                        # Extraire owner/category du chemin
+                        parts = relative_path.split("/")
+                        if len(parts) >= 2:
+                            owner = parts[0]
+                            category = parts[1]
+                            filename = "/".join(parts[2:]) if len(parts) > 2 else parts[-1]
+                        else:
+                            owner = "_restored"
+                            category = "general"
+                            filename = relative_path
+                    
+                        await storage_manager.save_bytes(
+                            data=file_content,
+                            filename=filename,
+                            owner=owner,
+                            category=category
+                        )
+                        files_restored += 1
+                    except Exception as e:
+                        errors.append(f"Fichier {file_path}: {str(e)}")
+            
+                await db.commit()
         
         # Calculer les totaux
         total_imported = sum(t.get("imported", 0) for t in tables_restored.values())
@@ -869,6 +1024,15 @@ async def restore_backup(
         logger.error(f"❌ Erreur restauration: {e}")
         await db.rollback()
         raise HTTPException(status_code=500, detail=f"Erreur lors de la restauration: {str(e)}")
+    finally:
+        # Nettoyage du fichier temporaire du restore (streaming — RAM
+        # bornée au chunk). ZipFile ne ferme pas le file object fourni :
+        # le fermer ici avant la suppression du fichier.
+        if tmp_zip_path is not None:
+            try:
+                os.remove(tmp_zip_path)
+            except OSError:
+                logger.warning(f"⚠️ Fichier temporaire non supprimé: {tmp_zip_path}")
 
 
 # ============================================================

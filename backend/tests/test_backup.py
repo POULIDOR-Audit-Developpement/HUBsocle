@@ -34,11 +34,19 @@ def temp_uploads_dir(tmp_path):
 
 @pytest.fixture
 def mock_storage_manager(temp_uploads_dir):
-    """Mock du storage manager avec un répertoire temporaire."""
+    """Mock du storage manager avec un répertoire temporaire.
+
+    resolve_path / import_file : méthodes RÉELLES adossées au tmp dir
+    (backup streaming 2.26.0 — le ZIP est écrit sur disque puis importé
+    par chunks ; le mock MagicMock ne sait pas les simuler).
+    """
+    from hub_socle.storage import StorageManager
+    real = StorageManager(base_path=str(temp_uploads_dir))
     with patch('hub_socle.routes.backup.storage_manager') as mock:
         mock.base_path = temp_uploads_dir
+        mock.resolve_path = real.resolve_path
+        mock.import_file = AsyncMock(side_effect=real.import_file)
         
-        # Mock des méthodes
         mock.get_storage_stats = AsyncMock(return_value={
             "total_files": 2,
             "total_size": 1024,

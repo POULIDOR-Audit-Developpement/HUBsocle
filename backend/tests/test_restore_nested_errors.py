@@ -14,9 +14,16 @@ import pytest
 
 
 @pytest.fixture
-def mock_storage_manager():
-    """Storage mocké : le backup de test n'a pas d'entrées files/ → save_bytes jamais appelé."""
+def mock_storage_manager(tmp_path):
+    """Storage mocké : le backup de test n'a pas d'entrées files/ → save_bytes jamais appelé.
+
+    base_path doit être un répertoire RÉEL : le restore streamé (2.26.0)
+    écrit l'upload dans un tempfile sous storage_manager.base_path.
+    """
+    uploads = tmp_path / "uploads"
+    uploads.mkdir()
     with patch("hub_socle.routes.backup.storage_manager") as mock:
+        mock.base_path = uploads
         mock.read_file = AsyncMock(return_value=None)
         mock.save_bytes = AsyncMock(return_value={"filename": "x", "relative_path": "_system/x", "size": 0})
         mock.list_files = AsyncMock(return_value=[])

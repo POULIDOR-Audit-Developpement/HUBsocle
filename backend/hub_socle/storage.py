@@ -183,6 +183,81 @@ class StorageManager:
         
         async with aiofiles.open(file_path, "rb") as f:
             return await f.read()
+
+    def resolve_path(self, relative_path: str) -> Optional[Path]:
+        """
+        Résout un chemin relatif en Path absolu SANS le charger en mémoire.
+
+        Utilisé par le backup streaming : les binaires sont streamés vers
+        l'archive par le compresseur, jamais lus intégralement en RAM.
+        Mêmes gardes anti-traversée que read_file.
+
+        Args:
+            relative_path: Chemin relatif depuis UPLOADS_DIR
+
+        Returns:
+            Path absolu du fichier, ou None si hors storage / non trouvé
+        """
+        file_path = (self.base_path / relative_path).resolve()
+
+        # Vérifier que le chemin est bien dans base_path (sécurité)
+        try:
+            file_path.relative_to(self.base_path.resolve())
+        except ValueError:
+            logger.error(f"🚨 Tentative d'accès hors du storage: {relative_path}")
+            return None
+
+        if not file_path.exists():
+            logger.warning(f"⚠️ Fichier non trouvé: {relative_path}")
+            return None
+
+        return file_path
+
+    async def import_file(
+        self,
+        src_path: str | Path,
+        filename: str,
+        owner: str,
+        category: str = "general"
+    ) -> dict:
+        """
+        Importe un fichier depuis le disque local (copie par chunks).
+
+        RAM bornée : la source est copiée par chunks de 1 Mo vers la
+        destination — jamais chargée intégralement en mémoire. Utilisé
+        par le backup streaming (le ZIP est écrit sur disque puis importé).
+
+        Args:
+            src_path: Chemin source sur disque
+            filename: Nom du fichier de destination
+            owner: Propriétaire (ex. _system)
+            category: Catégorie (ex. backups)
+
+        Returns:
+            dict avec les métadonnées (même contrat que save_bytes)
+        """
+        file_path = self._get_file_path(owner, filename, category)
+
+        total_size = 0
+        hash_obj = hashlib.sha256()
+        async with aiofiles.open(file_path, "wb") as dst:
+            with open(src_path, "rb") as src:
+                while chunk := src.read(1024 * 1024):
+                    await dst.write(chunk)
+                    total_size += len(chunk)
+                    hash_obj.update(chunk)
+
+        relative_path = str(file_path.relative_to(self.base_path))
+
+        return {
+            "filename": filename,
+            "relative_path": relative_path,
+            "size": total_size,
+            "hash": hash_obj.hexdigest(),
+            "mime_type": self.get_mime_type(filename),
+            "category": category,
+            "owner": owner
+        }
     
     async def delete_file(self, relative_path: str) -> bool:
         """
