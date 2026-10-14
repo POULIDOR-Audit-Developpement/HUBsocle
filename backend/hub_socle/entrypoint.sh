@@ -10,6 +10,35 @@ GREEN='\033[0;32m'
 YELLOW='\033[1;33m'
 NC='\033[0m' # No Color
 
+# === Réparation propriété des volumes de données (root uniquement, opt-in) ===
+# Mode par défaut de l'image : USER appuser (durcissement strict, ce bloc est
+# court-circuité). Une app qui veut l'auto-réparation démarre le conteneur en
+# root avec les caps minimales (compose : user: "0" + cap_add CHOWN,SETUID,SETGID).
+# L'entrypoint corrige alors la propriété des répertoires de données montés en
+# volume (volumes créés par root : ancien conteneur root, exécution sudo sur
+# l'hôte → l'app non-root ne peut plus rien écrire — "Permission denied",
+# "attempt to write a readonly database") puis ABANDONNE les privilèges via
+# gosu avant de lancer l'application. Un simple redémarrage répare.
+if [ "$(id -u)" = "0" ]; then
+    for d in /app/storage /app/uploads /app/data /app/certs; do
+        if [ -d "$d" ] && [ "$(stat -c %u "$d")" != "1000" ]; then
+            echo -e "${YELLOW}🔧 Propriété de $d corrigée (root → appuser)...${NC}"
+            chown -R 1000:1000 "$d" 2>/dev/null \
+                || echo -e "${YELLOW}⚠️  chown $d impossible (volume read-only ?)${NC}"
+        fi
+    done
+    # Abandon des privilèges : re-exec de cet entrypoint en appuser.
+    # Fail-fast : si gosu échoue (caps SETUID/SETGID absentes du compose),
+    # on REFUSE de continuer en root — sécurité dégradée = crash explicite.
+    if ! gosu appuser:appuser true 2>/dev/null; then
+        echo -e "${YELLOW}❌ Exécution root impossible à déléguer à appuser : " \
+                "ajoutez cap_add CHOWN/SETUID/SETGID au service (ou retirez " \
+                "user: root pour revenir au mode durci).${NC}" >&2
+        exit 1
+    fi
+    exec gosu appuser:appuser /usr/local/bin/socle-entrypoint "$@"
+fi
+
 # === Auto-détection de l'IP de l'hôte ===
 # Si APP_HOST n'est pas défini, on détecte automatiquement l'IP
 if [ -z "$APP_HOST" ]; then

@@ -18,7 +18,11 @@ ARG SOCLE_VERSION=0.0.0
 LABEL org.opencontainers.image.title="poulidor/socle-api"
 LABEL org.opencontainers.image.version="${SOCLE_VERSION}"
 WORKDIR /app
-RUN apt-get update && apt-get install -y libpq5 curl && rm -rf /var/lib/apt/lists/*
+# gosu : auto-réparation des volumes root (opt-in) — l'entrypoint socle
+# gère le démarrage root (chown volumes → drop appuser) pour les apps qui
+# optent via compose (user: "0" + cap_add CHOWN/SETUID/SETGID) ; inutilisé
+# en mode par défaut.
+RUN apt-get update && apt-get install -y libpq5 curl gosu && rm -rf /var/lib/apt/lists/*
 RUN useradd -m -u 1000 appuser
 # Socle : dépendances + paquet hub_socle (installé depuis le checkout local)
 COPY --from=builder /build/wheels /tmp/wheels/
@@ -27,6 +31,9 @@ RUN pip install --no-cache-dir /tmp/wheels/* && rm -rf /tmp/wheels
 COPY backend/hub_socle/entrypoint.sh /usr/local/bin/socle-entrypoint
 RUN chmod +x /usr/local/bin/socle-entrypoint && mkdir -p /app/uploads /app/storage \
     && chown -R appuser:appuser /app /usr/local/bin/socle-entrypoint
+# USER appuser CONSERVÉ par défaut : rétrocompatibilité totale avec les apps
+# existantes (durcissement strict, jamais root). L'auto-réparation des volumes
+# root est un opt-in par app : user: "0" + cap_add CHOWN/SETUID/SETGID.
 USER appuser
 EXPOSE 8000
 ENTRYPOINT ["/usr/local/bin/socle-entrypoint"]
