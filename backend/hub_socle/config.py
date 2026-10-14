@@ -159,6 +159,15 @@ class Settings(BaseSettings):
     # Synchro de l'heure Hub pour l'horodatage des logs (secondes, min 30)
     HUB_TIME_SYNC_INTERVAL: int = 300
 
+    # Inclure les fichiers uploadés (binaires du volume) dans le backup ZIP.
+    # Défaut True (parc : le restore d'une app embarque ses documents).
+    # Les apps STOCKAGE de fichiers (ex. exemple-app) passent False :
+    # le backup ne contient alors que la base (transferts, préférences,
+    # table uploaded_files avec les chemins) — les binaires restent dans
+    # leur volume, protégé par ailleurs. Le restore gère l'absence du
+    # dossier files/ (0 fichiers restaurés, pas d'erreur).
+    BACKUP_INCLUDE_FILES: bool = True
+
     # Endpoints de demo/test — desactiver en production
     ENABLE_DEMO_ENDPOINTS: bool = False
     

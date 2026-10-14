@@ -400,10 +400,12 @@ async def estimate_backup(
     # Calculer taille DB estimée
     db_size = total_rows * BYTES_PER_ROW_AVG
     
-    # Taille réelle des fichiers uploadés (si la table existe)
+    # Taille réelle des fichiers uploadés (si la table existe).
+    # BACKUP_INCLUDE_FILES=false : binaires exclus du ZIP → files_size=0
+    # (l'estimate reflète le contenu réel du backup).
     files_size = 0
     files_count = 0
-    if "uploaded_files" in tables:
+    if "uploaded_files" in tables and settings.BACKUP_INCLUDE_FILES:
         try:
             result = await db.execute(text("SELECT COALESCE(SUM(size), 0), COUNT(*) FROM uploaded_files"))
             row = result.fetchone()
@@ -654,9 +656,12 @@ async def create_backup(
         try:
             table_stats = await _write_data_json_stream(db, tmp_json_path, tables, metadata)
 
-            # 3. Chemins des fichiers uploadés à inclure (liste légère)
+            # 3. Chemins des fichiers uploadés à inclure (liste légère).
+            #    BACKUP_INCLUDE_FILES=false (apps stockage de fichiers) :
+            #    binaires exclus — la table uploaded_files (chemins) reste
+            #    dans data.json ; le volume est protégé par ailleurs.
             file_relative_paths = []
-            if "uploaded_files" in tables:
+            if "uploaded_files" in tables and settings.BACKUP_INCLUDE_FILES:
                 result = await db.execute(text("SELECT relative_path FROM uploaded_files"))
                 file_relative_paths = [r[0] for r in result.fetchall() if r[0]]
 

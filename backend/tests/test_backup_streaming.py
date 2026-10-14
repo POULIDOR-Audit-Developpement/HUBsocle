@@ -20,6 +20,8 @@ from unittest.mock import patch, AsyncMock
 
 import pytest
 
+from hub_socle.models_core import UploadedFile
+
 pytestmark = pytest.mark.asyncio
 
 
@@ -176,6 +178,76 @@ class TestCreateBackupEndpoint:
             "/api/admin/backup/list", params={"backup_id": backup_id}
         )
         assert listing.status_code == 200
+
+
+# ============================================================
+# 4. BACKUP_INCLUDE_FILES=false : binaires exclus, chemins gardés
+# ============================================================
+
+class TestIncludeFilesSetting:
+    """Apps stockage de fichiers (ex. exemple-app) : le backup ne
+    contient que la base — la table uploaded_files (chemins) reste dans
+    data.json, les binaires restent dans leur volume."""
+
+    async def _seed_file(self, backup_module, db_session, rel, content):
+        src = backup_module.storage_manager.base_path / rel
+        src.parent.mkdir(parents=True, exist_ok=True)
+        src.write_bytes(content)
+        db_session.add(UploadedFile(
+            filename=rel.split("/")[-1], original_filename=rel.split("/")[-1],
+            relative_path=rel, size=len(content),
+            mime_type="application/octet-stream", hash="0" * 64,
+            owner="alice",
+        ))
+        await db_session.commit()
+
+    async def test_setting_false_excludes_binaries_keeps_paths(
+        self, admin_client, db_session, storage_mock
+    ):
+        import hub_socle.routes.backup as backup_module
+
+        await self._seed_file(
+            backup_module, db_session, "alice/photo.png", b"\x89PNG" + b"0" * 200
+        )
+
+        with patch.object(backup_module.settings, "BACKUP_INCLUDE_FILES", False):
+            created = await admin_client.post("/api/admin/backup")
+        assert created.status_code == 200
+        assert created.json()["metadata"]["total_files"] == 0
+
+        downloaded = await admin_client.get(
+            "/api/admin/backup/download",
+            params={"backup_id": created.json()["metadata"]["backup_id"]},
+        )
+        assert downloaded.status_code == 200
+        with zipfile.ZipFile(io.BytesIO(downloaded.content)) as zf:
+            names = zf.namelist()
+            assert not [n for n in names if n.startswith("files/")], \
+                "des binaires sont encore inclus (setting ignoré)"
+            data = json.loads(zf.read("data.json"))
+            assert data["data"]["uploaded_files"], \
+                "la table uploaded_files (les chemins) doit rester dans data.json"
+
+    async def test_default_true_still_includes_binaries(
+        self, admin_client, db_session, storage_mock
+    ):
+        """Défaut (True) inchangé : les binaires restent inclus (parc)."""
+        import hub_socle.routes.backup as backup_module
+
+        await self._seed_file(
+            backup_module, db_session, "bob/doc.pdf", b"%PDF" + b"0" * 200
+        )
+
+        created = await admin_client.post("/api/admin/backup")
+        assert created.status_code == 200
+        assert created.json()["metadata"]["total_files"] == 1
+
+        downloaded = await admin_client.get(
+            "/api/admin/backup/download",
+            params={"backup_id": created.json()["metadata"]["backup_id"]},
+        )
+        with zipfile.ZipFile(io.BytesIO(downloaded.content)) as zf:
+            assert "files/bob/doc.pdf" in zf.namelist()
 
 
 # ============================================================
