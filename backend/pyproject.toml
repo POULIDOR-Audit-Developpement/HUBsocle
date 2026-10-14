@@ -11,7 +11,11 @@ dependencies = [
     # Bornes alignées sur HUBapp_TEMPLATE_base/backend/requirements.txt (2.21.x).
     "fastapi>=0.109.0,<1.0",
     "uvicorn[standard]>=0.27.0,<1.0",
-    "sqlalchemy[asyncio]>=2.0.25,<3.0",
+    # Pin conservateur <2.1 : SA 2.1.x durcit le comportement des AsyncSession
+    # partagées — le test outbox de concurrence échoue en déterministe avec la
+    # borne large <3.0 (drift constaté au build, cf. exemple-app 1.7.0).
+    # À étendre après qualification SA 2.1.
+    "sqlalchemy[asyncio]>=2.0.25,<2.1",
     "asyncpg>=0.29.0,<1.0",
     # psycopg2-binary : absent du template et non installé en env de dev
     # (driver async = asyncpg) — laissé non borné faute de version de référence.
