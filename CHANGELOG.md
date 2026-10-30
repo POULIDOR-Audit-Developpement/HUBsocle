@@ -3,6 +3,16 @@
 Toutes les évolutions du socle applicatif POULIDOR.
 Format Keep a Changelog, versioning SemVer. VERSION = source de vérité.
 
+## [2.29.1] - 30 octobre 2026
+
+### 📄 Docs (release docs-only)
+
+- `docs/REFERENCE-APP-FINE.md` : le canari `canary-socle` existe de nouveau,
+  à jour du socle — `APPS/canary-socle` (module `validation/` 12 checks,
+  banc E2E `scripts/banc/`, exit code CI, E2E 9 pass / 3 warn attendus).
+  Le pin des apps reste 2.29.0 (aucun changement de code socle ; image
+  2.29.1 reconstruite à la prochaine release utile).
+
 ## [2.29.0] - 30 octobre 2026
 
 ### ⚡ Upstream des extensions téléphonie + exemple-app (pré-requis vague B8-1)
