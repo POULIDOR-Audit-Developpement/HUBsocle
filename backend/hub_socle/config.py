@@ -145,6 +145,10 @@ class Settings(BaseSettings):
     
     # M2M (Machine-to-Machine)
     IS_SHARED: bool = False
+    # Credentials M2M pilotés par l'env (déploiements scriptés) — optionnels :
+    # sans eux, le register passe par le flux standard (bootstrap/cachefile).
+    M2M_CLIENT_ID: Optional[str] = None
+    M2M_CLIENT_SECRET: Optional[str] = None
     
     # Hub Transfert (module opt-in — cf. docs/superpowers/specs/2026-09-13-hub-transfert-migration-design.md)
     HUB_TRANSFERT_ENABLED: bool = False
