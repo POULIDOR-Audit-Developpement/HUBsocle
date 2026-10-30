@@ -20,7 +20,7 @@ NC='\033[0m' # No Color
 # "attempt to write a readonly database") puis ABANDONNE les privilèges via
 # gosu avant de lancer l'application. Un simple redémarrage répare.
 if [ "$(id -u)" = "0" ]; then
-    for d in /app/storage /app/uploads /app/data /app/certs; do
+    for d in /app/storage /app/uploads /app/data /app/certs /app/DATA; do
         if [ -d "$d" ] && [ "$(stat -c %u "$d")" != "1000" ]; then
             echo -e "${YELLOW}🔧 Propriété de $d corrigée (root → appuser)...${NC}"
             chown -R 1000:1000 "$d" 2>/dev/null \
