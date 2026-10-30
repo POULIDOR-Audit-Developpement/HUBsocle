@@ -912,6 +912,51 @@ class HubClient:
         services = await self.discover_services(force_refresh=force_refresh)
         return services.get(slug)
     
+    async def resolve_service_slug(self, base_slug: str, force_refresh: bool = False) -> Optional[str]:
+        """
+        Résout le slug réel d'un service depuis un slug de base.
+
+        Les environnements suffixent les slugs (ex: "salarie" → "salarie-exemplelab"
+        en lab). Règles :
+        1. correspondance exacte → base_slug
+        2. sinon candidats préfixés "{base_slug}-" : on préfère celui dont le
+           suffixe correspond à l'environnement de l'app (suffixe de APP_SLUG),
+           sinon le plus court.
+        3. aucune correspondance → None
+
+        Le résultat est mis en cache (cohérent avec le cache discovery 60s).
+        """
+        cache = getattr(self, "_slug_resolution_cache", None)
+        if cache is None:
+            cache = self._slug_resolution_cache = {}
+
+        if not force_refresh and base_slug in cache:
+            return cache[base_slug]
+
+        services = await self.discover_services(force_refresh=force_refresh)
+
+        resolved: Optional[str] = None
+        if base_slug in services:
+            resolved = base_slug
+        else:
+            candidates = [s for s in services if s.startswith(f"{base_slug}-")]
+            if candidates:
+                own_suffix = ""
+                app_slug = get_settings().APP_SLUG or ""
+                if "-" in app_slug:
+                    own_suffix = app_slug.rsplit("-", 1)[-1]
+                for candidate in candidates:
+                    if own_suffix and candidate.rsplit("-", 1)[-1] == own_suffix:
+                        resolved = candidate
+                        break
+                if resolved is None:
+                    resolved = sorted(candidates, key=len)[0]
+
+        cache[base_slug] = resolved
+        if resolved and resolved != base_slug:
+            logger.info(f"🔁 Slug '{base_slug}' résolu vers '{resolved}' (environnement suffixé)")
+        return resolved
+
     async def call_discovered_service(
         self,
         service_slug: str,
