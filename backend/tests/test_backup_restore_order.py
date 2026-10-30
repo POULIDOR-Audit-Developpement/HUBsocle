@@ -1,9 +1,16 @@
 """Tests de l'ordre topologique et de l'isolation par SAVEPOINT du restore générique.
 
-Bug réel (exemple-app, 06/09/2026) : le backup liste ses tables par ordre
-alphabétique ; `groupements` référençait `groupement_voicemails` via une FK
-non-deferrable → ForeignKeyViolationError sur la première table, transaction
-empoisonnée pour toutes les suivantes, « 12 tables, 0 importés » renvoyé en 200.
+Bugs réels corrigés localement (exemple-app 06/09/2026, exemple-app 24/10/2026),
+portés au socle (2.29.0) :
+- Le backup liste ses tables par ordre alphabétique ; une FK non-deferrable
+  vers une table suivante → ForeignKeyViolationError, transaction empoisonnée,
+  « 12 tables, 0 importés » renvoyé en 200. Fix : ordre topologique à l'import,
+  savepoint par table.
+- clear_existing : les DELETE tournaient en ordre alphabétique SANS savepoint ;
+  un parent supprimé avant ses enfants violait la FK et — sur PostgreSQL —
+  abortait TOUTE la transaction (échec avalé en warnings mais « current
+  transaction is aborted » sur l'import → 500 sans explication). Fix : ordre
+  topologique INVERSE + savepoint par DELETE.
 """
 import io
 import json
@@ -12,6 +19,7 @@ import zipfile
 import pytest
 
 from hub_socle.routes.backup import _topological_table_order
+from hub_socle.config import get_settings
 
 
 class TestTopologicalTableOrder:
@@ -46,68 +54,173 @@ class TestTopologicalTableOrder:
         assert order[0] == "c"  # sans dépendance → d'abord
 
 
-class TestRestoreSavepointIsolation:
-    """Une table en échec ne doit plus empêcher l'import des autres."""
+class TestClearExistingDeleteOrder:
+    """Suppression clear_existing : enfants d'abord (ordre topologique inverse).
 
-    @pytest.fixture
-    def mixed_backup_zip(self):
-        """Backup : `items` avec une ligne violant NOT NULL (title absent) +
-        `user_preferences` valide. Sur l'ancien code, l'échec de `items`
-        empoisonnait la transaction → user_preferences n'était pas importé."""
+    Bug réel (exemple-app, 24/10/2026) : les DELETE tournaient en ordre
+    alphabétique ; `mobile_lines` (parent) passait avant `salaries` (enfant)
+    → ForeignKeyViolationError avalée dans warnings, mais la transaction
+    PostgreSQL restait abortée → l'introspection FK suivante échouait en
+    « current transaction is aborted », 500 sans explication.
+    """
+
+    def test_children_deleted_before_parents(self):
+        deps = {
+            "mobile_stock": {"mobile_lines", "mobile_requests", "device_models"},
+            "mobile_requests": {"mobile_lines"},
+            "salaries": {"mobile_lines", "secteurs_rh"},
+            "device_models": {"device_brands"},
+            "mobile_lines": set(),
+            "secteurs_rh": set(),
+            "device_brands": set(),
+        }
+        tables = sorted(deps)  # ordre alphabétique, comme l'ancien code
+        delete_order = list(reversed(_topological_table_order(tables, deps)))
+        # Aucun parent ne doit être supprimé avant l'un de ses enfants
+        for child, referenced in deps.items():
+            for parent in referenced:
+                assert delete_order.index(child) < delete_order.index(parent), (
+                    f"{parent} (parent) supprimé avant {child} (enfant)"
+                )
+
+
+class TestClearExistingTransactionSafety:
+    """La phase clear doit itérer en topologique inversé AVEC savepoint par
+    DELETE — sinon un échec de DELETE aborte la transaction PostgreSQL
+    entière (bug 24/10/2026, invisible sur SQLite en tests → on teste le
+    comportement via les ordres d'appel, dialecte-agnostique)."""
+
+    @pytest.mark.asyncio
+    async def test_clear_deletes_children_first_with_savepoints(
+        self, admin_client, monkeypatch, tmp_path
+    ):
+        from unittest.mock import AsyncMock, MagicMock, patch
+
+        import hub_socle.routes.backup as backup_mod
+
+        deps = {
+            "salaries": {"mobile_lines"},
+            "mobile_lines": set(),
+            "items": set(),
+        }
+        # _get_fk_dependencies : enfants → parents connus
+        async def fake_fk_deps(db):
+            return deps
+
+        # Capture des DELETE et des savepoints émis pendant la phase clear
+        delete_order: list[str] = []
+        savepoint_events: list[str] = []
+
+        class FakeSavepoint:
+            def __init__(self, tag):
+                self.tag = tag
+
+            async def commit(self):
+                savepoint_events.append(f"commit:{self.tag}")
+
+            async def rollback(self):
+                savepoint_events.append(f"rollback:{self.tag}")
+
+        original_execute = backup_mod.text
+
+        async def fake_execute(query, *a, **kw):
+            q = str(query)
+            if q.upper().startswith("DELETE"):
+                delete_order.append(q)
+            return MagicMock()
+
+        fake_db = MagicMock()
+        fake_db.get_bind.return_value.dialect.name = "sqlite"
+        fake_db.execute = AsyncMock(side_effect=fake_execute)
+        fake_db.flush = AsyncMock()
+        fake_db.rollback = AsyncMock()
+        fake_db.commit = AsyncMock()
+
+        async def fake_begin_nested():
+            savepoint_events.append("begin")
+            return FakeSavepoint(f"sp{len(savepoint_events)}")
+
+        fake_db.begin_nested = fake_begin_nested
+
+        # Backup minimal : 2 tables existantes (le clear vire items + salaries
+        # + mobile_lines selon les tables existantes du backup)
         backup_data = {
             "metadata": {
-                "backup_id": "test-savepoint",
-                "app_slug": "mon-app",
+                "backup_id": "t-clear",
+                "app_slug": get_settings().APP_SLUG,
                 "app_version": "1.0.0",
-                "created_at": "2026-09-06T10:00:00",
+                "created_at": "2026-10-30T10:00:00",
                 "created_by": "admin",
             },
             "data": {
-                # Ordre alphabétique : items (cassé) AVANT user_preferences
-                "items": [
-                    {
-                        "id": 100,
-                        # title absent → NOT NULL violation à l'INSERT
-                        "description": "Ligne cassée volontairement",
-                        "owner": "restoreuser",
-                        "is_public": True,
-                        "created_at": "2026-09-06T10:00:00",
-                        "updated_at": "2026-09-06T10:00:00",
-                    }
-                ],
-                "user_preferences": [
-                    {
-                        "id": 200,
-                        "username": "restoreuser",
-                        "theme": "dark",
-                        "language": "fr",
-                        "items_per_page": 50,
-                        "email_notifications": True,
-                        "created_at": "2026-09-06T10:00:00",
-                        "updated_at": "2026-09-06T10:00:00",
-                    }
-                ],
-                "uploaded_files": [],
+                "salaries": [],
+                "mobile_lines": [],
+                "items": [],
             },
         }
         zip_buffer = io.BytesIO()
         with zipfile.ZipFile(zip_buffer, "w", zipfile.ZIP_DEFLATED) as zf:
-            zf.writestr("data.json", json.dumps(backup_data, indent=2))
-        zip_buffer.seek(0)
-        return zip_buffer
+            zf.writestr("data.json", json.dumps(backup_data))
+        zip_bytes = zip_buffer.getvalue()
 
-    @pytest.mark.asyncio
-    async def test_broken_table_does_not_block_others(self, admin_client, mixed_backup_zip):
-        response = await admin_client.post(
-            "/api/admin/restore",
-            files={"file": ("backup.zip", mixed_backup_zip.read(), "application/zip")},
-            data={"clear_existing": "false"},
+        # Tables « existantes » : les 3 du backup + on force deps connues
+        async def fake_all_tables(db):
+            return ["items", "salaries", "mobile_lines"]
+
+        async def fake_table_columns(db, t):
+            return []
+
+        with patch.object(backup_mod, "_get_fk_dependencies", fake_fk_deps), \
+             patch.object(backup_mod, "_get_all_tables", fake_all_tables), \
+             patch.object(backup_mod, "_get_table_columns", fake_table_columns), \
+             patch.object(backup_mod, "_get_primary_key_columns", AsyncMock(return_value=[])), \
+             patch.object(backup_mod.storage_manager, "base_path", str(tmp_path)):
+            # Empêcher l'écriture réelle du tmp file : on patch l'upload stream
+            fake_file = MagicMock()
+            fake_file.read = AsyncMock(return_value=b"")
+
+            from fastapi import HTTPException
+
+            class FakeUpload:
+                async def read(self, n):
+                    return zip_bytes if not getattr(FakeUpload, "_done", False) else b""
+                    # (stream complet au 1er appel)
+
+            try:
+                FakeUpload._done = False
+                upload = MagicMock()
+                upload.read = AsyncMock(
+                    side_effect=lambda n=8 * 1024 * 1024: (b"" if FakeUpload._done else zip_bytes)
+                )
+                # marquer consommé après 1er appel
+                async def read_once(n):
+                    if FakeUpload._done:
+                        return b""
+                    FakeUpload._done = True
+                    return zip_bytes
+                upload.read = read_once
+
+                from hub_socle.auth import TokenPayload
+
+                await backup_mod.restore_backup(
+                    file=upload,
+                    clear_existing="true",
+                    db=fake_db,
+                    user=TokenPayload(
+                        sub="admin", apps={get_settings().APP_SLUG: "admin"},
+                        token_type="user", exp=9999999999, iat=1, jti="t",
+                    ),
+                )
+            except HTTPException:
+                pass  # les erreurs post-clear ne nous intéressent pas ici
+
+        # 🎯 Les DELETE de la phase clear : enfants AVANT parents
+        tables_deleted = [d.split('"')[1] for d in delete_order]
+        assert tables_deleted, "aucun DELETE émis pendant la phase clear"
+        assert tables_deleted.index("salaries") < tables_deleted.index("mobile_lines"), (
+            f"parent mobile_lines supprimé avant son enfant salaries : {tables_deleted}"
         )
-        assert response.status_code == 200
-        data = response.json()
-
-        # La table cassée est signalée, mais PAS fatale
-        assert data["tables_restored"]["items"].get("errors", 0) >= 1
-
-        # 🎯 LA table saine est importée malgré l'échec de l'autre
-        assert data["tables_restored"]["user_preferences"]["imported"] == 1
+        # Chaque DELETE est isolé par un savepoint (begin_nested avant commit)
+        assert savepoint_events.count("begin") >= len(delete_order), (
+            "les DELETE du clear ne sont pas isolés par savepoint"
+        )

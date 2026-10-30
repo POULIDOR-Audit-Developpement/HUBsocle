@@ -837,21 +837,42 @@ async def restore_backup(
                 existing_tables = await _get_all_tables(db)
                 logger.info(f"📊 Tables existantes dans la base: {existing_tables}")
             
-                # 6. Clear existing si demandé
+                # 6. Clear existing si demandé — ordre topologique INVERSE +
+                #    savepoint par DELETE (backport exemple-app 0.4.1, bug
+                #    24/10/2026 : DELETE alphabétique sans savepoint → un parent
+                #    supprimé avant ses enfants violait la FK et, sur PostgreSQL,
+                #    abortait TOUTE la transaction ; l'échec avalé en warnings
+                #    laissait « current transaction is aborted » sur l'import,
+                #    500 sans explication).
+                fk_deps = None
+                if db.get_bind().dialect.name == "sqlite":
+                    fk_deps = await _get_fk_dependencies_sqlite(db)
+                else:
+                    fk_deps = await _get_fk_dependencies(db)
+
                 if clear_existing_bool:
                     logger.warning("🗑️ Suppression des données existantes...")
-                    # Désactiver les contraintes FK temporairement (PostgreSQL uniquement)
+                    # Différer les contraintes deferrables (PostgreSQL uniquement) ;
+                    # les FK non-deferrables restent immédiates.
                     if db.get_bind().dialect.name != "sqlite":
                         await db.execute(text("SET CONSTRAINTS ALL DEFERRED"))
-                
-                    for table_name in existing_tables:
-                        if table_name in backup_tables:
-                            try:
-                                await db.execute(text(f'DELETE FROM "{table_name}"'))
-                                logger.debug(f"  🗑️ Table {table_name} vidée")
-                            except Exception as e:
-                                warnings.append(f"Impossible de vider {table_name}: {str(e)}")
-                
+
+                    tables_to_clear = [t for t in existing_tables if t in backup_tables]
+                    # Enfants d'abord = ordre topologique INVERSE.
+                    for table_name in reversed(_topological_table_order(tables_to_clear, fk_deps)):
+                        delete_sp = await db.begin_nested()
+                        try:
+                            await db.execute(text(f'DELETE FROM "{table_name}"'))
+                            await delete_sp.commit()
+                            logger.debug(f"  🗑️ Table {table_name} vidée")
+                        except Exception as e:
+                            # SAVEPOINT obligatoire : sans lui, l'échec d'un DELETE
+                            # aborte la transaction PostgreSQL entière et fait
+                            # échouer en cascade tous les DELETE et l'import suivants.
+                            await delete_sp.rollback()
+                            warnings.append(f"Impossible de vider {table_name}: {str(e)}")
+                            logger.warning(f"  ⚠️ Table {table_name} non vidée (transaction préservée): {e}")
+
                     # PAS de commit ici — on garde tout dans la même transaction
                     # pour pouvoir rollback si l'import échoue
                     await db.flush()
@@ -865,10 +886,6 @@ async def restore_backup(
                     if t not in existing_tables:
                         warnings.append(f"Table '{t}' du backup n'existe pas dans la base actuelle")
 
-                if db.get_bind().dialect.name == "sqlite":
-                    fk_deps = await _get_fk_dependencies_sqlite(db)
-                else:
-                    fk_deps = await _get_fk_dependencies(db)
                 ordered_tables = _topological_table_order(restore_tables, fk_deps)
                 logger.info(f"📊 Ordre d'import topologique: {ordered_tables}")
 
