@@ -3,6 +3,69 @@
 Toutes les évolutions du socle applicatif POULIDOR.
 Format Keep a Changelog, versioning SemVer. VERSION = source de vérité.
 
+## [2.28.0] - 30 octobre 2026
+
+### ⚡ Absorption des durcissements du template HUBapp (phase A de la conversion app fine)
+
+Le template (2.34.0) portait des correctifs que le socle n'avait pas — ils
+vivent désormais en un seul exemplaire, dans le socle. Chaque absorption est
+livrée avec ses tests (portés du template) : suite 256 → 312 tests.
+
+- **Auth JWKS durcie** (`auth.py`) : cache local `{kid: PEM}` alimenté par
+  les fetchs asynchrones — `decode_token()` ne fait JAMAIS de réseau (fin du
+  fetch urllib bloquant dans la boucle asyncio à chaque kid inconnu) ;
+  `initialize()`/`refresh_jwks_cache()` via `asyncio.to_thread` + verrou
+  anti-stampede ; `_decode_token_resilient()` (refresh hors boucle + 1 seul
+  retry, 401 propre en échec) ; `require_role()` fail-closed (`ValueError`
+  sur rôle inconnu — une typo n'autorise plus tout le monde). Nouvelle
+  exception `JWKSKeyUnknownError`.
+- **Migrations strictes** (`database.py`) : splitter SQL conscient des
+  chaînes quotées et des apostrophes dans les commentaires (bug 2.30.2 que
+  le `sql.split(';')` réintroduisait) ; une migration partiellement échouée
+  n'est PLUS marquée appliquée (log ERROR, re-jouée au boot — idempotence
+  exigée) ; `apply_migrations(migrations_dir=..., engine=...)` injectable
+  pour les tests ; multi-dossiers socle 090+ / app 001-08x conservé.
+- **Storage confiné** (`storage.py`) : `_get_file_path` résout et refuse
+  toute sortie de `base_path` (owner/category dégénérés refusés) ;
+  `_sanitize_path` neutralise les `..` consécutifs ; `delete_file` confiné
+  (une traversée `../` ne supprime plus hors storage) ; `import_file` lit
+  la source en `aiofiles` (plus aucun `open()` bloquant).
+- **Outbox crash-safe** (`outbox.py`) : le claim `in_progress` pose un
+  heartbeat `next_retry_at` (+600 s) — un message interrompu par un
+  crash/restart est REPRIS au lieu d'être perdu ; `FOR UPDATE SKIP LOCKED`
+  (deux workers ne prennent plus le même message, PostgreSQL) ; fix dead
+  code dans `cleanup_old_messages` (log inatteignable après `return`).
+- **hub_client** : le fichier credentials passe à 3 lignes (version de
+  l'app au dernier enregistrement effectif) — `register()` détecte une
+  montée de version et refait un enregistrement complet (rotation M2M) ;
+  fichier legacy 2 lignes toléré (version inconnue → ré-enregistrement).
+  Ancres `depends.yaml` élargies conservées.
+- **Backup download en streaming** (`routes/backup.py`) : `FileResponse`
+  depuis le disque via `resolve_path` — le ZIP n'est plus chargé en RAM
+  (`BytesIO` → OOM sur gros backups).
+- **Allowlist IA `m2m_share`** (nouveau module + `m2m_share.yaml.example`) :
+  `build_app_catalog(..., base_dir=...)` annote `shared: True` + bloc `ia`
+  sur les endpoints déclarés — défaut fermé (sans YAML, rien n'est
+  partagé), garde anti-fuite (path password|secret|credential|token
+  refusé), `klass_effective` dérivé du verbe. Câblé dans l'endpoint
+  `/api/m2m/catalog` : `base_dir` résolu depuis le cwd de l'app
+  (`resolve_base_dir(cwd/main.py)` — jamais le package socle, installé en
+  site-packages). Fusion avec les apports
+  socle conservés : `EXCLUDED_PREFIXES` (`/api/admin`, `/api/dispatch/admin`)
+  et `_extract_request_body` multipart/form-data.
+- **Entrypoint** : `/app/DATA` ajouté à la liste des volumes réparés
+  (opt-in root + fail-fast inchangés, gardes `[-d]` → apps sans DATA
+  inchangées).
+- **Pydantic v2** : `SettingsConfigDict`/`ConfigDict` (fin des `class
+  Config` dépréciés, retraits prévus en pydantic v3).
+
+Décisions de gouvernance associées (30/10/2026) : allowlist IA au socle ;
+auth durcie absorbée en 2.28.0 avec banc de qualification exemple-app
+obligatoire avant merge ; politique migrations = stricte ; outbox multi-
+workers absorbé sous pin `sqlalchemy>=2.0.25,<2.1` (maintenu).
+
+---
+
 ## [2.27.0] - 14 octobre 2026
 
 ### ⚡ Setting BACKUP_INCLUDE_FILES — exclure les binaires du backup (apps stockage)

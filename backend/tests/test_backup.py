@@ -402,19 +402,19 @@ class TestBackupDownload:
     @pytest.mark.asyncio
     async def test_download_success(self, admin_client, mock_storage_manager):
         """Téléchargement réussi."""
-        # Créer un faux ZIP
+        # Créer un vrai ZIP dans le storage (contrat streaming : FileResponse)
         zip_buffer = io.BytesIO()
         with zipfile.ZipFile(zip_buffer, "w") as zf:
             zf.writestr("data.json", '{"test": true}')
-        zip_content = zip_buffer.getvalue()
-        
-        mock_storage_manager.read_file.return_value = zip_content
-        
+        zip_path = mock_storage_manager.base_path / "_system" / "backups" / "backup_test-id.zip"
+        zip_path.parent.mkdir(parents=True, exist_ok=True)
+        zip_path.write_bytes(zip_buffer.getvalue())
+
         response = await admin_client.get(
             "/api/admin/backup/download",
             params={"backup_id": "test-id"}
         )
-        
+
         assert response.status_code == 200
         assert response.headers["content-type"] == "application/zip"
 

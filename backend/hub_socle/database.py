@@ -37,6 +37,11 @@ async_session_maker = async_sessionmaker(
 )
 
 
+# Alias de l'engine global (permet à apply_migrations(engine=...) d'avoir un
+# paramètre nommé naturellement sans masquer la globale).
+_default_engine = engine
+
+
 async def get_db() -> AsyncGenerator[AsyncSession, None]:
     """
     Dépendance FastAPI pour obtenir une session de base de données.
@@ -89,9 +94,76 @@ async def close_db():
 
 
 def _strip_sql_comments(sql_block: str) -> str:
-    """Retire les lignes de commentaires SQL (--) d'un bloc et renvoie le SQL nettoyé."""
-    lines = [line for line in sql_block.splitlines() if not line.strip().startswith('--')]
-    return '\n'.join(lines).strip()
+    """Retire les commentaires SQL (--) d'un bloc : lignes entières ET fins de
+    ligne, en ignorant les occurrences de '--' placées dans une chaîne quotée
+    ('...' avec échappement '' en SQL).
+
+    Doit être appelé AVANT _split_sql_statements : une apostrophe dans un
+    commentaire (« d'ingestion ») ouvre sinon une chaîne fantôme dans le
+    splitter, qui avale tous les ';' suivants et fusionne la migration entière
+    en un statement → échec systématique, migration jamais appliquée
+    (bug 2.30.2 : fresh-install bloquée, ex. exports 003/006).
+    """
+    cleaned_lines: list[str] = []
+    for line in sql_block.splitlines():
+        out: list[str] = []
+        in_string = False
+        i = 0
+        while i < len(line):
+            ch = line[i]
+            if in_string:
+                out.append(ch)
+                if ch == "'":
+                    if i + 1 < len(line) and line[i + 1] == "'":
+                        out.append("'")  # '' échappé → un seul quote
+                        i += 1
+                    else:
+                        in_string = False
+            elif ch == "'":
+                in_string = True
+                out.append(ch)
+            elif ch == '-' and line[i + 1:i + 2] == '-':
+                break  # commentaire → on coupe jusqu'à la fin de ligne
+            else:
+                out.append(ch)
+            i += 1
+        cleaned_lines.append(''.join(out).rstrip())
+    return '\n'.join(cleaned_lines).strip()
+
+
+def _split_sql_statements(sql: str) -> list[str]:
+    """Split un script SQL sur ';' en ignorant les points-virgules placés
+    dans des chaînes quotées ('...' avec échappement '' en SQL).
+
+    Un split naïf sur ';' casse les statements contenant une valeur du type
+    VALUES ('a;b') — le statement tronqué échoue et la donnée est perdue.
+    """
+    statements: list[str] = []
+    buf: list[str] = []
+    in_string = False
+    i = 0
+    while i < len(sql):
+        ch = sql[i]
+        if in_string:
+            buf.append(ch)
+            if ch == "'":
+                if i + 1 < len(sql) and sql[i + 1] == "'":
+                    buf.append("'")  # '' échappé → un seul quote
+                    i += 1
+                else:
+                    in_string = False
+        elif ch == "'":
+            in_string = True
+            buf.append(ch)
+        elif ch == ';':
+            statements.append("".join(buf))
+            buf = []
+        else:
+            buf.append(ch)
+        i += 1
+    if buf:
+        statements.append("".join(buf))
+    return statements
 
 
 def _migrations_dirs() -> list[Path]:
@@ -100,16 +172,34 @@ def _migrations_dirs() -> list[Path]:
     return [d for d in dirs if d.is_dir()]
 
 
-async def apply_migrations():
+async def apply_migrations(
+    migrations_dir: Path = None,
+    engine=None,
+):
     """
-    Applique automatiquement les migrations SQL depuis le dossier migrations/.
+    Applique automatiquement les migrations SQL depuis les dossiers de
+    migrations (socle 090+ puis app 001-08x, fusion triée par nom de fichier).
     Utilise une table schema_migrations pour suivre les migrations appliquées.
     Les fichiers doivent suivre le format NNN_description.sql (ex: 001_add_column.sql).
-    
+
     Chaque statement est isolé via SAVEPOINT pour éviter qu'un échec
     (ex: colonne déjà existante) n'avorte toute la transaction PostgreSQL.
+
+    Fiabilité : une migration n'est marquée « appliquée » que si TOUS ses
+    statements passent. En cas d'échec partiel, elle n'est PAS enregistrée
+    (log ERROR) et sera re-jouée au prochain démarrage — les migrations
+    doivent donc être idempotentes (IF NOT EXISTS, ALTER tolérant, etc.).
+
+    Args:
+        migrations_dir: dossier unique de migrations (défaut : multi-dossiers
+            socle + app via _migrations_dirs()) — injectable pour les tests.
+        engine: engine SQLAlchemy async cible (défaut : engine global).
     """
-    dirs = _migrations_dirs()
+    if migrations_dir is None:
+        dirs = _migrations_dirs()
+    else:
+        dirs = [Path(migrations_dir)]
+    dirs = [d for d in dirs if d.is_dir()]
     if not dirs:
         logger.info("ℹ️ Pas de dossier migrations — aucune migration à appliquer")
         return
@@ -119,13 +209,16 @@ async def apply_migrations():
     if not migration_files:
         return
 
-    async with engine.begin() as conn:
+    target_engine = engine or _default_engine
+
+    async with target_engine.begin() as conn:
         # Créer la table de suivi si elle n'existe pas
+        # (CURRENT_TIMESTAMP : accepté par PostgreSQL ET SQLite)
         await conn.execute(text("""
             CREATE TABLE IF NOT EXISTS schema_migrations (
                 version VARCHAR(10) PRIMARY KEY,
                 filename VARCHAR(255) NOT NULL,
-                applied_at TIMESTAMP DEFAULT NOW()
+                applied_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
         """))
 
@@ -141,8 +234,13 @@ async def apply_migrations():
 
             logger.info(f"📦 Application de la migration {mf.name}...")
             sql = mf.read_text()
-            for statement in sql.split(';'):
-                statement = _strip_sql_comments(statement)
+            failed_statements = 0
+            # Strip des commentaires AVANT le split : une apostrophe dans un
+            # commentaire (« d'ingestion ») ouvre sinon une chaîne fantôme dans
+            # le splitter → tous les ';' avalés → un seul statement fusionné →
+            # migration jamais appliquée (bug 2.30.2, ex. exports 003/006).
+            for statement in _split_sql_statements(_strip_sql_comments(sql)):
+                statement = statement.strip()
                 if statement:
                     try:
                         await conn.execute(text("SAVEPOINT migration_stmt"))
@@ -150,7 +248,18 @@ async def apply_migrations():
                         await conn.execute(text("RELEASE SAVEPOINT migration_stmt"))
                     except Exception as e:
                         await conn.execute(text("ROLLBACK TO SAVEPOINT migration_stmt"))
-                        logger.warning(f"Migration {mf.name} statement ignoré: {e}")
+                        failed_statements += 1
+                        logger.warning(f"Migration {mf.name} statement en échec: {e}")
+
+            if failed_statements:
+                # NE PAS marquer appliquée : elle sera re-jouée au prochain
+                # démarrage (les statements déjà passés doivent être idempotents).
+                logger.error(
+                    f"❌ Migration {mf.name} partiellement appliquée "
+                    f"({failed_statements} statement(s) en échec) — NON marquée "
+                    f"appliquée, nouvelle tentative au prochain démarrage"
+                )
+                continue
 
             await conn.execute(text(
                 "INSERT INTO schema_migrations (version, filename) VALUES (:v, :f)"

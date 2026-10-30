@@ -29,7 +29,7 @@ from typing import Any, Dict, List
 from decimal import Decimal
 from pathlib import Path
 from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Form
-from fastapi.responses import StreamingResponse
+from fastapi.responses import StreamingResponse, FileResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import text, inspect
 import logging
@@ -745,19 +745,19 @@ async def download_backup(
     """
     backup_filename = f"backup_{backup_id}.zip"
     backup_path = f"_system/backups/{backup_filename}"
-    
-    content = await storage_manager.read_file(backup_path)
-    if not content:
+
+    zip_abs_path = storage_manager.resolve_path(backup_path)
+    if zip_abs_path is None:
         raise HTTPException(status_code=404, detail="Backup non trouvé")
-    
+
     logger.info(f"📥 Téléchargement backup {backup_id} par {user.sub}")
-    
-    return StreamingResponse(
-        io.BytesIO(content),
+
+    # Streaming depuis le disque : la RAM ne charge jamais le ZIP entier
+    return FileResponse(
+        path=str(zip_abs_path),
         media_type="application/zip",
         headers={
             "Content-Disposition": f'attachment; filename="{settings.APP_SLUG}_backup_{backup_id}.zip"',
-            "Content-Length": str(len(content))
         }
     )
 
