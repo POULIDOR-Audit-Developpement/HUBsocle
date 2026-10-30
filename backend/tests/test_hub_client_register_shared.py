@@ -18,12 +18,18 @@ from hub_socle.hub_client import HubClient
 
 
 def _write_cached_credentials(monkeypatch, tmp_path, client_id="sa_cached", secret="secret_cached"):
-    """Prépare un fichier de credentials → register() prend le chemin « cache »."""
+    """Prépare un fichier de credentials → register() prend le chemin « cache ».
+
+    3e ligne = version courante : le chemin « sync simple » exige que la
+    version du dernier enregistrement corresponde à APP_VERSION — un fichier
+    dont la version diffère (ou legacy 2 lignes) déclenche un register complet.
+    """
+    from hub_socle.config import APP_VERSION
     monkeypatch.setattr(
         hub_client_module, "CREDENTIALS_FILE", str(tmp_path / ".hub_credentials")
     )
     with open(hub_client_module.CREDENTIALS_FILE, "w") as f:
-        f.write(f"{client_id}\n{secret}")
+        f.write(f"{client_id}\n{secret}\n{APP_VERSION}")
 
 
 def _mock_http():

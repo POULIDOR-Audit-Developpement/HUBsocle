@@ -115,7 +115,19 @@ async def test_register_sends_deps_even_with_cached_credentials(monkeypatch, tmp
     with patch("hub_socle.hub_client.DEPENDS_BACKEND_FILE", f), patch(
         "hub_socle.hub_client.DEPENDS_ROOT_FILE", Path("/nonexistent/depends.yaml")
     ):
-        monkeypatch.setattr(client, "_load_credentials_from_file", lambda: True)
+        # Credentials en cache avec la version COURANTE → chemin « sync simple »
+        # (un fichier dont la version diffère déclenche désormais un register complet).
+        from hub_socle.config import APP_VERSION as _app_version
+
+        def _fake_load_credentials():
+            client._credentials = HubCredentials(
+                client_id="sa_cached",
+                client_secret="secret_cached",
+                version=_app_version,
+            )
+            return True
+
+        monkeypatch.setattr(client, "_load_credentials_from_file", _fake_load_credentials)
 
         calls = []
         async def fake_call(endpoint, method="GET", **kwargs):
