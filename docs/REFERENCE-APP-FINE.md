@@ -2,8 +2,11 @@
 
 > Document de référence vivant : le pattern validé en production par l'app pilote
 > **exemple-app** et durci par le **canari `canary-socle`** (socle 2.22.5,
-> commit `bdb44d9`, 2026-09-10). Toute nouvelle app fine doit respecter ce pattern.
-> Le générateur `INITIALISE.py` (racine HUBsocle) produit une app conforme clé en main.
+> commit `bdb44d9`, 2026-09-10 ; **re-créé à jour du socle 2.29.0** le 2026-10-30 —
+> `APPS/canary-socle`, module `validation/` 12 checks + banc E2E
+> `scripts/banc/banc_canary.py`, exit code CI). Toute nouvelle app fine doit
+> respecter ce pattern. Le générateur `INITIALISE.py` (racine HUBsocle) produit
+> une app conforme clé en main.
 
 **Sources de vérité** (ne jamais modifier, uniquement lire/copier) :
 - `APPS/exemple-app` — app pilote socle-native en production
