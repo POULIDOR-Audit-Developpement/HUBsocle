@@ -47,7 +47,10 @@ livrée avec ses tests (portés du template) : suite 256 → 312 tests.
   `build_app_catalog(..., base_dir=...)` annote `shared: True` + bloc `ia`
   sur les endpoints déclarés — défaut fermé (sans YAML, rien n'est
   partagé), garde anti-fuite (path password|secret|credential|token
-  refusé), `klass_effective` dérivé du verbe. Fusion avec les apports
+  refusé), `klass_effective` dérivé du verbe. Câblé dans l'endpoint
+  `/api/m2m/catalog` : `base_dir` résolu depuis le cwd de l'app
+  (`resolve_base_dir(cwd/main.py)` — jamais le package socle, installé en
+  site-packages). Fusion avec les apports
   socle conservés : `EXCLUDED_PREFIXES` (`/api/admin`, `/api/dispatch/admin`)
   et `_extract_request_body` multipart/form-data.
 - **Entrypoint** : `/app/DATA` ajouté à la liste des volumes réparés

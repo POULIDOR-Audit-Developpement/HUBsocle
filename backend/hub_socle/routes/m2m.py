@@ -10,7 +10,9 @@ from hub_socle.config import get_settings
 from hub_socle.auth import get_current_user, require_role, require_service_account, TokenPayload
 from hub_socle.hub_client import hub_client
 from hub_socle.m2m_catalog import build_app_catalog
+from hub_socle.m2m_share import resolve_base_dir
 from fastapi import Request
+from pathlib import Path
 from hub_socle.schemas_core import (
     ServiceDiscoveryResponse, DiscoveredServiceResponse
 )
@@ -235,4 +237,8 @@ async def m2m_catalog(
         name=settings.APP_NAME,
         description=getattr(settings, "APP_DESCRIPTION", None),
         version=getattr(settings, "APP_VERSION", None),
+        # Allowlist IA : résolue depuis le cwd de l'APP (jamais du package
+        # socle, installé en site-packages). Défaut fermé : sans YAML,
+        # resolve_base_dir retourne None → aucun endpoint partagé.
+        base_dir=resolve_base_dir(str(Path.cwd() / "main.py")),
     )
