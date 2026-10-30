@@ -14,7 +14,7 @@ from fastapi import Depends, HTTPException, status, Request
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from typing import Optional, Callable, Any
 from functools import wraps
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import IntEnum
 from pathlib import Path
 from datetime import datetime, timedelta, timezone
@@ -86,7 +86,8 @@ class TokenPayload:
     exp: int  # Expiration timestamp
     iat: int  # Issued at timestamp
     jti: str  # Token ID unique
-    
+    roles: list = field(default_factory=list)  # Rôles globaux (claim JWT `roles`, compat métier)
+
     def get_app_role(self, app_slug: str) -> Optional[str]:
         """Retourne le rôle pour une application spécifique."""
         return self.apps.get(app_slug)
@@ -99,10 +100,16 @@ class TokenPayload:
         return 0
     
     def is_service_account(self) -> bool:
-        """Vérifie si c'est un service account (M2M)."""
+        """Vérifie si c'est un service account (M2M).
+
+        Trois signaux acceptés : le type de token (`service`/`service_account`),
+        le claim global `roles` portant `service_account`, ou un rôle app
+        littéral `service` (port exemple-app 2.29.0).
+        """
         return (
-            self.token_type in ("service", "service_account") or 
-            "service" in self.apps.values()
+            self.token_type in ("service", "service_account")
+            or "service_account" in self.roles
+            or "service" in self.apps.values()
         )
 
 
@@ -507,6 +514,7 @@ class HubAuth:
                 exp=payload.get("exp", 0),
                 iat=payload.get("iat", 0),
                 jti=payload.get("jti", ""),
+                roles=payload.get("roles", []),
             )
             
         except jwt.ExpiredSignatureError:
@@ -797,6 +805,54 @@ def require_role(min_role: str):
     role_checker.__auth_level__ = min_role
     role_checker.__auth_roles__ = (min_role,)
     return role_checker
+
+
+def require_role_or_service(min_role: str):
+    """
+    Dépendance pour exiger un rôle minimum OU un service account (M2M).
+
+    Permet aux utilisateurs avec le rôle requis ET aux service accounts
+    d'accéder à l'endpoint. Utile pour les endpoints admin qui doivent
+    aussi être accessibles par d'autres services via M2M.
+
+    Args:
+        min_role: Rôle minimum requis pour les utilisateurs humains
+
+    Raises:
+        ValueError: si min_role n'est pas un rôle connu — fail-closed :
+            une typo ne doit jamais silencieusement autoriser tout le monde.
+    """
+    if min_role not in ROLE_MAPPING:
+        raise ValueError(
+            f"require_role_or_service({min_role!r}): rôle inconnu. "
+            f"Rôles valides: {sorted(ROLE_MAPPING)}"
+        )
+    min_level = ROLE_MAPPING.get(min_role, 0)
+    settings = get_settings()
+
+    async def role_or_service_checker(
+        user: TokenPayload = Depends(get_current_user)
+    ) -> TokenPayload:
+        # Service account (M2M) → autorisé sans vérification de rôle app
+        if user.is_service_account():
+            logger.debug(f"✅ Accès M2M autorisé pour {user.sub}")
+            return user
+
+        # Sinon, vérifier le rôle pour cette application uniquement
+        user_level = user.get_app_role_level(settings.APP_SLUG)
+
+        if user_level < min_level:
+            role_name = user.get_app_role(settings.APP_SLUG) or "aucun"
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=f"Rôle insuffisant. Requis: {min_role}, Actuel: {role_name}"
+            )
+
+        return user
+
+    role_or_service_checker.__auth_level__ = min_role
+    role_or_service_checker.__auth_roles__ = (min_role,)
+    return role_or_service_checker
 
 
 def require_any_role(*roles: str):

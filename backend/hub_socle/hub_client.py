@@ -251,6 +251,26 @@ class HubClient:
             logger.debug(f"Pas de credentials en cache: {e}")
         return False
 
+    def _load_credentials_from_env(self) -> bool:
+        """Charge les credentials M2M depuis les variables d'environnement si fournies.
+
+        Déploiements pilotés : M2M_CLIENT_ID/M2M_CLIENT_SECRET dans l'env.
+        Version inconnue → le register complet (rotation M2M) s'exécutera.
+        """
+        settings = get_settings()
+        client_id = (getattr(settings, "M2M_CLIENT_ID", None) or "").strip()
+        client_secret = (getattr(settings, "M2M_CLIENT_SECRET", None) or "").strip()
+        if not client_id or not client_secret:
+            return False
+
+        self._credentials = HubCredentials(
+            client_id=client_id,
+            client_secret=client_secret,
+        )
+        self._save_credentials_to_file()
+        logger.info("🔑 Credentials M2M chargés depuis l'environnement")
+        return True
+
     def _clear_cached_credentials(self) -> None:
         """Supprime les credentials locaux devenus invalides."""
         self._credentials = None
@@ -348,6 +368,11 @@ class HubClient:
                 return await self._do_register()
             await self._sync_state_to_hub()
             return True
+
+        # Fallback : credentials M2M fournis par l'environnement
+        # (déploiements pilotés — version inconnue → register complet)
+        if self._load_credentials_from_env():
+            return await self._do_register()
 
         # Utiliser un lock fichier pour éviter les enregistrements concurrents
         lock_file = None
@@ -912,6 +937,51 @@ class HubClient:
         services = await self.discover_services(force_refresh=force_refresh)
         return services.get(slug)
     
+    async def resolve_service_slug(self, base_slug: str, force_refresh: bool = False) -> Optional[str]:
+        """
+        Résout le slug réel d'un service depuis un slug de base.
+
+        Les environnements suffixent les slugs (ex: "salarie" → "salarie-exemplelab"
+        en lab). Règles :
+        1. correspondance exacte → base_slug
+        2. sinon candidats préfixés "{base_slug}-" : on préfère celui dont le
+           suffixe correspond à l'environnement de l'app (suffixe de APP_SLUG),
+           sinon le plus court.
+        3. aucune correspondance → None
+
+        Le résultat est mis en cache (cohérent avec le cache discovery 60s).
+        """
+        cache = getattr(self, "_slug_resolution_cache", None)
+        if cache is None:
+            cache = self._slug_resolution_cache = {}
+
+        if not force_refresh and base_slug in cache:
+            return cache[base_slug]
+
+        services = await self.discover_services(force_refresh=force_refresh)
+
+        resolved: Optional[str] = None
+        if base_slug in services:
+            resolved = base_slug
+        else:
+            candidates = [s for s in services if s.startswith(f"{base_slug}-")]
+            if candidates:
+                own_suffix = ""
+                app_slug = get_settings().APP_SLUG or ""
+                if "-" in app_slug:
+                    own_suffix = app_slug.rsplit("-", 1)[-1]
+                for candidate in candidates:
+                    if own_suffix and candidate.rsplit("-", 1)[-1] == own_suffix:
+                        resolved = candidate
+                        break
+                if resolved is None:
+                    resolved = sorted(candidates, key=len)[0]
+
+        cache[base_slug] = resolved
+        if resolved and resolved != base_slug:
+            logger.info(f"🔁 Slug '{base_slug}' résolu vers '{resolved}' (environnement suffixé)")
+        return resolved
+
     async def call_discovered_service(
         self,
         service_slug: str,
