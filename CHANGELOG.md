@@ -3,6 +3,36 @@
 Toutes les évolutions du socle applicatif POULIDOR.
 Format Keep a Changelog, versioning SemVer. VERSION = source de vérité.
 
+## [2.29.0] - 30 octobre 2026
+
+### ⚡ Upstream des extensions téléphonie + exemple-app (pré-requis vague B8-1)
+
+Les deux apps de la première vague de migration app fine portaient des
+correctifs/extensions génériques — elles vivent désormais au socle, chacune
+avec ses tests portés (suite 323 → 342).
+
+- **Restore clear_existing FK-safe** (`routes/backup.py`) : phase de vidage
+  en ordre topologique INVERSE avec savepoint par DELETE — un parent
+  supprimé avant ses enfants ne viole plus la FK et n'abort plus la
+  transaction PostgreSQL entière (bugs exemple-app 06/09 et
+  exemple-app 24/10). `fk_deps` calculé une seule fois avant le clear
+  et réutilisé pour l'ordre d'import.
+- **`require_role_or_service(min_role)`** (`auth.py`) : endpoints accessibles
+  aux users avec le rôle requis ET aux service accounts M2M. Fail-closed
+  (ValueError sur rôle inconnu).
+- **Claim JWT `roles`** (`TokenPayload.roles`) + `is_service_account()`
+  étendu : type de token, claim global `service_account`, ou rôle app
+  littéral `service` (port exemple-app).
+- **`hub_client.resolve_service_slug(base_slug)`** : résolution des slugs
+  suffixés par environnement (`salarie` → `salarie-exemplelab` en lab),
+  préférence au suffixe de APP_SLUG, cache — sans elle les syncs
+  inter-apps sont silencieusement inopérants en lab (port exemple-app).
+- **Credentials M2M depuis l'env** (`hub_client` + `config`) : fallback
+  `M2M_CLIENT_ID`/`M2M_CLIENT_SECRET` quand aucun fichier credentials —
+  version inconnue → register complet au premier boot (port exemple-app).
+
+---
+
 ## [2.28.0] - 30 octobre 2026
 
 ### ⚡ Absorption des durcissements du template HUBapp (phase A de la conversion app fine)
