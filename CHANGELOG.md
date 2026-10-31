@@ -3,6 +3,25 @@
 Toutes les évolutions du socle applicatif POULIDOR.
 Format Keep a Changelog, versioning SemVer. VERSION = source de vérité.
 
+## [2.30.5] - 1er novembre 2026
+
+### ⚡ Upstream exemple-app — CatchExceptionsMiddleware + cors_methods (pré-requis migration app fine)
+
+Porté de exemple-app 0.21.3 (upstream vague B8, avant sa migration app fine) :
+
+- **`hub_socle/middlewares.py`** : `CatchExceptionsMiddleware` — une exception
+  non gérée renvoie un **500 JSON** retraversé par CORS (en-têtes présents).
+  Ajouté PAR DÉFAUT par `create_app`, positionné plus **interne** que
+  CORSMiddleware (ordre inversé = 500 sans en-têtes, masquée côté navigateur
+  comme « CORS Missing Allow Origin »). Test `tests/test_middlewares.py`.
+- **`create_app(cors_methods=...)`** : personnalise `allow_methods` du
+  CORSMiddleware (défaut inchangé GET/POST/PUT/DELETE/OPTIONS) — une app qui
+  expose du PATCH passe sa liste (exemple-app : toggle de visibilité).
+
+Suite socle : 346 passed (331 + 5 portés). Aucun changement pour les apps
+existantes sans PATCH ni test sur le format 500 brut.
+
+## [2.30.4] - 31 octobre 2026
 ## [2.30.4] - 31 octobre 2026
 
 ### 📦 Outils de test embarqués dans l'image runtime (make test-docker des apps fines)
