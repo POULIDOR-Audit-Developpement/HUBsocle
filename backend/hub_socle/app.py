@@ -109,6 +109,7 @@ def create_app(
     settings_extra: Optional[dict[str, tuple[type, Any]]] = None,
     services_overrides: Optional[dict[str, Any]] = None,
     setup_logging: bool = True,
+    cors_methods: Optional[Sequence[str]] = None,
 ) -> FastAPI:
     """Construit l'application FastAPI : socle + extensions métier.
 
@@ -116,6 +117,10 @@ def create_app(
     du Hub (format ISO 8601 UTC, niveau LOG_LEVEL) pour toute l'app.
     Passer False si l'app consommatrice gère elle-même sa configuration
     de logging (cf. hub_socle.logging_config.setup_logging).
+
+    cors_methods : liste allow_methods du CORSMiddleware (défaut
+    GET/POST/PUT/DELETE/OPTIONS) — une app qui expose du PATCH passe sa
+    propre liste (porté de exemple-app 0.21.3).
     """
     if setup_logging:
         from hub_socle.logging_config import setup_logging as _setup_logging
@@ -219,8 +224,16 @@ def create_app(
         f"https://127.0.0.1:{settings.FRONTEND_PORT + 1}",
         f"https://{settings.app_host}:{settings.FRONTEND_PORT + 1}",
     ]
+    # CatchExceptionsMiddleware doit être PLUS INTERNE que CORS : ajouté
+    # d'abord, il devient le plus proche de la route — la 500 JSON qu'il
+    # produit remonte ensuite dans CORSMiddleware (plus externe) et porte
+    # les en-têtes CORS (porté de exemple-app 0.21.3 ; ordre inversé = 500
+    # sans en-têtes, masquée côté navigateur).
+    from hub_socle.middlewares import CatchExceptionsMiddleware
+    app.add_middleware(CatchExceptionsMiddleware)
     app.add_middleware(CORSMiddleware, allow_origins=cors_origins, allow_credentials=True,
-                       allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+                       allow_methods=list(cors_methods) if cors_methods
+                       else ["GET", "POST", "PUT", "DELETE", "OPTIONS"],
                        allow_headers=["Authorization", "Content-Type"])
     for mw_class, mw_kwargs in (middlewares_extra or []):
         app.add_middleware(mw_class, **mw_kwargs)
