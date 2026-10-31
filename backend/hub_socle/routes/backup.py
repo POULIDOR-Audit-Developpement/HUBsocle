@@ -1213,7 +1213,7 @@ async def sync_from_hub(
         result = await hub_client.call_hub_endpoint(
             endpoint=restore_endpoint,
             method="POST",
-            data={
+            json={
                 "clear_existing": clear_existing
             },
             timeout=300.0  # Timeout plus long pour la restauration
