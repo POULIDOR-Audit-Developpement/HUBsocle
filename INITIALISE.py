@@ -1440,6 +1440,13 @@ def parse_args(argv=None):
                         help="Sous-réseau Docker CIDR (défaut : premier 10.50.N.0/24 libre, sweep docker network inspect)")
     parser.add_argument("--no-symlink", action="store_true",
                         help="Ne pas créer le symlink dev 'socle' vers HUBsocle")
+    parser.add_argument("--github", default=None, metavar="ORG",
+                        help="Org GitHub — après génération, crée le repo distant "
+                             "<org>/<slug> (privé) et pousse (gh CLI requis)")
+    parser.add_argument("--adopt", action="store_true",
+                        help="Cible = un clone EXISTANT du template (bouton GitHub "
+                             "'Use this template') : génère en place, committe sur "
+                             "l'historique existant, conserve l'origine")
     return parser.parse_args(argv)
 
 
@@ -1459,10 +1466,18 @@ def main(argv=None) -> None:
         apps_root = poulidor_root / "APPS"
         base = apps_root if apps_root.is_dir() else Path.cwd()
         target = (base / args.slug).resolve()
-    if target.exists():
-        fail(f"Le répertoire cible existe déjà : {target}\n"
-             f"   Choisis un autre --target ou supprime-le d'abord.")
-    target.parent.mkdir(parents=True, exist_ok=True)
+    if args.adopt:
+        if not args.target:
+            fail("--adopt requiert --target (le clone GitHub 'Use this template')", 2)
+        if not target.is_dir():
+            fail(f"--adopt : la cible n'existe pas ou n'est pas un dossier : {target}\n"
+                 f"   Clone d'abord le template (bouton 'Use this template' ou git clone), "
+                 f"puis relance avec --adopt.", 2)
+    else:
+        if target.exists():
+            fail(f"Le répertoire cible existe déjà : {target}\n"
+                 f"   Choisis un autre --target ou supprime-le d'abord.")
+        target.parent.mkdir(parents=True, exist_ok=True)
 
     # --- ressources locales (aucun réseau) ---
     # Ports déclarés par les apps existantes (APPS/*/.env) : réservés même
@@ -1499,7 +1514,8 @@ def main(argv=None) -> None:
     warnings: list[str] = []
 
     # --- arborescence ---
-    target.mkdir(parents=True)
+    if not args.adopt:
+        target.mkdir(parents=True)
     for rel, content in build_files(tokens).items():
         if content is None:  # .gitignore : assemblé APRÈS copy_infra
             continue
@@ -1526,15 +1542,16 @@ def main(argv=None) -> None:
             warnings.append(f"symlink socle non créé ({e}) — "
                             f"crée-le à la main : ln -s {socle_relpath} socle")
 
-    # --- git init -b main + commit 0.1.0 ---
+    # --- git : init (nouveau repo) ou commit en place (--adopt) + commit 0.1.0 ---
     def git(*gargs: str) -> subprocess.CompletedProcess:
         return subprocess.run(["git", "-C", str(target), *gargs],
                               capture_output=True, text=True)
 
-    init = git("init", "-b", "main")
-    if init.returncode != 0:
-        git("init")
-        git("symbolic-ref", "HEAD", "refs/heads/main")
+    if not args.adopt:
+        init = git("init", "-b", "main")
+        if init.returncode != 0:
+            git("init")
+            git("symbolic-ref", "HEAD", "refs/heads/main")
     git("add", "-A")
     commit = subprocess.run(
         ["git", "-C", str(target), *git_identity_args(), "commit",
@@ -1543,6 +1560,19 @@ def main(argv=None) -> None:
     )
     if commit.returncode != 0:
         warnings.append(f"commit git échoué : {commit.stderr.strip()}")
+
+    # --- repo GitHub distant (--github ORG) : gh repo create + push ---
+    if args.github:
+        gh = subprocess.run(
+            ["gh", "repo", "create", f"{args.github}/{args.slug}",
+             "--private", "--source", str(target), "--remote", "origin", "--push"],
+            capture_output=True, text=True)
+        if gh.returncode != 0:
+            warnings.append(f"gh repo create échoué (repo distant non créé) : "
+                            f"{(gh.stderr or gh.stdout).strip()[:200]}\n"
+                            f"   Crée-le à la main puis : git -C {target} remote add origin "
+                            f"git@github.com:{args.github}/{args.slug}.git && "
+                            f"git -C {target} push -u origin main")
 
     # --- rapport ---
     for w in warnings:
