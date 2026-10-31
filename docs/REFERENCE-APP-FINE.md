@@ -107,6 +107,22 @@ app = create_app(routers=[items_router])
 > `endpoint` — le démo restait monté et **masquait le CRUD métier** (contrat
 > `title` répondu à la place de `name`). Ne plus utiliser.
 
+### Migrations SQL de l'app : auto-appliquées, pas de migration_hooks
+
+Le socle applique **automatiquement** les migrations de l'app depuis
+`/app/migrations` (fusion triée socle `090+` + app `001-08x`, table de suivi
+`schema_migrations` **partagée**) : une app migrée depuis le fork retrouve ses
+versions déjà appliquées — continuité sans rejeu.
+
+- **Ne PAS passer des fichiers SQL aux `migration_hooks`** : les hooks
+  tournent AVANT `init_db()` — un `ALTER TABLE` y échoue sur base neuve
+  (tables non encore créées). Les fichiers `.sql` restent dans
+  `backend/migrations/`, point final.
+- **Seeds / migrations de données** → `lifespan_extra` : enveloppant le
+  `yield`, ce lifespan tourne APRÈS `init_db()` / `apply_migrations()`, donc
+  sur des tables existantes (pattern `business_lifespan` de
+  exemple-app 0.17.0).
+
 ## 3. Commits explicites en fin de handler d'écriture (socle ≥ 2.22.5)
 
 Le teardown de la dépendance `get_db` (FastAPI ≥ 0.106) s'exécute **après**
@@ -117,6 +133,14 @@ immédiat → 404).
 **Règle** : `await db.commit()` en **dernière instruction** de chaque handler
 d'écriture (le teardown reste en filet). Test obligatoire dans chaque app :
 le **test 2-sessions** (cf. §7) qui prouve la visibilité immédiate.
+
+**Apps migrées depuis le fork** : auditer les handlers d'écriture — l'ancien
+`get_db` fork commitait au teardown AVANT la réponse (FastAPI < 0.106), les
+handlers utilisaient donc `db.flush()` sans `commit`. Portés tels quels, les
+écritures deviennent invisibles avec l'override `get_db` des tests (qui ne
+committe pas) : symptômes en cascade — POST puis POST-doublon renvoie 201 au
+lieu de 409, DELETE puis GET renvoie 200. Corriger systématiquement
+`flush()` → `commit()` (miroir exemple-app 0.17.0, 8 handlers).
 
 ## 4. Herméticité des tests
 
@@ -209,3 +233,8 @@ from hub_socle.database import Base, get_db
 | SQLite `:memory:` dans le test 2-sessions | la course n'est jamais détectée | fichier tmp (§7.2) |
 | conftest avec `setdefault` | fuite d'env atelier dans les tests | écrasement (§4) |
 | Endpoint approve Hub | `POST /api/apps/{slug}/approve` **exige** `{"approve": true}` ; assignments via clé `assignments` | cf. HUB_base |
+| **Volumes d'une app MIGRÉE** (noms historiques) | `APP_SLUG=exemple-app` ≠ volumes existants `exemple-app-*` → suivre le pattern `${APP_SLUG}-*` crée des volumes **vides** au redéploiement (perte prod) | préserver les noms explicites existants dans le compose (anti-collision déjà assurée), déviation commentée |
+| **APP_SLUG réel ≠ slug déduit du fork** | un fork avec `hub_app_slug` legacy (normalisation underscores→tirets) enregistre peut-être un autre slug que `APP_SLUG` | lire le slug réel : `GET /api/health` de l'app en prod AVANT d'écrire la config |
+| **flush() sans commit dans les handlers fork** | écritures invisibles (teardown socle après la réponse + override de test sans commit) | auditer et corriger `flush()` → `commit()` (§3) |
+| **Slugs de services M2M renommés** (suffixe `-v3`/env : `salarie` → `exemple-app-v3`) | lookup exact muet → appels M2M silencieusement inopérants | résoudre via `hub_client.resolve_service_slug()` avant chaque appel (config de base sans suffixe) + **sonde M2M réelle dans le conteneur** avant clôture |
+| **Mocks de tests métier fork** (`patch("services.x.hub_client")` locaux) | `resolve_service_slug` absent du mock → `TypeError: object MagicMock can't be used in 'await'` en masse | chaque mock local : `resolve_service_slug = AsyncMock(return_value=None)` ; slugs assertés via les **constantes du module**, jamais en littéral |
