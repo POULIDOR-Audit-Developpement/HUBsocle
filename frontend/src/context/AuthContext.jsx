@@ -91,6 +91,17 @@ export function AuthProvider({ children }) {
   const [unreadCount, setUnreadCount] = useState(0)
   const [activeMessages, setActiveMessages] = useState([])
 
+  // État du boot constaté SYNCHRONEMENT (aucun re-calcul au re-render) :
+  // une session app invalide + refresh token stocké → tentative de
+  // restauration silencieuse ; sans aucun token → vérification SSO auto.
+  // Ces états évitent le flash de l'écran « Se connecter » avant décision.
+  const [boot] = useState(() => ({
+    hasRefreshToken: Boolean(localStorage.getItem(config.storageKeys.refreshToken)),
+    hadErrorParam: new URLSearchParams(window.location.search).has('error'),
+  }))
+  const [restoring, setRestoring] = useState(() => !user && boot.hasRefreshToken)
+  const [ssoChecking, setSsoChecking] = useState(() => !user && !boot.hasRefreshToken)
+
   // URL du Hub avec support du proxy HTTPS
   const hubApiUrl = useMemo(() => 
     getHubApiUrl(appConfig.hubApiUrl), 
@@ -135,23 +146,28 @@ export function AuthProvider({ children }) {
     window.location.href = hubLoginUrl
   }, [appConfig.hubFrontendUrl])
 
-  const logout = useCallback(() => {
+  // Purge locale des tokens SANS redirection (échec de restauration silencieuse).
+  const purgeLocalTokens = useCallback(() => {
     localStorage.removeItem(config.storageKeys.accessToken)
     localStorage.removeItem(config.storageKeys.refreshToken)
     setToken(null)
     setUser(null)
-    
+  }, [])
+
+  const logout = useCallback(() => {
+    purgeLocalTokens()
+
     // Rediriger vers le Hub pour déconnexion complète
     const callbackUrl = encodeURIComponent(window.location.origin + window.location.pathname)
     const hubLogoutUrl = `${appConfig.hubFrontendUrl}?action=logout&callback=${callbackUrl}`
     console.log('🚪 Déconnexion via le Hub')
     window.location.href = hubLogoutUrl
-  }, [appConfig.hubFrontendUrl])
+  }, [appConfig.hubFrontendUrl, purgeLocalTokens])
 
   // Référence pour éviter le rafraîchissement en double
   const refreshingRef = useRef(false)
 
-  const refreshAccessToken = useCallback(async () => {
+  const refreshAccessToken = useCallback(async (quiet = false) => {
     const readStoredRefresh = () => localStorage.getItem(config.storageKeys.refreshToken)
     const initialRefresh = readStoredRefresh()
     if (!initialRefresh) {
@@ -211,8 +227,15 @@ export function AuthProvider({ children }) {
             return true
           }
 
-          console.error('❌ Échec rafraîchissement token')
-          logout()
+          console.error('❌ Échec rafraichissement token')
+          if (quiet) {
+            // Restauration silencieuse au boot : purge locale sans redirection —
+            // l'utilisateur reste sur l'app (l'auto-SSO prendra le relais si la
+            // session Hub est encore valide).
+            purgeLocalTokens()
+          } else {
+            logout()
+          }
           return false
         } finally {
           refreshingRef.current = false
@@ -222,7 +245,7 @@ export function AuthProvider({ children }) {
       console.error('❌ Erreur rafraîchissement token:', error)
       return false
     }
-  }, [hubApiUrl, logout])
+  }, [hubApiUrl, logout, purgeLocalTokens])
 
   // Refresh proactif du token AVANT expiration (place APRES refreshAccessToken)
   useEffect(() => {
@@ -245,6 +268,82 @@ export function AuthProvider({ children }) {
 
     return () => clearTimeout(timer)
   }, [token, refreshAccessToken])
+
+  // ===== Restauration de session au boot =====
+  // 1. Refresh token stocké + access token invalide → refresh silencieux
+  //    (l'app reçoit un refresh_token au lancement depuis le Hub).
+  // 2. Aucun token local → la session Hub vit dans le localStorage du Hub
+  //    (invisible depuis l'app) : passage par le Hub SSO, qui renvoie
+  //    immédiatement un token si une session dashboard existe. Sans session,
+  //    le Hub affiche son écran de connexion (comportement SSO standard).
+  // Garde-fous anti-boucle : une seule tentative par onglet (sessionStorage),
+  // jamais si le retour précédent portait ?error=, et jamais si le Hub est
+  // injoignable (health/detailed de l'app : endpoint public qui sonde le Hub).
+  const SSO_AUTO_FLAG = 'hub_sso_auto_done'
+  const bootDoneRef = useRef(false)
+
+  useEffect(() => {
+    if (bootDoneRef.current || !appConfig.loaded) return
+    if (user) {
+      bootDoneRef.current = true
+      setRestoring(false)
+      setSsoChecking(false)
+      return
+    }
+    bootDoneRef.current = true
+
+    const autoSso = async () => {
+      if (boot.hadErrorParam || sessionStorage.getItem(SSO_AUTO_FLAG)) {
+        console.log('🔒 Auto-SSO déjà tenté (ou retour en erreur) — écran de connexion')
+        setSsoChecking(false)
+        return
+      }
+      try {
+        const res = await fetch(`${appConfig.apiUrl}/api/health/detailed`, {
+          method: 'GET',
+          signal: AbortSignal.timeout(4000),
+        })
+        if (!res.ok) throw new Error(`HTTP ${res.status}`)
+        const data = await res.json()
+        const hubReachable = Boolean(data?.hub?.can_authenticate || data?.hub?.connected)
+        if (!hubReachable) {
+          console.log('🔒 Hub injoignable — pas de redirection SSO automatique')
+          setSsoChecking(false)
+          return
+        }
+      } catch (error) {
+        console.warn('🔒 Health check indisponible — pas de redirection SSO automatique:', error)
+        setSsoChecking(false)
+        return
+      }
+      console.log('🔐 Session Hub probable — redirection SSO automatique...')
+      sessionStorage.setItem(SSO_AUTO_FLAG, String(Date.now()))
+      setSsoChecking(true)
+      login()
+    }
+
+    const restoreOrCheck = async () => {
+      if (boot.hasRefreshToken) {
+        console.log('🔁 Restauration silencieuse de la session (refresh token stocké)...')
+        const restored = await refreshAccessToken(true)
+        if (restored) {
+          setRestoring(false)
+          return
+        }
+        // Refresh token mort : purge silencieuse déjà faite — la session
+        // Hub (dashboard) peut néanmoins rester valide → tentative auto-SSO.
+      }
+      await autoSso()
+      setRestoring(false)
+    }
+
+    restoreOrCheck()
+  }, [appConfig.loaded, appConfig.apiUrl, user, boot, refreshAccessToken, login])
+
+  // Session établie : lever le garde anti-boucle SSO de cet onglet.
+  useEffect(() => {
+    if (user) sessionStorage.removeItem(SSO_AUTO_FLAG)
+  }, [user])
 
   // Écouter les événements SSE du Hub pour les changements de permissions
   useEffect(() => {
@@ -476,6 +575,11 @@ export function AuthProvider({ children }) {
     user,
     token,
     isAuthenticated: !!user,
+    // Boot en cours : restauration silencieuse ou vérification SSO —
+    // les pages affichent un état « Connexion au Hub... » au lieu du
+    // flash de l'écran de connexion.
+    restoring,
+    ssoChecking,
     login,
     logout,
     authFetch,
