@@ -3,6 +3,24 @@
 Toutes les évolutions du socle applicatif POULIDOR.
 Format Keep a Changelog, versioning SemVer. VERSION = source de vérité.
 
+## [2.30.2] - 31 octobre 2026
+
+### 📄 Docs — retour d'expérience migration exemple-app (REFERENCE-APP-FINE)
+
+Capitalisation de la migration app fine exemple-app 0.17.0 (vague B8) :
+
+- **§2 (nouveau)** : « Migrations SQL de l'app : auto-appliquées, pas de
+  migration_hooks » — le socle applique `/app/migrations` (fusion triée,
+  `schema_migrations` partagée → continuité fork) ; les hooks tournent AVANT
+  `init_db` (un ALTER y échoue sur base neuve) ; seeds → `lifespan_extra`.
+- **§3** : audit `flush()` sans `commit()` pour les handlers fork (teardown
+  socle après la réponse — écritures invisibles avec l'override de test).
+- **§8 (5 nouveaux pièges)** : volumes d'une app migrée (préserver les noms
+  historiques explicites), `APP_SLUG` réel ≠ slug déduit du fork (lire
+  `/api/health`), `flush()` sans commit, slugs M2M renommés
+  (`resolve_service_slug` + sonde réelle), mocks de tests métier
+  (`resolve_service_slug` AsyncMock + constantes, pas de littéraux).
+
 ## [2.30.1] - 31 octobre 2026
 
 ### 📄 Hygiène de release — lap de version + rattrapages CHANGELOG
