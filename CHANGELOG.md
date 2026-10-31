@@ -3,6 +3,16 @@
 Toutes les évolutions du socle applicatif POULIDOR.
 Format Keep a Changelog, versioning SemVer. VERSION = source de vérité.
 
+## [2.29.4] - 31 octobre 2026
+
+### 📄 Docs (backfill CHANGELOG)
+- Rattrapage : la release 2.29.2 avait été mergée **sans entrée CHANGELOG**
+  (VERSION en avance sur le CHANGELOG — détecté lors de la release 2.29.3).
+  Entrée [2.29.2] ajoutée rétroactivement ci-dessous, documentée d'après le
+  commit 8527efb.
+- Corrigé au passage : badge de version du README resté en 2.25.0 (dérive),
+  aligné sur la version courante.
+
 ## [2.29.3] - 31 octobre 2026
 
 ### ⚡ Restauration silencieuse de session + auto-SSO au boot (frontend)
@@ -11,6 +21,15 @@ Format Keep a Changelog, versioning SemVer. VERSION = source de vérité.
 - refreshAccessToken(quiet=True) : échec 401 en restauration → purge locale SANS redirection logout (l'ancien comportement éjectait vers le Hub avec ?action=logout).
 - Nouveaux états exposés restoring / ssoChecking : les apps affichent « Connexion au Hub... » pendant le boot d'auth, aucun flash de l'écran de connexion. Le garde SSO est levé dès qu'une session est établie.
 - Banc : validé sur mon-app + Hub réel (auto-SSO, anti-boucle, chaîne refresh mort → purge → SSO, retour sans token → écran de connexion direct).
+
+## [2.29.2] - 31 octobre 2026
+
+### ⚡ Backup sync-from-hub : JSON body (422 Hub)
+- `sync_from_hub` (routes/backup.py) appelait `call_hub_endpoint` avec
+  `data=` : le body partait en form-encoded et le Hub répondait **422**.
+  Corrigé en `json=` (+ test de régression `test_backup_sync_from_hub.py`).
+- Trouvé par le canari canary-socle (commit 8527efb, mergé sans entrée
+  CHANGELOG à l'époque — voir [2.29.4]).
 
 ## [2.29.1] - 30 octobre 2026
 
