@@ -3,6 +3,19 @@
 Toutes les évolutions du socle applicatif POULIDOR.
 Format Keep a Changelog, versioning SemVer. VERSION = source de vérité.
 
+## [2.30.4] - 31 octobre 2026
+
+### 📦 Outils de test embarqués dans l'image runtime (make test-docker des apps fines)
+
+Les deps de test (`pytest`, `pytest-asyncio`, `pytest-cov`, `pytest-xdist`,
+`respx`) passent des optional-dependencies `dev` aux **dependencies runtime** :
+`make test-docker` des apps fines exécute pytest DANS le conteneur api
+(environnement fidèle à la prod), et l'offline-first interdit tout
+`pip install` au build d'une app fine. La section `dev` du `pyproject` est
+supprimée (l'install editable du socle apporte tout). Gap détecté par la
+migration `exports` — le canari avait la même cible cassée. Coût image :
+~6 Mo.
+
 ## [2.30.3] - 31 octobre 2026
 
 ### 📦 Upstream deps — croniter + respx + pytest-xdist (pré-requis migration exports)

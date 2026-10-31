@@ -35,18 +35,15 @@ dependencies = [
     # Parsing cron du scheduler métier (exports 0.4.2 — upstream vague B8)
     "croniter>=2.0.0,<4.0",
     "pyyaml>=6.0,<7.0",
-]
-
-[project.optional-dependencies]
-# pytest-asyncio : plancher abaissé à la version installée (0.21.2, suite verte) ;
-# le template exige >=0.23.0 — écart volontaire pour ne pas casser l'env.
-dev = [
+    # Outils de test embarqués dans l'image runtime : `make test-docker` des
+    # apps fines exécute pytest DANS le conteneur api (offline-first — aucun
+    # pip install possible au build d'une app fine).
     "pytest>=7.4.0,<9.0",
+    "pytest-asyncio>=0.21.2,<1.0",
+    "pytest-cov>=4.1.0,<6.0",
     "pytest-xdist>=3.6.0,<4.0",
     # Mock httpx — tests des fetchers M2M (exports 0.4.2 — upstream vague B8)
     "respx>=0.21.0",
-    "pytest-asyncio>=0.21.2,<1.0",
-    "pytest-cov>=4.1.0,<6.0",
 ]
 
 [tool.setuptools.dynamic]
