@@ -3,15 +3,24 @@
 Toutes les évolutions du socle applicatif POULIDOR.
 Format Keep a Changelog, versioning SemVer. VERSION = source de vérité.
 
-## [2.29.4] - 31 octobre 2026
+## [2.30.1] - 31 octobre 2026
 
-### 📄 Docs (backfill CHANGELOG)
-- Rattrapage : la release 2.29.2 avait été mergée **sans entrée CHANGELOG**
-  (VERSION en avance sur le CHANGELOG — détecté lors de la release 2.29.3).
-  Entrée [2.29.2] ajoutée rétroactivement ci-dessous, documentée d'après le
-  commit 8527efb.
-- Corrigé au passage : badge de version du README resté en 2.25.0 (dérive),
-  aligné sur la version courante.
+### 📄 Hygiène de release — lap de version + rattrapages CHANGELOG
+- **Lap de version corrigé** : la release docs (initialement bumpée 2.29.4,
+  e904786) partait d'une branche créée avant la sortie de 2.30.0 → VERSION
+  était redescendue à 2.29.4 sur main (régression). Réalignée en 2.30.1.
+- Rattrapage CHANGELOG : la release **2.30.0** (78c5e96) avait été mergée sans
+  entrée → entrée rétroactive ci-dessous ; idem pour **2.29.2** (8527efb),
+  entrée rétroactive ajoutée plus bas.
+- Badge de version du README resté en 2.25.0 (dérive) → aligné sur la version
+  courante.
+
+## [2.30.0] - 31 octobre 2026
+
+### ✨ INITIALISE --github / --adopt (intégration GitHub du template)
+- `INITIALISE --github <org>` : création du repo distant + push du clone.
+- `INITIALISE --adopt` : reprendre un clone template existant.
+- (Entrée rétroactive — release mergée sans CHANGELOG.)
 
 ## [2.29.3] - 31 octobre 2026
 
