@@ -3,6 +3,15 @@
 Toutes les évolutions du socle applicatif POULIDOR.
 Format Keep a Changelog, versioning SemVer. VERSION = source de vérité.
 
+## [2.29.3] - 31 octobre 2026
+
+### ⚡ Restauration silencieuse de session + auto-SSO au boot (frontend)
+- AuthContext : au démarrage, refresh silencieux du refresh_token stocké quand l'access token est expiré — plus d'écran « Se connecter via le Hub » affiché alors que la session est valide (cas nominal après lancement depuis le Hub, qui fournit access_token + refresh_token).
+- Sans aucun token local : auto-SSO vers le Hub — retour immédiat avec token si une session dashboard existe, sinon écran de login du Hub (comportement SSO standard). Garde-fous anti-boucle : une seule tentative par onglet (sessionStorage), jamais si le retour portait ?error=, jamais si le Hub est injoignable (sonde /api/health/detailed de l'app).
+- refreshAccessToken(quiet=True) : échec 401 en restauration → purge locale SANS redirection logout (l'ancien comportement éjectait vers le Hub avec ?action=logout).
+- Nouveaux états exposés restoring / ssoChecking : les apps affichent « Connexion au Hub... » pendant le boot d'auth, aucun flash de l'écran de connexion. Le garde SSO est levé dès qu'une session est établie.
+- Banc : validé sur mon-app + Hub réel (auto-SSO, anti-boucle, chaîne refresh mort → purge → SSO, retour sans token → écran de connexion direct).
+
 ## [2.29.1] - 30 octobre 2026
 
 ### 📄 Docs (release docs-only)
