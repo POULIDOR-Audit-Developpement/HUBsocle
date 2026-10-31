@@ -3,6 +3,21 @@
 Toutes les évolutions du socle applicatif POULIDOR.
 Format Keep a Changelog, versioning SemVer. VERSION = source de vérité.
 
+## [2.30.3] - 31 octobre 2026
+
+### 📦 Upstream deps — croniter + respx + pytest-xdist (pré-requis migration exports)
+
+Ajout de dépendances au paquet `hub-socle` portées par l'app `exports` 0.4.2
+(upstream vague B8, avant sa migration app fine) :
+
+- **Runtime** : `croniter>=2.0.0,<4.0` — parsing/évaluation des cron du
+  scheduler métier (pattern `scheduler_loop`, réutilisable par toute app fine
+  avec des tâches planifiées).
+- **Dev** : `pytest-xdist>=3.6.0,<4.0` (parallélisation `make test`),
+  `respx>=0.21.0` (mock httpx des fetchers M2M).
+
+Aucun changement de code — image reconstruite pour intégrer les deps.
+
 ## [2.30.2] - 31 octobre 2026
 
 ### 📄 Docs — retour d'expérience migration exemple-app (REFERENCE-APP-FINE)
