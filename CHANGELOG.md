@@ -3,6 +3,30 @@
 Toutes les évolutions du socle applicatif POULIDOR.
 Format Keep a Changelog, versioning SemVer. VERSION = source de vérité.
 
+## [2.31.0] - 1er novembre 2026
+
+### ✨ Feature — extras de backup (`register_backup_extra_files`)
+
+- **`register_backup_extra_files([{path, arcname, required}])`** (exporté par
+  `hub_socle`) : l'app déclare des fichiers utiles hors DB et hors uploads
+  (cas Nominatim : `/app/storage/coverage_state.json`). Validation stricte à
+  l'enregistrement : arcname sans traversal/dupliqué (`[A-Za-z0-9._-]`),
+  path obligatoire — `ValueError` sinon.
+- **Backup** : chaque extra existant est streamé dans le ZIP sous
+  `extra/<arcname>` (chunks 1 Mo, RAM bornée) ; listé dans
+  `metadata.extra_files` (arcname, path, size_bytes). Un extra `required`
+  absent → échec 500 AVANT toute écriture du ZIP ; optionnel absent → ignoré
+  (log info). Réponse `POST /backup` enrichie (`extra_files_count`).
+- **Estimate** : clé `extra_files` (`arcname`, `path`, `exists`, `size_bytes`).
+- **Restore** : chaque `extra/<arcname>` du ZIP est réécrit à son path
+  d'origine (mkdir -p + écriture atomique tmp+`os.replace`), cible résolue
+  via les metadata du backup ; échec → `warnings`, jamais d'exception ;
+  extra inconnu des metadata → warning. Réponse enrichie
+  (`extra_files_restored`).
+- **Contrat** : `_build_backup_zip_sync` retourne désormais
+  `(files_added, extras_added)` (tuple) — appelants internes et tests
+  streaming mis à jour.
+
 ## [2.30.7] - 1er novembre 2026
 
 ### ✨ Features — visibilité migrations + diagnostic M2M

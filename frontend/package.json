@@ -1,6 +1,6 @@
 {
   "name": "@poulidor/hub-socle",
-  "version": "2.30.7",
+  "version": "2.31.0",
   "description": "Socle frontend POULIDOR : contexts, hooks, composants Hub (auth, SSE, M2M)",
   "type": "module",
   "main": "src/index.js",
