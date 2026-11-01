@@ -3,6 +3,24 @@
 Toutes les évolutions du socle applicatif POULIDOR.
 Format Keep a Changelog, versioning SemVer. VERSION = source de vérité.
 
+## [2.30.7] - 1er novembre 2026
+
+### ✨ Features — visibilité migrations + diagnostic M2M
+
+- **`GET /api/migrations`** (admin) : liste le contenu de `schema_migrations`
+  (version, filename, applied_at) — visibilité directe de l'état des migrations
+  d'une app fine (socle 090+ et métier 001-08x), notamment après une montée de
+  version du socle (roll des pins `APP_SOCLE_VERSION`).
+- **Migration `091_outbox_index_target_slug.sql`** : index `outbox(target_slug)`
+  pour le diagnostic M2M « qui appelle quel slug » (incident slugs renommés :
+  lookup exact muet → appels silencieusement inopérants). Additif, idempotent,
+  ne touche pas au schéma existant.
+
+### 🧪 Banc de confiance parc
+
+Première montée de socle testée en rollout sur l'ensemble des apps fines
+(canary-socle d'abord, puis les 6 autres, vérifications entre chaque).
+
 ## [2.30.6] - 1er novembre 2026
 
 ### 📄 Docs — REX migrations exports 0.5.x + exemple-app 0.22.0 (REFERENCE-APP-FINE)
