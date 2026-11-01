@@ -118,7 +118,7 @@ class TestBuildZipStreamsDataJson:
         data_json_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False))
 
         zip_path = tmp_path / "out.zip"
-        files_added = _build_backup_zip_sync(zip_path, data_json_path, [], lambda p: None)
+        files_added, _extras = _build_backup_zip_sync(zip_path, data_json_path, [], lambda p: None)
         assert files_added == 0
 
         with zipfile.ZipFile(zip_path) as zf:
@@ -138,7 +138,7 @@ class TestBuildZipStreamsDataJson:
         def resolve(rel):
             return src if rel == "alice/photo.png" else None
 
-        files_added = _build_backup_zip_sync(
+        files_added, _extras = _build_backup_zip_sync(
             zip_path, data_json_path, ["alice/photo.png"], resolve
         )
         assert files_added == 1
