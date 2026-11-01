@@ -46,6 +46,22 @@ dependencies = [
     "respx>=0.21.0",
 ]
 
+[project.optional-dependencies]
+# Brique « données synthétiques » (règle de parc data-generate — exemple-app
+# 0.5.3, vague B8). Embarquée DANS l'image runtime (voir images/api/Dockerfile) :
+# offline-first — une app fine ne peut pas pip installer au build, et une dep
+# demandée par une app va en runtime du socle, jamais en optional non installé
+# (leçon 2.30.4 : optional dev = make test-docker cassé pour toutes les apps).
+datagen = [
+    "pandas>=2.2.0,<3.0",
+    "numpy>=1.26.0",
+    # Pin <1.18 : scipy 1.18 casse kstest du profiler exemple-app (fit
+    # normal/lognormal) — à étendre après qualification (leçon fix/scipy-pin).
+    "scipy>=1.13.0,<1.18",
+    "openpyxl>=3.1.0",
+    "odfpy>=1.4.0",
+]
+
 [tool.setuptools.dynamic]
 version = { attr = "hub_socle.__version.__version__" }
 
