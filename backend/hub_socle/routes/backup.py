@@ -25,7 +25,7 @@ import shutil
 import tempfile
 import asyncio
 from datetime import datetime, date, timezone
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional, Sequence
 from decimal import Decimal
 from pathlib import Path
 from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Form
@@ -72,6 +72,47 @@ EXCLUDED_TABLES = {
     "alembic_version",  # Migrations Alembic
     "spatial_ref_sys",  # PostGIS
 }
+
+# ============================================================
+# EXTRAS DE BACKUP — fichiers hors DB et hors uploads embarqués
+# sous extra/<arcname> (ex. état fichier métier : Nominatim
+# /app/storage/coverage_state.json). L'app déclare ses fichiers au
+# boot ; le backup les stream, le restore les réécrit.
+# ============================================================
+
+_EXTRA_ARCNAME_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]*$')
+
+# Registre rempli par l'app via register_backup_extra_files().
+_extra_backup_files: list[dict] = []
+
+
+def register_backup_extra_files(entries: Sequence[dict]) -> None:
+    """Déclare des fichiers à embarquer dans chaque backup ZIP.
+
+    Chaque entrée : {"path": str (chemin absolu côté conteneur api),
+    "arcname": str (nom dans le ZIP, sous extra/), "required": bool
+    (défaut False — absent = ignoré ; True = backup en échec si absent)}.
+
+    ValueError : arcname manquant/incorrect (traversal, caractère hors
+    [A-Za-z0-9._-]) ou dupliqué, path manquant.
+    """
+    for entry in entries:
+        path = entry.get("path")
+        arcname = entry.get("arcname")
+        if not path or not isinstance(path, str):
+            raise ValueError(f"Extra de backup sans path valide: {entry!r}")
+        if not arcname or not isinstance(arcname, str):
+            raise ValueError(f"Extra de backup sans arcname valide: {entry!r}")
+        if arcname in ("..", ".") or "/" in arcname or "\\" in arcname \
+                or not _EXTRA_ARCNAME_RE.match(arcname):
+            raise ValueError(f"arcname d'extra invalide (traversal/caractères interdits): {arcname!r}")
+        if any(e["arcname"] == arcname for e in _extra_backup_files):
+            raise ValueError(f"arcname d'extra déjà enregistré: {arcname!r}")
+        _extra_backup_files.append({
+            "path": path,
+            "arcname": arcname,
+            "required": bool(entry.get("required", False)),
+        })
 
 
 # Fonctions utilitaires importées depuis utils.py
@@ -435,6 +476,17 @@ async def estimate_backup(
         "total_tables": len(tables),
         "total_rows": total_rows,
         "total_files": files_count,
+        # Extras déclarés (register_backup_extra_files) — inclus au ZIP
+        # s'ils existent ; liste exposée pour l'UI (existant/taille).
+        "extra_files": [
+            {
+                "arcname": e["arcname"],
+                "path": e["path"],
+                "exists": Path(e["path"]).exists(),
+                "size_bytes": Path(e["path"]).stat().st_size if Path(e["path"]).exists() else 0,
+            }
+            for e in _extra_backup_files
+        ],
         "database_size_bytes": db_size,
         "files_size_bytes": files_size,
         "total_size_bytes": total_size,
@@ -555,7 +607,8 @@ def _build_backup_zip_sync(
     data_json_path: str | Path,
     file_relative_paths: List[str],
     resolve_source: Any,
-) -> int:
+    extra_files: Optional[List[dict]] = None,
+) -> tuple[int, int]:
     """
     Écrit le ZIP de backup directement sur disque, en streaming.
 
@@ -569,9 +622,11 @@ def _build_backup_zip_sync(
         data_json_path: Chemin du data.json déjà écrit sur disque (streaming)
         file_relative_paths: Chemins relatifs des fichiers à inclure
         resolve_source: Callable relative_path -> Path|None (StorageManager.resolve_path)
+        extra_files: Extras déclarés (register_backup_extra_files) —
+            streamés sous extra/<arcname> ; required absent → ValueError.
 
     Returns:
-        Nombre de fichiers ajoutés au ZIP
+        (nombre de fichiers uploadés ajoutés, nombre d'extras ajoutés)
     """
     files_added = 0
     with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
@@ -587,7 +642,24 @@ def _build_backup_zip_sync(
                 continue
             zf.write(str(source), arcname=f"files/{relative_path}")
             files_added += 1
-    return files_added
+
+        # Extras déclarés (hors DB/uploads) : streamés sous extra/<arcname>.
+        # required absent → ValueError (l'appelant convertit en échec 500) ;
+        # optionnel absent → ignoré (log info).
+        extras_added = 0
+        for extra in extra_files or []:
+            source = Path(extra["path"])
+            if not source.exists():
+                if extra.get("required"):
+                    raise ValueError(
+                        f"Extra de backup requis absent: {extra['arcname']} ({extra['path']})"
+                    )
+                logger.info(f"ℹ️ Extra de backup optionnel absent, ignoré: {extra['arcname']}")
+                continue
+            with open(source, "rb") as src, zf.open(f"extra/{extra['arcname']}", "w") as dst:
+                shutil.copyfileobj(src, dst, 1024 * 1024)
+            extras_added += 1
+    return files_added, extras_added
 
 
 def _compute_checksum_file(path: str | Path) -> str:
@@ -621,9 +693,29 @@ async def create_backup(
     """
     backup_id = str(uuid.uuid4())
     created_at = datetime.now(timezone.utc).isoformat()
-    
+
     logger.info(f"📦 Création du backup générique {backup_id} par {user.sub}")
-    
+
+    # 0. Résoudre les extras déclarés (register_backup_extra_files) AVANT
+    #    toute écriture : un extra required absent = échec immédiat.
+    resolved_extras: List[dict] = []
+    for entry in _extra_backup_files:
+        p = Path(entry["path"])
+        if not p.exists():
+            if entry["required"]:
+                raise HTTPException(
+                    status_code=500,
+                    detail=f"Extra de backup requis absent: {entry['arcname']} ({entry['path']})",
+                )
+            logger.info(f"ℹ️ Extra de backup optionnel absent, ignoré: {entry['arcname']}")
+            continue
+        resolved_extras.append({
+            "path": entry["path"],
+            "arcname": entry["arcname"],
+            "required": entry["required"],
+            "size_bytes": p.stat().st_size,
+        })
+
     try:
         # 1. Découvrir toutes les tables de la base de données
         tables = await _get_all_tables(db)
@@ -638,6 +730,12 @@ async def create_backup(
             "created_by": user.sub,
             "format_version": "3.0",  # Version 3.0 = format générique
             "tables": list(tables),
+            # Extras embarqués sous extra/ (register_backup_extra_files) —
+            # lu par le restore pour réécrire les fichiers à leur place.
+            "extra_files": [
+                {"arcname": e["arcname"], "path": e["path"], "size_bytes": e["size_bytes"]}
+                for e in resolved_extras
+            ],
         }
 
         # 2. data.json écrit sur DISQUE table par table, lignes par batchs
@@ -668,12 +766,13 @@ async def create_backup(
             # 4. Créer le fichier ZIP sur disque (streaming — RAM bornée au
             #    plus gros chunk : data.json copié depuis le disque, binaires
             #    compressés en flux ; incident OOM 512M)
-            files_added = await asyncio.to_thread(
+            files_added, extras_added = await asyncio.to_thread(
                 _build_backup_zip_sync,
                 tmp_zip_path,
                 tmp_json_path,
                 file_relative_paths,
                 storage_manager.resolve_path,
+                resolved_extras,
             )
 
             total_size = os.path.getsize(tmp_zip_path)
@@ -713,6 +812,7 @@ async def create_backup(
                 "total_tables": len(tables),
                 "total_rows": total_rows,
                 "total_files": files_added,
+                "extra_files_count": extras_added,
                 "total_size_bytes": total_size,
                 "total_size_human": _human_readable_size(total_size),
                 "includes_files": files_added > 0,
@@ -793,6 +893,7 @@ async def restore_backup(
     warnings = []
     tables_restored = {}
     files_restored = 0
+    extra_files_restored = 0
     tmp_zip_path = None
     
     logger.info(f"🔄 Restauration générique démarrée par {user.sub} (clear_existing={clear_existing_bool})")
@@ -1006,7 +1107,30 @@ async def restore_backup(
                         files_restored += 1
                     except Exception as e:
                         errors.append(f"Fichier {file_path}: {str(e)}")
-            
+
+                # 8bis. Restaurer les extras (register_backup_extra_files) :
+                # réécrire chaque extra/<arcname> à son path d'origine.
+                # Cible résolue via les metadata du backup (arcname → path) ;
+                # un extra du ZIP inconnu des metadata → warning, pas de crash.
+                metadata_extras = {e.get("arcname"): e for e in metadata.get("extra_files", [])}
+                extra_entries = [f for f in zf.namelist() if f.startswith("extra/") and not f.endswith("/")]
+                for zip_entry in extra_entries:
+                    arcname = zip_entry[len("extra/"):]
+                    try:
+                        target_info = metadata_extras.get(arcname)
+                        if target_info is None:
+                            warnings.append(f"Extra {arcname}: absent des metadata du backup, ignoré")
+                            continue
+                        target = Path(target_info["path"])
+                        target.parent.mkdir(parents=True, exist_ok=True)
+                        tmp_target = target.with_name(target.name + ".restore.tmp")
+                        tmp_target.write_bytes(zf.read(zip_entry))
+                        os.replace(tmp_target, target)  # atomique
+                        extra_files_restored += 1
+                    except Exception as e:
+                        warnings.append(f"Extra {arcname}: {e}")
+                        logger.warning(f"⚠️ Restore: extra {arcname} non restauré: {e}")
+
                 await db.commit()
         
         # Calculer les totaux
@@ -1027,6 +1151,7 @@ async def restore_backup(
             "total_updated": total_updated,
             "total_skipped": total_skipped,
             "files_restored": files_restored,
+            "extra_files_restored": extra_files_restored,
             "errors": errors,
             "warnings": warnings,
             # Compatibilité avec l'ancien format
