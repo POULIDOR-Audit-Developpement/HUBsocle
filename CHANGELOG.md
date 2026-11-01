@@ -3,6 +3,24 @@
 Toutes les évolutions du socle applicatif POULIDOR.
 Format Keep a Changelog, versioning SemVer. VERSION = source de vérité.
 
+## [2.32.0] - 1er novembre 2026
+
+### ✨ Feature — probe storage + extra `datagen` (upstream exemple-app, vague B8)
+
+- **`hub_client._select_storage_dir`** : probe d'écriture réelle du répertoire
+  storage (création d'un fichier temporaire au lieu du seul `mkdir`) — un
+  répertoire existant mais non accessible en écriture passait l'import puis
+  lâchait `PermissionError` au premier `open()` du lock (cas conteneur :
+  `/app/storage` appuser, tests en root sans `CAP_DAC_OVERRIDE` effectif).
+  Fallback `/tmp` inchangé ; test porté d'exemple-app 0.5.3 (3 cas).
+- **Extra `[datagen]`** : stack data (pandas, numpy, scipy <1.18 — pin kstest
+  du profiler, openpyxl, odfpy) déclarée en `optional-dependencies` du
+  pyproject et **embarquée dans l'image runtime** (`images/api/Dockerfile`,
+  liste extraite par tomllib côté builder) : offline-first, une app fine ne
+  peut pas pip installer au build — leçon 2.30.4 appliquée (runtime, jamais
+  optional non installé). Utilisateurs cibles : exemple-app (masking,
+  synthesis, profiler), règle de parc `data-generate`.
+
 ## [2.31.0] - 1er novembre 2026
 
 ### ✨ Feature — extras de backup (`register_backup_extra_files`)

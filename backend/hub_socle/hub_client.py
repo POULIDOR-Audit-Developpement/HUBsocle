@@ -13,6 +13,7 @@ Fonctionnalités :
 import httpx
 import asyncio
 import os
+import tempfile
 import time
 from typing import Optional, List, Dict
 
@@ -35,12 +36,26 @@ import yaml
 logger = logging.getLogger(__name__)
 
 # Répertoire pour les credentials - /app/storage en container, fallback /tmp en local/test
-_storage_dir = Path("/app/storage")
-try:
-    _storage_dir.mkdir(parents=True, exist_ok=True)
-except PermissionError:
-    _storage_dir = Path("/tmp")
-    logger.warning(f"⚠️ /app/storage inaccessible, fallback vers {_storage_dir}")
+def _select_storage_dir(primary: Path) -> Path:
+    """Retourne `primary` si un fichier peut réellement y être créé, sinon /tmp.
+
+    Le probe crée un fichier temporaire : mkdir(exist_ok=True) seul ne
+    détecte PAS un répertoire existant mais non accessible en écriture
+    (cas conteneur : /app/storage appuser, exécution des tests en root
+    sans CAP_DAC_OVERRIDE effectif — l'import passait, le premier
+    open() du lock lâchait PermissionError). Fallback historique : /tmp.
+    Upstream exemple-app (0.5.3) — vague B8.
+    """
+    try:
+        primary.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(dir=primary, prefix=".storage_probe_"):
+            return primary
+    except OSError:
+        logger.warning(f"⚠️ {primary} inaccessible en écriture, fallback vers /tmp")
+        return Path("/tmp")
+
+
+_storage_dir = _select_storage_dir(Path("/app/storage"))
 
 # Nombre max de tentatives de resync automatique
 MAX_RESYNC_ATTEMPTS = 3

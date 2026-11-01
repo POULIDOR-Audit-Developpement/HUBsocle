@@ -6,6 +6,9 @@ RUN apt-get update && apt-get install -y gcc libpq-dev && rm -rf /var/lib/apt/li
 COPY backend/ /build/hub_socle_pkg/
 # VERSION à ../VERSION relatif au paquet hub_socle (résolution dynamique setuptools attr:)
 COPY VERSION /build/VERSION
+# Liste des deps de l'extra datagen (stack data — voir pyproject optional-dependencies),
+# extraite par tomllib pour zéro dérive avec le pyproject ; consommée par la stage finale.
+RUN python -c "import tomllib;d=tomllib.load(open('/build/hub_socle_pkg/pyproject.toml','rb'))['project'];print(' '.join(d.get('optional-dependencies',{}).get('datagen',[])))" > /build/datagen_deps.txt
 # attr: __version__ n'est pas un littéral statique : setuptools IMPORTE hub_socle
 # (from hub_socle.app import create_app) → deps runtime requises dans l'env de build.
 # On les parse du pyproject (tomllib, zéro dérive) puis wheel sans isolation.
@@ -27,6 +30,11 @@ RUN useradd -m -u 1000 appuser
 # Socle : dépendances + paquet hub_socle (installé depuis le checkout local)
 COPY --from=builder /build/wheels /tmp/wheels/
 RUN pip install --no-cache-dir /tmp/wheels/* && rm -rf /tmp/wheels
+# Brique datagen (extra [datagen] du pyproject) : stack data des apps qui en
+# ont besoin (exemple-app — masking/synthesis/profiler). Offline-first : les
+# apps fines ne peuvent pas pip installer au build, donc le socle embarque.
+COPY --from=builder /build/datagen_deps.txt /tmp/datagen_deps.txt
+RUN pip install --no-cache-dir $(cat /tmp/datagen_deps.txt) && rm /tmp/datagen_deps.txt
 # Entrypoint socle : HORS de /app pour ne jamais être masqué par le COPY des apps
 COPY backend/hub_socle/entrypoint.sh /usr/local/bin/socle-entrypoint
 RUN chmod +x /usr/local/bin/socle-entrypoint && mkdir -p /app/uploads /app/storage \
