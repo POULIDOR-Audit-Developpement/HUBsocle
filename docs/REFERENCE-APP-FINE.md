@@ -122,6 +122,10 @@ versions déjà appliquées — continuité sans rejeu.
   `yield`, ce lifespan tourne APRÈS `init_db()` / `apply_migrations()`, donc
   sur des tables existantes (pattern `business_lifespan` de
   exemple-app 0.17.0).
+- **Tâche asyncio métier** (scheduler, worker, sync périodique) : même
+  emplacement — `create_task` dans `lifespan_extra`, `cancel` + `await` au
+  `finally` (patterns `business_lifespan` de exports 0.5.0 et
+  `hub_sync` périodique de exemple-app 0.22.0).
 
 ## 3. Commits explicites en fin de handler d'écriture (socle ≥ 2.22.5)
 
@@ -141,6 +145,14 @@ handlers utilisaient donc `db.flush()` sans `commit`. Portés tels quels, les
 committe pas) : symptômes en cascade — POST puis POST-doublon renvoie 201 au
 lieu de 409, DELETE puis GET renvoie 200. Corriger systématiquement
 `flush()` → `commit()` (miroir exemple-app 0.17.0, 8 handlers).
+
+**Gros métier (95+ sites flush, ex. exemple-app 0.22.0)** : la correction
+site par site est disproportionnée en une passe. Stratégie proportionnée
+assumée : préserver le comportement fork (commit au teardown socle) pour la
+majorité des handlers, corriger **le handler porté par le canari
+2-sessions** (preuve §3), faire committer l'override `get_db` des tests à la
+sortie de requête, et documenter la dette §3 restante au CHANGELOG pour
+généralisation progressive.
 
 ## 4. Herméticité des tests
 
@@ -233,6 +245,18 @@ from hub_socle.database import Base, get_db
 | SQLite `:memory:` dans le test 2-sessions | la course n'est jamais détectée | fichier tmp (§7.2) |
 | conftest avec `setdefault` | fuite d'env atelier dans les tests | écrasement (§4) |
 | Endpoint approve Hub | `POST /api/apps/{slug}/approve` **exige** `{"approve": true}` ; assignments via clé `assignments` | cf. HUB_base |
+| **Volumes d'une app MIGRÉE** (noms historiques) | `APP_SLUG=exemple-app` ≠ volumes existants `exemple-app-*` → suivre le pattern `${APP_SLUG}-*` crée des volumes **vides** au redéploiement (perte prod) | préserver les noms explicites existants dans le compose (anti-collision déjà assurée), déviation commentée |
+| **APP_SLUG réel ≠ slug déduit du fork** | un fork avec `hub_app_slug` legacy (normalisation underscores→tirets) enregistre peut-être un autre slug que `APP_SLUG` | lire le slug réel : `GET /api/health` de l'app en prod AVANT d'écrire la config |
+| **flush() sans commit dans les handlers fork** | écritures invisibles (teardown socle après la réponse + override de test sans commit) | auditer et corriger `flush()` → `commit()` (§3) |
+| **Slugs de services M2M renommés** (suffixe `-v3`/env : `salarie` → `exemple-app-v3`) | lookup exact muet → appels M2M silencieusement inopérants | résoudre via `hub_client.resolve_service_slug()` avant chaque appel (config de base sans suffixe) + **sonde M2M réelle dans le conteneur** avant clôture |
+| **Mocks de tests métier fork** (`patch("services.x.hub_client")` locaux) | `resolve_service_slug` absent du mock → `TypeError: object MagicMock can't be used in 'await'` en masse | chaque mock local : `resolve_service_slug = AsyncMock(return_value=None)` ; slugs assertés via les **constantes du module**, jamais en littéral |
+| **`USER appuser` du socle persiste dans les layers** | le `RUN chown` de l'app tourne en appuser : échec silencieux (`\|\| true`) → `/app/storage` copié du contexte reste root → `Permission denied` sur credentials/JWKS au boot (exports 0.5.1) | `USER root` autour du chown, retour `USER appuser` après |
+| **Seeds de tests : `flush` sans commit** | sessions indépendantes (SQLite fichier) : la donnée seedée est invisible des sessions API → 404 en cascade (fork : StaticPool `:memory:` partageait la connexion) | `flush` → `commit` dans les fixtures de seed |
+| **Instance `hub_client` réelle dans les tests** | les modules avec `from hub_socle.hub_client import hub_client` gardent la référence **instance** : le patch du module ne les atteint pas → register/token réels pendant les tests (exemple-app 0.22.0) | capturer l'instance au chargement du conftest (`_REAL = _module.hub_client` AVANT tout patch), muter ses méthodes (AsyncMock) avec sauvegarde/restauration `_credentials` inclus |
+| **Champs Settings classés « morts » à tort** | un usage runtime `settings.X` dans un module évalué au niveau module → 500 `AttributeError: Settings has no attribute` (exemple-app `M2M_*TIMEOUT` : agrégation /integrations/employee) | verdict « mort » = grep des usages runtime `settings.X` sur TOUT le backend, pas seulement les imports ; champs vivants → `register_settings_extra` |
+| **Helper app-side avec `async_session_maker` autonome** | pointe la DB settings → cassé dans les tests (ConnectError 127.0.0.1:1) et masque l'override `get_db` (exemple-app `service_slugs`) | passer la session de requête en paramètre (`get_service_slugs(db)`, `resolve_service_slug(db, ...)`) |
+| **`make test-docker` avec `-n auto`** | OOM 512 Mo du conteneur → exit 137 (exports 0.5.1) | `XDIST_DOCKER_WORKERS ?= 2` dans le Makefile de l'app |
+| **Bump socle sans `scripts/sync_version.py`** | `hub_socle/__version.py` (incrusté par `hubctl socle build`) reste en retard → l'app affiche un `socle_version` faux (2.30.2→2.30.4 payés) | `python3 scripts/sync_version.py` APRÈS chaque bump VERSION du socle, AVANT le build image |
 | **Volumes d'une app MIGRÉE** (noms historiques) | `APP_SLUG=exemple-app` ≠ volumes existants `exemple-app-*` → suivre le pattern `${APP_SLUG}-*` crée des volumes **vides** au redéploiement (perte prod) | préserver les noms explicites existants dans le compose (anti-collision déjà assurée), déviation commentée |
 | **APP_SLUG réel ≠ slug déduit du fork** | un fork avec `hub_app_slug` legacy (normalisation underscores→tirets) enregistre peut-être un autre slug que `APP_SLUG` | lire le slug réel : `GET /api/health` de l'app en prod AVANT d'écrire la config |
 | **flush() sans commit dans les handlers fork** | écritures invisibles (teardown socle après la réponse + override de test sans commit) | auditer et corriger `flush()` → `commit()` (§3) |

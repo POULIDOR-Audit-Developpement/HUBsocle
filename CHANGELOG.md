@@ -3,6 +3,26 @@
 Toutes les évolutions du socle applicatif POULIDOR.
 Format Keep a Changelog, versioning SemVer. VERSION = source de vérité.
 
+## [2.30.6] - 1er novembre 2026
+
+### 📄 Docs — REX migrations exports 0.5.x + exemple-app 0.22.0 (REFERENCE-APP-FINE)
+
+Capitalisation des migrations app fine exports et exemple-app (vague B8) :
+
+- **§2** : pattern tâche asyncio métier (scheduler/worker/sync périodique) —
+  `create_task` dans `lifespan_extra`, `cancel` + `await` au `finally`.
+- **§3** : stratégie proportionnée pour les gros métiers (95+ sites flush) —
+  comportement fork préservé + override de test committant + canari porte le
+  1ᵉʳ handler + dette documentée.
+- **§8 (8 nouveaux pièges)** : `USER appuser` du socle persiste dans les
+  layers (chown silencieux en échec) ; seeds de tests `flush`→`commit` ;
+  instance `hub_client` réelle à neutraliser dans le conftest (référence
+  directe des modules) ; champs Settings « morts » à revérifier par usage
+  runtime ; helper app-side avec session autonome ; `make test-docker`
+  `-n auto` = OOM 512M ; bump socle sans `sync_version.py` (image avec
+  `__version.py` en retard).
+
+## [2.30.5] - 1er novembre 2026
 ## [2.30.5] - 1er novembre 2026
 
 ### ⚡ Upstream exemple-app — CatchExceptionsMiddleware + cors_methods (pré-requis migration app fine)
