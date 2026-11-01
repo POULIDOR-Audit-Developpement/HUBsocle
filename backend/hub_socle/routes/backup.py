@@ -893,6 +893,7 @@ async def restore_backup(
     warnings = []
     tables_restored = {}
     files_restored = 0
+    extra_files_restored = 0
     tmp_zip_path = None
     
     logger.info(f"🔄 Restauration générique démarrée par {user.sub} (clear_existing={clear_existing_bool})")
@@ -1106,7 +1107,30 @@ async def restore_backup(
                         files_restored += 1
                     except Exception as e:
                         errors.append(f"Fichier {file_path}: {str(e)}")
-            
+
+                # 8bis. Restaurer les extras (register_backup_extra_files) :
+                # réécrire chaque extra/<arcname> à son path d'origine.
+                # Cible résolue via les metadata du backup (arcname → path) ;
+                # un extra du ZIP inconnu des metadata → warning, pas de crash.
+                metadata_extras = {e.get("arcname"): e for e in metadata.get("extra_files", [])}
+                extra_entries = [f for f in zf.namelist() if f.startswith("extra/") and not f.endswith("/")]
+                for zip_entry in extra_entries:
+                    arcname = zip_entry[len("extra/"):]
+                    try:
+                        target_info = metadata_extras.get(arcname)
+                        if target_info is None:
+                            warnings.append(f"Extra {arcname}: absent des metadata du backup, ignoré")
+                            continue
+                        target = Path(target_info["path"])
+                        target.parent.mkdir(parents=True, exist_ok=True)
+                        tmp_target = target.with_name(target.name + ".restore.tmp")
+                        tmp_target.write_bytes(zf.read(zip_entry))
+                        os.replace(tmp_target, target)  # atomique
+                        extra_files_restored += 1
+                    except Exception as e:
+                        warnings.append(f"Extra {arcname}: {e}")
+                        logger.warning(f"⚠️ Restore: extra {arcname} non restauré: {e}")
+
                 await db.commit()
         
         # Calculer les totaux
@@ -1127,6 +1151,7 @@ async def restore_backup(
             "total_updated": total_updated,
             "total_skipped": total_skipped,
             "files_restored": files_restored,
+            "extra_files_restored": extra_files_restored,
             "errors": errors,
             "warnings": warnings,
             # Compatibilité avec l'ancien format

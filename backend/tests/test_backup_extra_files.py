@@ -145,3 +145,88 @@ class TestEstimateExtras:
         assert by_name["coverage_state.json"]["exists"] is True
         assert by_name["coverage_state.json"]["size_bytes"] == len('{"active": "normandie"}')
         assert by_name["missing.json"]["exists"] is False
+
+
+# ============================================================
+# Task 3 — restore : réécriture des extras (atomic, warnings)
+# ============================================================
+
+import io as _io
+
+from hub_socle.config import get_settings
+
+
+def _stored_backup_zip(storage_mock) -> bytes:
+    zips = list(storage_mock.base_path.glob("_system/backups/*.zip"))
+    assert len(zips) == 1
+    return zips[0].read_bytes()
+
+
+class TestRestoreExtras:
+    async def test_restore_rewrites_extra_files(self, admin_client, storage_mock, tmp_path):
+        extra = tmp_path / "coverage_state.json"
+        extra.write_text('{"active": "normandie"}')
+        backup_module.register_backup_extra_files(
+            [{"path": str(extra), "arcname": "coverage_state.json", "required": False}])
+
+        create_resp = await admin_client.post("/api/admin/backup")
+        assert create_resp.status_code == 200
+        zip_bytes = _stored_backup_zip(storage_mock)
+
+        # Le fichier disparaît (crash disque, reinstall…) puis le restore le réécrit.
+        extra.unlink()
+        response = await admin_client.post(
+            "/api/admin/restore",
+            files={"file": ("backup.zip", zip_bytes, "application/zip")},
+            data={"clear_existing": "false"},
+        )
+        assert response.status_code == 200
+        body = response.json()
+        assert body["extra_files_restored"] == 1
+        assert extra.read_text() == '{"active": "normandie"}'
+
+    async def test_restore_unwritable_extra_path_is_warning(self, admin_client, storage_mock, tmp_path):
+        extra_dir = tmp_path / "state"
+        extra_dir.mkdir()
+        extra = extra_dir / "impossible.json"
+        extra.write_text('{"active": "normandie"}')
+        backup_module.register_backup_extra_files(
+            [{"path": str(extra), "arcname": "impossible.json", "required": False}])
+
+        create_resp = await admin_client.post("/api/admin/backup")
+        assert create_resp.status_code == 200
+        zip_bytes = _stored_backup_zip(storage_mock)
+
+        # Le parent du path devient un FICHIER : mkdir(parents) échouera au restore.
+        extra.unlink()
+        extra_dir.rmdir()
+        extra_dir.write_text("un fichier occupe la place du dossier")
+
+        response = await admin_client.post(
+            "/api/admin/restore",
+            files={"file": ("backup.zip", zip_bytes, "application/zip")},
+            data={"clear_existing": "false"},
+        )
+        assert response.status_code == 200
+        body = response.json()
+        assert body["extra_files_restored"] == 0
+        assert any("impossible.json" in w for w in body["warnings"])
+
+    async def test_restore_extra_unknown_arcname_is_warning(self, admin_client, storage_mock):
+        settings = get_settings()
+        payload = {"metadata": {"format_version": "3.0", "app_slug": settings.APP_SLUG}, "data": {}}
+        buf = _io.BytesIO()
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("data.json", json.dumps(payload))
+            zf.writestr("extra/ghost.txt", "orphan")
+        buf.seek(0)
+
+        response = await admin_client.post(
+            "/api/admin/restore",
+            files={"file": ("backup.zip", buf.getvalue(), "application/zip")},
+            data={"clear_existing": "false"},
+        )
+        assert response.status_code == 200
+        body = response.json()
+        assert body["extra_files_restored"] == 0
+        assert any("ghost.txt" in w for w in body["warnings"])
