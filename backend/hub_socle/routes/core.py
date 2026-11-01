@@ -5,9 +5,12 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from hub_socle.auth import get_current_user, hub_auth, require_role, require_service_account, TokenPayload
 from hub_socle.config import get_settings, APP_VERSION
+from hub_socle.database import get_db
 from hub_socle.hub_client import hub_client
 from hub_socle.outbox import outbox_service
 from hub_socle.schemas_core import UserInfo
@@ -229,3 +232,30 @@ async def outbox_retry(msg_id: int, user: TokenPayload = Depends(require_role("a
 async def outbox_cleanup(user: TokenPayload = Depends(require_role("admin"))):
     await outbox_service.cleanup_old_messages()
     return {"success": True, "message": "Nettoyage effectué"}
+
+
+@router.get("/api/migrations", tags=["Admin"])
+async def list_migrations(
+    db: AsyncSession = Depends(get_db),
+    user: TokenPayload = Depends(require_role("admin")),
+):
+    """Liste les migrations appliquées (table schema_migrations).
+
+    Visibilité directe de l'état des migrations d'une app (socle 090+ et
+    métier 001-08x), notamment après une montée de version du socle.
+    """
+    result = await db.execute(
+        text("SELECT version, filename, applied_at FROM schema_migrations ORDER BY version")
+    )
+    rows = result.fetchall()
+    return {
+        "count": len(rows),
+        "migrations": [
+            {
+                "version": row[0],
+                "filename": row[1],
+                "applied_at": row[2].isoformat() if hasattr(row[2], "isoformat") else row[2],
+            }
+            for row in rows
+        ],
+    }
