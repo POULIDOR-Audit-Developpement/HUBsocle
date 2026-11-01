@@ -3,6 +3,24 @@
 Toutes les évolutions du socle applicatif POULIDOR.
 Format Keep a Changelog, versioning SemVer. VERSION = source de vérité.
 
+## [2.33.0] - 1er novembre 2026
+
+### ✨ Feature — deps métier apps fines + peerDeps React 19 (migration exemple-app, vague B8)
+
+- **Dependencies runtime** : `sqlmodel`, `pandas`, `openpyxl`, `xlrd`, `typer`,
+  `passlib[bcrypt]`, `bcrypt` embarqués dans l'image runtime — offline-first,
+  une app fine ne pip installe pas au build (leçon 2.30.4). Bornes basses =
+  versions qualifiées par la suite de tests d'exemple-app (1 419 verts).
+  Recouvrement partiel avec l'extra `[datagen]` (pandas/openpyxl désormais
+  en core) : l'extra reste utile pour numpy/scipy/odfpy.
+- **peerDeps front** : `react`, `react-dom`, `@tanstack/react-query`,
+  `lucide-react` passent en bornes basses (`>=18.2.0`, `>=5.62.0`,
+  `>=0.460.0`) — un caret `^18.2.0` rejetait React 19 (ERESOLVE) au
+  `npm install` des apps existantes migrées (exemple-app : React 19.2,
+  lucide 0.562).
+- Tests : `backend/tests/test_app_fine_deps.py` (8 cas — deps déclarées +
+  bornes peers).
+
 ## [2.32.0] - 1er novembre 2026
 
 ### ✨ Feature — probe storage + extra `datagen` (upstream exemple-app, vague B8)

@@ -35,6 +35,16 @@ dependencies = [
     # Parsing cron du scheduler métier (exports 0.4.2 — upstream vague B8)
     "croniter>=2.0.0,<4.0",
     "pyyaml>=6.0,<7.0",
+    # Deps métier d'apps fines migrées (exemple-app 1.60.0, vague B8) — offline-first :
+    # le build d'une app fine ne fait AUCUN pip install, tout doit être ici.
+    # Bornes basses = versions qualifiées par la suite de tests de l'app migrée.
+    "sqlmodel>=0.0.30,<1.0",
+    "pandas>=2.2.3,<3.0",
+    "openpyxl>=3.1.5,<4.0",
+    "xlrd>=2.0.1,<3.0",
+    "typer>=0.12.3,<1.0",
+    "passlib[bcrypt]>=1.7.4,<2.0",
+    "bcrypt>=4.0.1,<5.0",
     # Outils de test embarqués dans l'image runtime : `make test-docker` des
     # apps fines exécute pytest DANS le conteneur api (offline-first — aucun
     # pip install possible au build d'une app fine).
