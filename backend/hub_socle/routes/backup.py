@@ -25,7 +25,7 @@ import shutil
 import tempfile
 import asyncio
 from datetime import datetime, date, timezone
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Sequence
 from decimal import Decimal
 from pathlib import Path
 from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Form
@@ -72,6 +72,47 @@ EXCLUDED_TABLES = {
     "alembic_version",  # Migrations Alembic
     "spatial_ref_sys",  # PostGIS
 }
+
+# ============================================================
+# EXTRAS DE BACKUP — fichiers hors DB et hors uploads embarqués
+# sous extra/<arcname> (ex. état fichier métier : Nominatim
+# /app/storage/coverage_state.json). L'app déclare ses fichiers au
+# boot ; le backup les stream, le restore les réécrit.
+# ============================================================
+
+_EXTRA_ARCNAME_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]*$')
+
+# Registre rempli par l'app via register_backup_extra_files().
+_extra_backup_files: list[dict] = []
+
+
+def register_backup_extra_files(entries: Sequence[dict]) -> None:
+    """Déclare des fichiers à embarquer dans chaque backup ZIP.
+
+    Chaque entrée : {"path": str (chemin absolu côté conteneur api),
+    "arcname": str (nom dans le ZIP, sous extra/), "required": bool
+    (défaut False — absent = ignoré ; True = backup en échec si absent)}.
+
+    ValueError : arcname manquant/incorrect (traversal, caractère hors
+    [A-Za-z0-9._-]) ou dupliqué, path manquant.
+    """
+    for entry in entries:
+        path = entry.get("path")
+        arcname = entry.get("arcname")
+        if not path or not isinstance(path, str):
+            raise ValueError(f"Extra de backup sans path valide: {entry!r}")
+        if not arcname or not isinstance(arcname, str):
+            raise ValueError(f"Extra de backup sans arcname valide: {entry!r}")
+        if arcname in ("..", ".") or "/" in arcname or "\\" in arcname \
+                or not _EXTRA_ARCNAME_RE.match(arcname):
+            raise ValueError(f"arcname d'extra invalide (traversal/caractères interdits): {arcname!r}")
+        if any(e["arcname"] == arcname for e in _extra_backup_files):
+            raise ValueError(f"arcname d'extra déjà enregistré: {arcname!r}")
+        _extra_backup_files.append({
+            "path": path,
+            "arcname": arcname,
+            "required": bool(entry.get("required", False)),
+        })
 
 
 # Fonctions utilitaires importées depuis utils.py
