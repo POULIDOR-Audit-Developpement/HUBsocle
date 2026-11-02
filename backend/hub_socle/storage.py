@@ -277,6 +277,41 @@ class StorageManager:
             "owner": owner
         }
     
+    async def save_bytes_at_path(self, data: bytes, relative_path: str) -> dict:
+        """
+        Sauvegarde des bytes à un chemin relatif EXACT sous base_path,
+        sans imposer la structure owner/category.
+
+        Utilisé par la restauration de backup pour réécrire les fichiers
+        à leur emplacement d'origine (ex: orders/x.pdf, contracts/y.pdf,
+        z.pdf à plat, owner/category/w.pdf).
+
+        Raises:
+            ValueError: si le chemin tente de sortir de base_path (path traversal)
+        """
+        rel = Path(relative_path)
+        if rel.is_absolute() or ".." in rel.parts or not rel.parts:
+            raise ValueError(f"Chemin de fichier invalide: {relative_path}")
+
+        file_path = self.base_path / rel
+        # Double vérification (sécurité) : le chemin résolu doit rester dans base_path
+        file_path.resolve().relative_to(self.base_path.resolve())
+
+        file_path.parent.mkdir(parents=True, exist_ok=True)
+
+        async with aiofiles.open(file_path, "wb") as f:
+            await f.write(data)
+
+        logger.info(f"📥 Bytes sauvegardés (chemin exact): {relative_path} ({len(data)} bytes)")
+
+        return {
+            "filename": rel.name,
+            "relative_path": relative_path,
+            "size": len(data),
+            "hash": self.compute_hash(data),
+            "mime_type": self.get_mime_type(rel.name),
+        }
+
     async def delete_file(self, relative_path: str) -> bool:
         """
         Supprime un fichier.

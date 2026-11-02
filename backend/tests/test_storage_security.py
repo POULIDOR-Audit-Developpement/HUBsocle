@@ -95,3 +95,26 @@ class TestDeleteConfinement:
     async def test_delete_missing_file_returns_false(self, storage):
         sm, base, outside = storage
         assert await sm.delete_file("nobody/nowhere.txt") is False
+
+    # --- save_bytes_at_path (restauration backup à chemin exact — exemple-app) ---
+
+    async def test_save_bytes_at_path_writes_exact_relative_path(self, storage):
+        """Bytes écrits au chemin relatif EXACT sous base_path (sous-dossiers compris)."""
+        sm, base, _outside = storage
+        result = await sm.save_bytes_at_path(b"ORDER_PDF", "orders/sub/order-doc.pdf")
+        assert (base / "orders" / "sub" / "order-doc.pdf").read_bytes() == b"ORDER_PDF"
+        assert result["relative_path"] == "orders/sub/order-doc.pdf"
+        assert result["size"] == 9
+        assert result["hash"]
+
+    async def test_save_bytes_at_path_flat(self, storage):
+        sm, base, _outside = storage
+        await sm.save_bytes_at_path(b"X", "flat.bin")
+        assert (base / "flat.bin").read_bytes() == b"X"
+
+    @pytest.mark.parametrize("bad", ["../escape.txt", "/abs/path.txt", "", "a/../../b"])
+    async def test_save_bytes_at_path_rejects_traversal(self, storage, bad):
+        sm, base, _outside = storage
+        with pytest.raises(ValueError):
+            await sm.save_bytes_at_path(b"X", bad)
+        assert not (base / "escape.txt").exists()
