@@ -3,6 +3,16 @@
 Toutes les évolutions du socle applicatif POULIDOR.
 Format Keep a Changelog, versioning SemVer. VERSION = source de vérité.
 
+## [2.33.1] - 2 novembre 2026
+
+### ⚡ Storage — save_bytes_at_path (restauration à chemin exact)
+
+- **`StorageManager.save_bytes_at_path(data, relative_path)`** : écriture
+  de bytes à un chemin relatif exact sous base_path (sous-dossiers compris),
+  sans structure owner/category — la restauration de backup réécrit les
+  fichiers métier à leur emplacement d'origine. Gardes anti-traversée
+  doubles. Porté d'exemple-app (générique), TDD 6 cas.
+
 ## [2.33.0] - 1er novembre 2026
 
 ### ✨ Feature — deps métier apps fines + peerDeps React 19 (migration exemple-app, vague B8)
