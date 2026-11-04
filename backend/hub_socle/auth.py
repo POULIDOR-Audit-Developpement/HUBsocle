@@ -107,7 +107,7 @@ class TokenPayload:
 
         Trois signaux acceptés : le type de token (`service`/`service_account`),
         le claim global `roles` portant `service_account`, ou un rôle app
-        littéral `service` (port exemple-app 2.29.0).
+        littéral `service` (port app-exemple 2.29.0).
         """
         return (
             self.token_type in ("service", "service_account")

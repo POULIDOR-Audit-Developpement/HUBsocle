@@ -1,14 +1,14 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2026 POULIDOR Audit & Développement (Valérian Poulidor)
 
-"""T2 (migration exemple-app → socle) — deps métier embarquées + peerDeps React 19.
+"""T2 (migration app-exemple → socle) — deps métier embarquées + peerDeps React 19.
 
 Offline-first : aucune app fine ne peut `pip install` au build — les deps
 métier des apps migrées doivent vivre dans les `dependencies` runtime du
 socle (sinon `make test-docker` et le boot cassent dans l'image).
 
 peerDeps front : les apps existantes migrées tournent React 19 + lucide
-récent (exemple-app : react 19.2, lucide-react 0.562) — les bornes `^18.2.0`
+récent (app-exemple : react 19.2, lucide-react 0.562) — les bornes `^18.2.0`
 refusent l'install (npm ERESOLVE).
 """
 
@@ -20,7 +20,7 @@ import pytest
 
 SOCLE_ROOT = Path(__file__).resolve().parents[2]
 
-# Deps métier portées par la migration exemple-app (requirements.txt du fork,
+# Deps métier portées par la migration app-exemple (requirements.txt du fork,
 # absentes du socle 2.32.0).
 REQUIRED_RUNTIME_DEPS = [
     "sqlmodel",

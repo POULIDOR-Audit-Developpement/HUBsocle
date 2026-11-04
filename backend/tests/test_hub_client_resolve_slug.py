@@ -4,9 +4,9 @@
 """
 Tests de la résolution flexible des slugs de services M2M.
 
-En lab, les apps partagent un suffixe d'environnement (ex: "salarie-exemplelab")
-alors que le code référence les slugs de prod ("salarie"). Sans résolution,
-l'enrichissement salariés et la réconciliation téléphonie sont silencieusement
+En lab, les apps partagent un suffixe d'environnement (ex: "mon-api-lab")
+alors que le code référence les slugs de prod ("mon-api"). Sans résolution,
+l'enrichissement et la réconciliation inter-apps sont silencieusement
 inopérants en lab.
 """
 import os
@@ -31,39 +31,39 @@ def _patch_discover(client, slugs):
 
 @pytest.mark.asyncio
 async def test_resolve_exact_slug(client):
-    with _patch_discover(client, ["salarie", "exemple-app"]):
-        assert await client.resolve_service_slug("salarie") == "salarie"
+    with _patch_discover(client, ["mon-api", "app-second"]):
+        assert await client.resolve_service_slug("mon-api") == "mon-api"
 
 
 @pytest.mark.asyncio
 async def test_resolve_suffixed_slug_prefers_own_environment(client):
     """Le slug suffixé correspondant à l'environnement de l'app est préféré."""
     with patch("hub_socle.hub_client.get_settings") as mock_settings, _patch_discover(
-        client, ["salarie-exemplelab", "salarie-prod", "exemple-app-exemplelab"]
+        client, ["mon-api-lab", "mon-api-prod", "app-second-lab"]
     ):
-        mock_settings.return_value.APP_SLUG = "exemple-app-exemplelab"
-        assert await client.resolve_service_slug("salarie") == "salarie-exemplelab"
+        mock_settings.return_value.APP_SLUG = "app-third-lab"
+        assert await client.resolve_service_slug("mon-api") == "mon-api-lab"
 
 
 @pytest.mark.asyncio
 async def test_resolve_suffixed_slug_falls_back_to_first_candidate(client):
     with patch("hub_socle.hub_client.get_settings") as mock_settings, _patch_discover(
-        client, ["salarie-envX"]
+        client, ["mon-api-envX"]
     ):
-        mock_settings.return_value.APP_SLUG = "exemple-app"
-        assert await client.resolve_service_slug("salarie") == "salarie-envX"
+        mock_settings.return_value.APP_SLUG = "app-third"
+        assert await client.resolve_service_slug("mon-api") == "mon-api-envX"
 
 
 @pytest.mark.asyncio
 async def test_resolve_unknown_slug_returns_none(client):
     with _patch_discover(client, ["autre-app"]):
-        assert await client.resolve_service_slug("salarie") is None
+        assert await client.resolve_service_slug("mon-api") is None
 
 
 @pytest.mark.asyncio
 async def test_resolve_result_is_cached(client):
-    with _patch_discover(client, ["salarie-exemplelab"]) as mock_discover:
-        first = await client.resolve_service_slug("salarie")
-        second = await client.resolve_service_slug("salarie")
-        assert first == second == "salarie-exemplelab"
+    with _patch_discover(client, ["mon-api-lab"]) as mock_discover:
+        first = await client.resolve_service_slug("mon-api")
+        second = await client.resolve_service_slug("mon-api")
+        assert first == second == "mon-api-lab"
         assert mock_discover.await_count == 1, "la résolution doit être mise en cache"

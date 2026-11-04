@@ -21,9 +21,9 @@ def test_load_depends_yaml_reads_entries(tmp_path):
     f = tmp_path / "depends.yaml"
     f.write_text(
         "depends_on:\n"
-        "  - slug: exemple-app-2\n"
+        "  - slug: APP_EXEMPLE\n"
         "    note: Catalogue\n"
-        "  - slug: exemple-app\n"
+        "  - slug: APP_EXEMPLE_E\n"
     )
     client = HubClient()
     with patch("hub_socle.hub_client.DEPENDS_BACKEND_FILE", f), patch(
@@ -31,8 +31,8 @@ def test_load_depends_yaml_reads_entries(tmp_path):
     ):
         result = client._load_depends_yaml()
     assert result == [
-        {"slug": "exemple-app-2", "note": "Catalogue"},
-        {"slug": "exemple-app"},
+        {"slug": "APP_EXEMPLE", "note": "Catalogue"},
+        {"slug": "APP_EXEMPLE_E"},
     ]
 
 
@@ -64,7 +64,7 @@ async def _async_true():
 async def test_register_sends_dependencies_to_hub(monkeypatch, tmp_path):
     """register() réussit puis envoie le depends.yaml au hub via call_hub_endpoint."""
     f = tmp_path / "depends.yaml"
-    f.write_text("depends_on:\n  - slug: exemple-app-2\n")
+    f.write_text("depends_on:\n  - slug: APP_EXEMPLE\n")
 
     client = HubClient()
     with patch("hub_socle.hub_client.DEPENDS_BACKEND_FILE", f), patch(
@@ -85,14 +85,14 @@ async def test_register_sends_dependencies_to_hub(monkeypatch, tmp_path):
     dep_calls = [c for c in calls if c[0] == "/api/apps/dependencies"]
     assert len(dep_calls) == 1
     assert dep_calls[0][1] == "POST"
-    assert dep_calls[0][2]["json"] == {"depends_on": [{"slug": "exemple-app-2"}]}
+    assert dep_calls[0][2]["json"] == {"depends_on": [{"slug": "APP_EXEMPLE"}]}
 
 
 @pytest.mark.asyncio
 async def test_register_does_not_crash_if_depends_send_fails(monkeypatch, tmp_path):
     """Si l'envoi échoue, register() a quand même réussi (non bloquant)."""
     f = tmp_path / "depends.yaml"
-    f.write_text("depends_on:\n  - slug: exemple-app-2\n")
+    f.write_text("depends_on:\n  - slug: APP_EXEMPLE\n")
 
     client = HubClient()
     with patch("hub_socle.hub_client.DEPENDS_BACKEND_FILE", f), patch(
@@ -112,7 +112,7 @@ async def test_register_does_not_crash_if_depends_send_fails(monkeypatch, tmp_pa
 @pytest.mark.asyncio
 async def test_register_sends_deps_even_with_cached_credentials(monkeypatch, tmp_path):
     f = tmp_path / "depends.yaml"
-    f.write_text("depends_on:\n  - slug: exemple-app-2\n  - slug: exemple-app\n")
+    f.write_text("depends_on:\n  - slug: APP_EXEMPLE\n  - slug: APP_EXEMPLE_E\n")
 
     client = HubClient()
     with patch("hub_socle.hub_client.DEPENDS_BACKEND_FILE", f), patch(
@@ -144,8 +144,8 @@ async def test_register_sends_deps_even_with_cached_credentials(monkeypatch, tmp
     dep_calls = [c for c in calls if c[0] == "/api/apps/dependencies"]
     assert len(dep_calls) == 1
     assert dep_calls[0][2]["json"]["depends_on"] == [
-        {"slug": "exemple-app-2"},
-        {"slug": "exemple-app"},
+        {"slug": "APP_EXEMPLE"},
+        {"slug": "APP_EXEMPLE_E"},
     ]
 
 
@@ -158,12 +158,12 @@ async def test_report_sync_calls_endpoint(monkeypatch):
         return {"status_code": 200}
     monkeypatch.setattr(client, "call_hub_endpoint", fake_call)
 
-    await client.report_sync("exemple-app-2")
+    await client.report_sync("APP_EXEMPLE")
 
     assert len(calls) == 1
     assert calls[0][0] == "/api/apps/sync-report"
     assert calls[0][1] == "POST"
-    assert calls[0][2]["json"] == {"target": "exemple-app-2"}
+    assert calls[0][2]["json"] == {"target": "APP_EXEMPLE"}
 
 
 @pytest.mark.asyncio
@@ -232,4 +232,4 @@ async def test_report_sync_swallows_exceptions(monkeypatch):
     monkeypatch.setattr(client, "call_hub_endpoint", failing_call)
 
     # Ne doit pas lever
-    await client.report_sync("exemple-app-2")
+    await client.report_sync("APP_EXEMPLE")

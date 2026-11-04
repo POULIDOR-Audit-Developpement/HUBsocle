@@ -64,7 +64,7 @@ def test_app_version_from_cwd(tmp_path, monkeypatch):
 def test_depends_file_from_cwd(tmp_path, monkeypatch):
     """Host : depends.yaml à la racine du CWD est trouvé par le résolveur."""
     depends = tmp_path / "depends.yaml"
-    depends.write_text("depends_on:\n  - slug: exemple-app-2\n")
+    depends.write_text("depends_on:\n  - slug: APP_EXEMPLE\n")
     monkeypatch.chdir(tmp_path)
     assert hub_client._find_depends_file() == depends
 

@@ -99,7 +99,7 @@ Historique : [`CHANGELOG.md`](CHANGELOG.md).
 
 - [`docs/REFERENCE-APP-FINE.md`](docs/REFERENCE-APP-FINE.md) — anatomie d'une app « fine »
 - [`INITIALISE.py`](INITIALISE.py) — générateur d'app à partir du socle
-- Spec d'origine : `POULIDOR/docs/superpowers/specs/2026-09-09-socle-versionne-design.md`
+- Spec d'origine : (voir la documentation interne du parc, non publiée)
 
 ---
 

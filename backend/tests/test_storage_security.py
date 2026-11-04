@@ -99,7 +99,7 @@ class TestDeleteConfinement:
         sm, base, outside = storage
         assert await sm.delete_file("nobody/nowhere.txt") is False
 
-    # --- save_bytes_at_path (restauration backup à chemin exact — exemple-app) ---
+    # --- save_bytes_at_path (restauration backup à chemin exact — app-exemple) ---
 
     async def test_save_bytes_at_path_writes_exact_relative_path(self, storage):
         """Bytes écrits au chemin relatif EXACT sous base_path (sous-dossiers compris)."""

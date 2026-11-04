@@ -153,7 +153,7 @@ class Settings(BaseSettings):
     M2M_CLIENT_ID: Optional[str] = None
     M2M_CLIENT_SECRET: Optional[str] = None
     
-    # Hub Transfert (module opt-in — cf. docs/superpowers/specs/2026-09-13-hub-transfert-migration-design.md)
+    # Hub Transfert (module opt-in — cf. documentation interne du parc, non publiée)
     HUB_TRANSFERT_ENABLED: bool = False
     HUB_TRANSFERT_SLUG: str = "exemple-app"
     

@@ -3,7 +3,7 @@
 
 """Tests de l'ordre topologique et de l'isolation par SAVEPOINT du restore générique.
 
-Bugs réels corrigés localement (exemple-app 06/09/2026, exemple-app 24/10/2026),
+Bugs réels corrigés localement (app-exemple 06/09/2026, app-exemple-e 24/10/2026),
 portés au socle (2.29.0) :
 - Le backup liste ses tables par ordre alphabétique ; une FK non-deferrable
   vers une table suivante → ForeignKeyViolationError, transaction empoisonnée,
@@ -30,12 +30,12 @@ class TestTopologicalTableOrder:
 
     def test_respects_fk_dependencies(self):
         deps = {
-            "groupements": {"groupement_voicemails"},
-            "groupement_voicemails": set(),
-            "phone_users": set(),
+            "items_groups": {"items_groups_mails"},
+            "items_groups_mails": set(),
+            "items_users": set(),
         }
         order = _topological_table_order(list(deps), deps)
-        assert order.index("groupement_voicemails") < order.index("groupements")
+        assert order.index("items_groups_mails") < order.index("items_groups")
         assert set(order) == set(deps.keys())
 
     def test_chain_ordering(self):
@@ -60,8 +60,8 @@ class TestTopologicalTableOrder:
 class TestClearExistingDeleteOrder:
     """Suppression clear_existing : enfants d'abord (ordre topologique inverse).
 
-    Bug réel (exemple-app, 24/10/2026) : les DELETE tournaient en ordre
-    alphabétique ; `mobile_lines` (parent) passait avant `salaries` (enfant)
+    Bug réel (app-exemple-e, 24/10/2026) : les DELETE tournaient en ordre
+    alphabétique ; `items_exemple` (parent) passait avant `items_exemple_detail` (enfant)
     → ForeignKeyViolationError avalée dans warnings, mais la transaction
     PostgreSQL restait abortée → l'introspection FK suivante échouait en
     « current transaction is aborted », 500 sans explication.
@@ -69,13 +69,13 @@ class TestClearExistingDeleteOrder:
 
     def test_children_deleted_before_parents(self):
         deps = {
-            "mobile_stock": {"mobile_lines", "mobile_requests", "device_models"},
-            "mobile_requests": {"mobile_lines"},
-            "salaries": {"mobile_lines", "secteurs_rh"},
-            "device_models": {"device_brands"},
-            "mobile_lines": set(),
-            "secteurs_rh": set(),
-            "device_brands": set(),
+            "items_stock": {"items_exemple", "items_requests", "items_models"},
+            "items_requests": {"items_exemple"},
+            "items_exemple_detail": {"items_exemple", "items_tags"},
+            "items_models": {"items_brands"},
+            "items_exemple": set(),
+            "items_tags": set(),
+            "items_brands": set(),
         }
         tables = sorted(deps)  # ordre alphabétique, comme l'ancien code
         delete_order = list(reversed(_topological_table_order(tables, deps)))
@@ -102,8 +102,8 @@ class TestClearExistingTransactionSafety:
         import hub_socle.routes.backup as backup_mod
 
         deps = {
-            "salaries": {"mobile_lines"},
-            "mobile_lines": set(),
+            "items_exemple_detail": {"items_exemple"},
+            "items_exemple": set(),
             "items": set(),
         }
         # _get_fk_dependencies : enfants → parents connus
@@ -145,8 +145,8 @@ class TestClearExistingTransactionSafety:
 
         fake_db.begin_nested = fake_begin_nested
 
-        # Backup minimal : 2 tables existantes (le clear vire items + salaries
-        # + mobile_lines selon les tables existantes du backup)
+        # Backup minimal : 2 tables existantes (le clear vire items + items_exemple_detail
+        # + items_exemple selon les tables existantes du backup)
         backup_data = {
             "metadata": {
                 "backup_id": "t-clear",
@@ -156,8 +156,8 @@ class TestClearExistingTransactionSafety:
                 "created_by": "admin",
             },
             "data": {
-                "salaries": [],
-                "mobile_lines": [],
+                "items_exemple_detail": [],
+                "items_exemple": [],
                 "items": [],
             },
         }
@@ -168,7 +168,7 @@ class TestClearExistingTransactionSafety:
 
         # Tables « existantes » : les 3 du backup + on force deps connues
         async def fake_all_tables(db):
-            return ["items", "salaries", "mobile_lines"]
+            return ["items", "items_exemple_detail", "items_exemple"]
 
         async def fake_table_columns(db, t):
             return []
@@ -220,8 +220,8 @@ class TestClearExistingTransactionSafety:
         # 🎯 Les DELETE de la phase clear : enfants AVANT parents
         tables_deleted = [d.split('"')[1] for d in delete_order]
         assert tables_deleted, "aucun DELETE émis pendant la phase clear"
-        assert tables_deleted.index("salaries") < tables_deleted.index("mobile_lines"), (
-            f"parent mobile_lines supprimé avant son enfant salaries : {tables_deleted}"
+        assert tables_deleted.index("items_exemple_detail") < tables_deleted.index("items_exemple"), (
+            f"parent items_exemple supprimé avant son enfant items_exemple_detail : {tables_deleted}"
         )
         # Chaque DELETE est isolé par un savepoint (begin_nested avant commit)
         assert savepoint_events.count("begin") >= len(delete_order), (
