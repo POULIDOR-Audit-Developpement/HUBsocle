@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 POULIDOR Audit & Développement (Valérian Poulidor)
+
 import React, { useState, useEffect } from 'react'
 import {
   Activity, AlertTriangle, Check, FlaskConical, Info, Lightbulb, Link2,

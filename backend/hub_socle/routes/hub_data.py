@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 POULIDOR Audit & Développement (Valérian Poulidor)
+
 """
 Routes de découverte de données pour le HUB (M2M).
 Permet au HUB d'importer les valeurs d'une table/colonne sans endpoint dédié.

@@ -1,4 +1,7 @@
 #!/bin/sh
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 POULIDOR Audit & Développement (Valérian Poulidor)
+
 # =============================================================================
 # Entrypoint Nginx socle — Démarrage HTTP ou HTTPS (variante socle, sans
 # logique d'app : pas de port d'app ni de couplage FRONTEND_PORT+1)

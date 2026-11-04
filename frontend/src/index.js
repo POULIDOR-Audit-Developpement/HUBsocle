@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 POULIDOR Audit & Développement (Valérian Poulidor)
+
 // Exports publics du socle frontend POULIDOR
 export { AuthProvider, useAuth } from './context/AuthContext.jsx'
 export { ConfigProvider, useConfig } from './context/ConfigContext.jsx'

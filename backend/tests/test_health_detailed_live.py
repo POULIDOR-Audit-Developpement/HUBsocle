@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 POULIDOR Audit & Développement (Valérian Poulidor)
+
 """
 FIX AN-5 (banc 2.23.1) : health/detailed doit refléter la découverte LIVE des
 services (comme /api/m2m/discover) et non une valeur figée ; en cas d'échec de

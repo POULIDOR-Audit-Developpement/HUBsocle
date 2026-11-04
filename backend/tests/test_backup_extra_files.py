@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 POULIDOR Audit & Développement (Valérian Poulidor)
+
 """
 Tests du registre register_backup_extra_files — fichiers hors DB/uploads
 embarqués dans le ZIP de backup sous extra/<arcname>.

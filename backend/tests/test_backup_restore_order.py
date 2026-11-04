@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 POULIDOR Audit & Développement (Valérian Poulidor)
+
 """Tests de l'ordre topologique et de l'isolation par SAVEPOINT du restore générique.
 
 Bugs réels corrigés localement (exemple-app 06/09/2026, exemple-app 24/10/2026),

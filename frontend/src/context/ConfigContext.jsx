@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 POULIDOR Audit & Développement (Valérian Poulidor)
+
 import React, { createContext, useContext, useState, useEffect } from 'react'
 import config, { APP_VERSION } from '../config'
 

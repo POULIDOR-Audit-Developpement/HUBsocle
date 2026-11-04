@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 POULIDOR Audit & Développement (Valérian Poulidor)
+
 """Tests du générateur INITIALISE v2 (génération en tmp, template fixture)."""
 import importlib.util
 import socket

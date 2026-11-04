@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 POULIDOR Audit & Développement (Valérian Poulidor)
+
 """
 FIX AN-4 (banc 2.23.1) : GET /api/admin/backup/list — tri created_at desc
 et métadonnées cohérentes avec celles du create (created_by, checksum,

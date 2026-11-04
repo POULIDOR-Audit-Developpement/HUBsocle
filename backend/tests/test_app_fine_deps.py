@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 POULIDOR Audit & Développement (Valérian Poulidor)
+
 """T2 (migration exemple-app → socle) — deps métier embarquées + peerDeps React 19.
 
 Offline-first : aucune app fine ne peut `pip install` au build — les deps

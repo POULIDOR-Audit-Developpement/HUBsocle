@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 POULIDOR Audit & Développement (Valérian Poulidor)
+
 """
 Gestionnaire de stockage de fichiers pour l'application.
 Permet l'upload, le téléchargement et la gestion des fichiers associés aux données.

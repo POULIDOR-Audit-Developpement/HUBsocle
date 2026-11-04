@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 POULIDOR Audit & Développement (Valérian Poulidor)
+
 """FIX banc 2026-09-13 : restore — les colonnes jsonb/json cassent l'import asyncpg.
 
 `_deserialize_value` reconstruit les dict/list du backup ; asyncpg exige une

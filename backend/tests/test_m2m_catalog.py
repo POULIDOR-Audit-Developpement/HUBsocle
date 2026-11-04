@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 POULIDOR Audit & Développement (Valérian Poulidor)
+
 """
 Tests de l'introspection du catalogue M2M (déduction d'auth + résolution $ref + endpoint).
 """
