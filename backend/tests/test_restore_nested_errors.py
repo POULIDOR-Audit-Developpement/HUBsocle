@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 POULIDOR Audit & Développement (Valérian Poulidor)
+
 """
 FIX AN-7 (banc 2.23.1) : restore — les erreurs nested (par table, ex.
 ``tables_restored.outbox.errors: 2``) étaient silenciées : réponse 200 avec

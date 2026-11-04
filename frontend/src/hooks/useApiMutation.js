@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 POULIDOR Audit & Développement (Valérian Poulidor)
+
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { useConfig } from '../context/ConfigContext'
 import { useAuth } from '../context/AuthContext'

@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 POULIDOR Audit & Développement (Valérian Poulidor)
+
 """Tests de require_role_or_service + claim roles globaux (port exemple-app).
 
 Extension exemple-app upstreamée (socle 2.29.0) : les endpoints admin qui

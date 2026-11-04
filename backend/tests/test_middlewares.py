@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 POULIDOR Audit & Développement (Valérian Poulidor)
+
 """Tests des middlewares/options créés par `create_app` (socle 2.30.5).
 
 Porté du comportement exemple-app 0.21.3 (main.py) — upstream vague B8 :

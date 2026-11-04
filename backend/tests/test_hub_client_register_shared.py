@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 POULIDOR Audit & Développement (Valérian Poulidor)
+
 """
 FIX AN-3 (banc 2.23.1) : register() court-circuité ne propage pas IS_SHARED.
 

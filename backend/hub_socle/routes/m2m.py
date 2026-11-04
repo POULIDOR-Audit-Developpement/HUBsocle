@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 POULIDOR Audit & Développement (Valérian Poulidor)
+
 """
 Routes M2M (Machine-to-Machine) et découverte de services.
 Gère les communications inter-services via le Hub.

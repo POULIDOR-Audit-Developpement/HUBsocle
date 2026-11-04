@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 POULIDOR Audit & Développement (Valérian Poulidor)
+
 """
 Routes CRUD pour les items.
 Exemple de modèle avec propriétaire et visibilité publique/privée.

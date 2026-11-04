@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 POULIDOR Audit & Développement (Valérian Poulidor)
+
 """Tests de la re-synchro des certs HTTPS émis par la PKI du HUB."""
 from pathlib import Path
 from unittest.mock import AsyncMock, patch

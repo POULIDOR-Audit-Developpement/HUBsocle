@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 POULIDOR Audit & Développement (Valérian Poulidor)
+
 """Tests comportementaux des ancres de chemins en mode HOST (dev hors Docker).
 
 L'extraction Task 2 a niché le socle un niveau plus bas

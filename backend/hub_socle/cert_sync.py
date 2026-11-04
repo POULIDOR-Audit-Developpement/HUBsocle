@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 POULIDOR Audit & Développement (Valérian Poulidor)
+
 """Re-synchro périodique des certs HTTPS émis par la PKI du HUB.
 
 Au démarrage puis toutes les 6h (si HTTPS_ENABLED) :

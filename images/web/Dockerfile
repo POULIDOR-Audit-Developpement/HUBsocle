@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 POULIDOR Audit & Développement (Valérian Poulidor)
+
 # Image de base web nginx — socle POULIDOR (contexte : images/web)
 FROM nginx:alpine
 ARG SOCLE_VERSION=0.0.0
