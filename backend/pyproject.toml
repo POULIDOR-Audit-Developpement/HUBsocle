@@ -38,7 +38,7 @@ dependencies = [
     # Parsing cron du scheduler métier (exports 0.4.2 — upstream vague B8)
     "croniter>=2.0.0,<4.0",
     "pyyaml>=6.0,<7.0",
-    # Deps métier d'apps fines migrées (exemple-app 1.60.0, vague B8) — offline-first :
+    # Deps métier d'apps fines migrées (app-exemple 1.60.0, vague B8) — offline-first :
     # le build d'une app fine ne fait AUCUN pip install, tout doit être ici.
     # Bornes basses = versions qualifiées par la suite de tests de l'app migrée.
     "sqlmodel>=0.0.30,<1.0",
@@ -60,7 +60,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-# Brique « données synthétiques » (règle de parc data-generate — exemple-app
+# Brique « données synthétiques » (règle de parc data-generate — app-exemple-d
 # 0.5.3, vague B8). Embarquée DANS l'image runtime (voir images/api/Dockerfile) :
 # offline-first — une app fine ne peut pas pip installer au build, et une dep
 # demandée par une app va en runtime du socle, jamais en optional non installé
@@ -68,7 +68,7 @@ dependencies = [
 datagen = [
     "pandas>=2.2.0,<3.0",
     "numpy>=1.26.0",
-    # Pin <1.18 : scipy 1.18 casse kstest du profiler exemple-app (fit
+    # Pin <1.18 : scipy 1.18 casse kstest du profiler app-exemple-d (fit
     # normal/lognormal) — à étendre après qualification (leçon fix/scipy-pin).
     "scipy>=1.13.0,<1.18",
     "openpyxl>=3.1.0",

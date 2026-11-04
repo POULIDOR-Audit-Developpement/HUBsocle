@@ -47,7 +47,7 @@ def _select_storage_dir(primary: Path) -> Path:
     (cas conteneur : /app/storage appuser, exécution des tests en root
     sans CAP_DAC_OVERRIDE effectif — l'import passait, le premier
     open() du lock lâchait PermissionError). Fallback historique : /tmp.
-    Upstream exemple-app (0.5.3) — vague B8.
+    Upstream app-exemple-d (0.5.3) — vague B8.
     """
     try:
         primary.mkdir(parents=True, exist_ok=True)
@@ -959,7 +959,7 @@ class HubClient:
         """
         Résout le slug réel d'un service depuis un slug de base.
 
-        Les environnements suffixent les slugs (ex: "salarie" → "salarie-exemplelab"
+        Les environnements suffixent les slugs (ex: "mon-api" → "mon-api-lab"
         en lab). Règles :
         1. correspondance exacte → base_slug
         2. sinon candidats préfixés "{base_slug}-" : on préfère celui dont le

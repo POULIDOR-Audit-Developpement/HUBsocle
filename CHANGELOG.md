@@ -3,6 +3,18 @@
 Toutes les évolutions du socle applicatif POULIDOR.
 Format Keep a Changelog, versioning SemVer. VERSION = source de vérité.
 
+## [2.33.3] - 4 novembre 2026
+
+### ⚡ Scrub open source (noms d'apps privées → génériques)
+
+| Élément | Détail |
+|---------|--------|
+| **docs/code/tests** | 20 fichiers : `exemple-app`→`app-exemple`, `exemple-app`→`app-exemple-d`, `exemple-app`→`app-exemple`, `exemple-app`→`APP_EXEMPLE_E`, slugs `salarie*`→`mon-api` — commentaires, docstrings, fixtures de tests, `INITIALISE.py`, Dockerfile |
+| **storage/** | `hub_jwks_cache.json` détracké (cache runtime, se régénère au boot) + `storage/` gitigné |
+| **README** | renvoi spec interne neutralisé, badge/footer à jour |
+| **Community files** | `SECURITY.md` + `CONTRIBUTING.md` ajoutés |
+| **Tests** | 380 passed après renommage |
+
 ## [2.33.2] - 4 novembre 2026
 
 ### ⚡ Licence open source AGPLv3 + en-têtes SPDX

@@ -1,6 +1,6 @@
 # HUBsocle — Socle versionné des applications POULIDOR
 
-![version](https://img.shields.io/badge/version-2.30.1-blue)
+![version](https://img.shields.io/badge/version-2.33.3-blue)
 
 Code de base **mutualisé et versionné** des apps du parc : au lieu de forker
 indéfiniment le template, les applications s'appuient sur un socle commun — paquet pip
@@ -91,7 +91,7 @@ import { AuthProvider, useApiQuery, MessageBanner } from '@poulidor/hub-socle';
 
 ## Versionnage
 
-`VERSION` fait foi (actuellement 2.25.0), synchronisée vers `hub_socle/__version.py` et
+`VERSION` fait foi (actuellement 2.33.3), synchronisée vers `hub_socle/__version.py` et
 `frontend/package.json` par `scripts/sync_version.py` (job CI `version-sync`).
 Historique : [`CHANGELOG.md`](CHANGELOG.md).
 
@@ -99,7 +99,7 @@ Historique : [`CHANGELOG.md`](CHANGELOG.md).
 
 - [`docs/REFERENCE-APP-FINE.md`](docs/REFERENCE-APP-FINE.md) — anatomie d'une app « fine »
 - [`INITIALISE.py`](INITIALISE.py) — générateur d'app à partir du socle
-- Spec d'origine : `POULIDOR/docs/superpowers/specs/2026-09-09-socle-versionne-design.md`
+- Spec d'origine : (voir la documentation interne du parc, non publiée)
 
 ---
 

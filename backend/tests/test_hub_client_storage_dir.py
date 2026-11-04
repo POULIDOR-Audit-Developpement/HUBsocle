@@ -4,7 +4,7 @@
 """
 Tests du choix du répertoire storage de hub_client (credentials + locks).
 
-Upstream exemple-app (règle « toute extension générique s'upstream au
+Upstream app-exemple-d (règle « toute extension générique s'upstream au
 socle d'abord ») : le fallback historique ne testait que mkdir() — un
 répertoire EXISTANT mais non accessible en écriture passait l'import,
 puis le premier open() lâchait PermissionError (cas conteneur :

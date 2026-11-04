@@ -11,5 +11,6 @@ htmlcov/
 postgres_data/
 uploads_data/
 backend/storage/
+storage/
 .venv/
 .worktrees/

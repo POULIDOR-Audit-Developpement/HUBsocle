@@ -942,7 +942,7 @@ async def restore_backup(
                 logger.info(f"📊 Tables existantes dans la base: {existing_tables}")
             
                 # 6. Clear existing si demandé — ordre topologique INVERSE +
-                #    savepoint par DELETE (backport exemple-app 0.4.1, bug
+                #    savepoint par DELETE (backport app-exemple-e 0.4.1, bug
                 #    24/10/2026 : DELETE alphabétique sans savepoint → un parent
                 #    supprimé avant ses enfants violait la FK et, sur PostgreSQL,
                 #    abortait TOUTE la transaction ; l'échec avalé en warnings
@@ -983,7 +983,7 @@ async def restore_backup(
             
                 # 7. Restaurer chaque table — ordre topologique (dépendances FK)
                 # + SAVEPOINT par table : une table en échec n'empoisonne plus la
-                # transaction des autres (bug exemple-app 06/09/2026 : FK violée
+                # transaction des autres (bug app-exemple 06/09/2026 : FK violée
                 # sur la 1ère table alphabétique → « 12 tables, 0 importés »).
                 restore_tables = [t for t in data.keys() if t in existing_tables]
                 for t in data.keys():

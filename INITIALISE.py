@@ -1070,7 +1070,7 @@ networks:
       config:
         # Sous-réseau épinglé (pool APP_SUBNET_POOL 10.50.0.0/16) : le pool
         # Docker par défaut (172.16/12) est saturé et retombe sur
-        # 192.168.16.0/20, qui chevauche le VPN du routeur.
+        # 192.168.16.0/20, qui peut chevaucher un réseau existant (VPN, LAN).
         - subnet: ${APP_SUBNET:?APP_SUBNET manquant — cf. .env.example (attribué par INITIALISE v2 ou make sync-env)}
 '''
 
@@ -1107,7 +1107,7 @@ FRONTEND_HTTPS_PORT=__FRONTEND_HTTPS_PORT__
 # Sous-réseau Docker de l'app (CIDR) — détecté libre par INITIALISE v2
 # (sweep docker network inspect 10.50.1-99). Obligatoire pour le réseau
 # app-network : le pool Docker par défaut est saturé et retomberait sur
-# 192.168.16.0/20, en conflit avec le VPN WireGuard du routeur.
+# 192.168.16.0/20, en conflit avec un réseau existant (VPN, LAN).
 APP_SUBNET=__SUBNET__
 
 # === HTTPS ===

@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2026 POULIDOR Audit & Développement (Valérian Poulidor)
 
-"""Tests de require_role_or_service + claim roles globaux (port exemple-app).
+"""Tests de require_role_or_service + claim roles globaux (port app-exemple).
 
-Extension exemple-app upstreamée (socle 2.29.0) : les endpoints admin qui
+Extension app-exemple upstreamée (socle 2.29.0) : les endpoints admin qui
 doivent aussi être accessibles par d'autres services via M2M utilisent
 `require_role_or_service(min_role)` — passe si service account OU rôle app
 ≥ min_role. Le claim JWT `roles` (rôles globaux) participe à la détection

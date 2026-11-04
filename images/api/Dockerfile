@@ -34,7 +34,7 @@ RUN useradd -m -u 1000 appuser
 COPY --from=builder /build/wheels /tmp/wheels/
 RUN pip install --no-cache-dir /tmp/wheels/* && rm -rf /tmp/wheels
 # Brique datagen (extra [datagen] du pyproject) : stack data des apps qui en
-# ont besoin (exemple-app — masking/synthesis/profiler). Offline-first : les
+# ont besoin (app-exemple-d — masking/synthesis/profiler). Offline-first : les
 # apps fines ne peuvent pas pip installer au build, donc le socle embarque.
 COPY --from=builder /build/datagen_deps.txt /tmp/datagen_deps.txt
 RUN pip install --no-cache-dir $(cat /tmp/datagen_deps.txt) && rm /tmp/datagen_deps.txt

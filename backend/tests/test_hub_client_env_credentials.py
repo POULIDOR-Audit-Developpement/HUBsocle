@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2026 POULIDOR Audit & Développement (Valérian Poulidor)
 
-"""Tests du fallback credentials M2M depuis l'environnement (port exemple-app).
+"""Tests du fallback credentials M2M depuis l'environnement (port app-exemple).
 
 Déploiements pilotés : M2M_CLIENT_ID/M2M_CLIENT_SECRET fournis par l'env
 quand aucun fichier credentials n'existe encore. Version inconnue → le
