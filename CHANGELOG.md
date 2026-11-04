@@ -3,6 +3,14 @@
 Toutes les évolutions du socle applicatif POULIDOR.
 Format Keep a Changelog, versioning SemVer. VERSION = source de vérité.
 
+## [2.33.2] - 4 novembre 2026
+
+### ⚡ Licence open source AGPLv3 + en-têtes SPDX
+
+- Ajout de `LICENSE` (**GNU AGPLv3**) — le dépôt n'avait aucune licence ; le socle devient publiable en open source
+- En-têtes SPDX (`AGPL-3.0-or-later` + copyright POULIDOR Audit & Développement) sur les **103 fichiers sources** (backend, frontend, outils)
+- `.gitignore` : exclusion `.worktrees/` (worktrees d'agents, convention parc)
+
 ## [2.33.1] - 2 novembre 2026
 
 ### ⚡ Storage — save_bytes_at_path (restauration à chemin exact)
