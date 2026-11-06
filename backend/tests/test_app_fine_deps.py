@@ -30,6 +30,9 @@ REQUIRED_RUNTIME_DEPS = [
     "typer",
     "passlib",
     "bcrypt",
+    # Rendu Word des apps fines (exemple-app : document_generator.py,
+    # `from docx import Document`) — vague B8.
+    "python-docx",
 ]
 
 

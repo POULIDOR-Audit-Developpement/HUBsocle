@@ -3,6 +3,17 @@
 Toutes les évolutions du socle applicatif POULIDOR.
 Format Keep a Changelog, versioning SemVer. VERSION = source de vérité.
 
+## [2.34.0] - 6 novembre 2026
+
+### Added
+
+- Dep runtime **`python-docx>=1.1.0,<2.0`** (deps métier d'apps fines, offline-first) — requis par le rendu Word de exemple-app (`document_generator.py`, `from docx import Document`), embarqué dans l'image `poulidor/socle-api` (aucun `pip install` possible au build d'une app fine)
+- Test garde `test_app_fine_deps.py` : `python-docx` ajouté à `REQUIRED_RUNTIME_DEPS` + test d'import fonctionnel
+
+### Fixed
+
+- Dérive d'ancres versions : `hub_socle/__version.py` et `frontend/package.json` (2.33.1) resynchronisés sur `VERSION` (2.34.0) via `scripts/sync_version.py` (oubli de relance après un bump antérieur)
+
 ## [2.33.3] - 4 novembre 2026
 
 ### ⚡ Scrub open source (noms d'apps privées → génériques)
