@@ -48,6 +48,9 @@ dependencies = [
     "typer>=0.12.3,<1.0",
     "passlib[bcrypt]>=1.7.4,<2.0",
     "bcrypt>=4.0.1,<5.0",
+    # Rendu Word des apps fines (exemple-app : document_generator.py —
+    # vague B8). Bornes = requirements.txt qualifié de l'app fork source.
+    "python-docx>=1.1.0,<2.0",
     # Outils de test embarqués dans l'image runtime : `make test-docker` des
     # apps fines exécute pytest DANS le conteneur api (offline-first — aucun
     # pip install possible au build d'une app fine).
