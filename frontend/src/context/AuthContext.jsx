@@ -468,9 +468,14 @@ export function AuthProvider({ children }) {
         })
         if (msgRes.ok) {
           const msgData = await msgRes.json()
-          setUnreadMessages(msgData || [])
+          // Le Hub renvoie GET /api/messages/me paginé : {messages, total,
+          // page, page_size} (compat historique : liste brute acceptée).
+          const items = Array.isArray(msgData)
+            ? msgData
+            : (Array.isArray(msgData?.messages) ? msgData.messages : [])
+          setUnreadMessages(items)
           // Peupler le bandeau avec les messages non-lus
-          setActiveMessages((msgData || []).filter(m => !m.is_read))
+          setActiveMessages(items.filter(m => !m.is_read))
         }
       } catch (e) {
         console.warn('Messages: impossible de charger les messages', e)
