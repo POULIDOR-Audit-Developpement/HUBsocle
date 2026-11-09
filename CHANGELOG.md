@@ -3,6 +3,24 @@
 Toutes les évolutions du socle applicatif POULIDOR.
 Format Keep a Changelog, versioning SemVer. VERSION = source de vérité.
 
+## [2.34.3] - 9 novembre 2026
+
+### Fixed
+
+- **Outbox : les GET ne partent jamais en file** — la garantie outbox ne
+  couvre désormais que les écritures. Incident 09/11/2026 : une erreur
+  réseau passagère sur un `GET /api/messages/m2m/sync` a enfilé le message
+  en outbox, mais le replay (`url` + `method` + `payload` uniquement) ne
+  transporte pas les query params → le GET rejoué arrivait sans le
+  paramètre requis → 422 en boucle (backoff 30 s×2^n) puis dead letter,
+  avec une erreur dans l'audit du Hub à chaque tentative (10 au total par
+  message). Un GET en échec (5xx ou RequestError) est désormais loggé en
+  warning et l'appelant refetch au prochain cycle applicatif — appliqué
+  aux 4 sites d'enqueue (`call_discovered_service` ×2, `call_hub_endpoint`
+  ×2). Tests : +5 dans `test_hub_client_outbox_get.py` (GET 5xx/erreur
+  réseau sans outbox sur les 2 wrappers, invariant POST toujours en
+  outbox) — suite backend 390 vert.
+
 ## [2.34.2] - 9 novembre 2026
 
 ### Fixed

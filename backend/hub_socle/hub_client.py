@@ -1143,6 +1143,16 @@ class HubClient:
                     if response_format != "json":
                         logger.error(f"❌ Erreur binaire service {service_slug}: {response.status_code} — pas d'outbox (JSON-only)")
                         return None
+                    if method.upper() == "GET":
+                        # Incident 09/11/2026 (422 m2m/sync en boucle) : les GET
+                        # ne partent pas en outbox — le replay ne transporte pas
+                        # les query params (un GET en file est rejoué incomplet)
+                        # et une lecture perdue est refaite au prochain cycle
+                        # applicatif. La garantie outbox ne couvre que les écritures.
+                        logger.warning(
+                            f"⚠️ GET {endpoint} en échec {response.status_code} sur "
+                            f"{service_slug} — pas d'outbox (lecture : l'appelant refetchera)")
+                        return None
                     try:
                         msg_id = await outbox_service.enqueue(
                             target_url=url,
@@ -1161,6 +1171,11 @@ class HubClient:
             logger.error(f"❌ Erreur appel service {service_slug}: {e}")
             if response_format != "json":
                 logger.error(f"❌ Erreur binaire service {service_slug}: requête échouée — pas d'outbox (JSON-only)")
+                return None
+            if method.upper() == "GET":
+                logger.warning(
+                    f"⚠️ GET {endpoint} sur {service_slug} en erreur réseau ({type(e).__name__}) "
+                    f"— pas d'outbox (lecture : l'appelant refetchera)")
                 return None
             try:
                 msg_id = await outbox_service.enqueue(
@@ -1336,6 +1351,16 @@ class HubClient:
                 error_text = response.text[:200] if response.text else "(pas de contenu)"
                 logger.error(f"❌ Erreur appel Hub: {response.status_code} - {error_text}")
                 if response.status_code >= 500:
+                    if method.upper() == "GET":
+                        # Incident 09/11/2026 (422 m2m/sync en boucle) : les GET
+                        # ne partent pas en outbox — le replay ne transporte pas
+                        # les query params (un GET en file est rejoué incomplet)
+                        # et une lecture perdue est refaite au prochain cycle
+                        # applicatif. La garantie outbox ne couvre que les écritures.
+                        logger.warning(
+                            f"⚠️ GET {endpoint} en échec {response.status_code} sur le Hub "
+                            f"— pas d'outbox (lecture : l'appelant refetchera)")
+                        return {"error": error_text, "status_code": response.status_code}
                     try:
                         msg_id = await outbox_service.enqueue(
                             target_url=url,
@@ -1352,6 +1377,11 @@ class HubClient:
                     
         except httpx.RequestError as e:
             logger.error(f"❌ Erreur réseau appel Hub: {e}")
+            if method.upper() == "GET":
+                logger.warning(
+                    f"⚠️ GET {endpoint} sur le Hub en erreur réseau ({type(e).__name__}) "
+                    f"— pas d'outbox (lecture : l'appelant refetchera)")
+                return None
             try:
                 msg_id = await outbox_service.enqueue(
                     target_url=url,
