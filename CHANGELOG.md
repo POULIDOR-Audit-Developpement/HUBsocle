@@ -3,6 +3,12 @@
 Toutes les évolutions du socle applicatif POULIDOR.
 Format Keep a Changelog, versioning SemVer. VERSION = source de vérité.
 
+## [2.34.1] - 9 novembre 2026
+
+### Fixed
+
+- **Splitter SQL des migrations conscient des blocs dollar-quoted** (`_split_sql_statements`, machine à états normal/in_string/in_dollar) : un `CREATE FUNCTION` plpgsql n'est plus tronqué au premier `;` de son corps (asyncpg « unterminated dollar-quoted string », migration jamais appliquée et re-jouée en échec à chaque boot — exposé par la migration full-text `005` de exemple-app, première migration plpgsql app-side du parc). Un `$$` dans une chaîne quotée n'ouvre pas de bloc ; un `$$` interne à un tag `$fn$` n'ouvre pas de bloc fantôme. 4 tests TDD (`TestDollarQuotedBlocks`), suite socle 385 verte.
+
 ## [2.34.0] - 6 novembre 2026
 
 ### Added
