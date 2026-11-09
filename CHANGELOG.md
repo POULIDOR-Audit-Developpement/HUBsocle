@@ -3,6 +3,18 @@
 Toutes les évolutions du socle applicatif POULIDOR.
 Format Keep a Changelog, versioning SemVer. VERSION = source de vérité.
 
+## [2.34.2] - 9 novembre 2026
+
+### Fixed
+
+- **Front : bandeau de messages non-lus** — `AuthContext` normalise la
+  réponse de `GET /api/messages/me` du Hub, qui est **paginée**
+  (`{messages, total, page, page_size}`) et non une liste brute :
+  `(msgData || []).filter` levait un TypeError à chaque chargement authentifié
+  (`Messages: impossible de charger les messages` en console sur toutes les
+  apps fines), et le bandeau `MessageBanner` ne se peuplait jamais.
+  Compat liste brute conservée. Détecté par l'E2E prod de exemple-app 1.1.2.
+
 ## [2.34.1] - 9 novembre 2026
 
 ### Fixed
