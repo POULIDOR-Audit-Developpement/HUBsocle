@@ -42,7 +42,7 @@ class TestDiscoveredServiceGetNoOutbox:
             result = await hub_client.call_discovered_service(
                 "peer", "/api/messages/m2m/sync", method="GET",
                 params={"since": "2026-11-09T00:00:00"})
-        assert isinstance(result, dict) and "error" in (result or {})
+        assert result is None
         enq.assert_not_called()
 
     async def test_json_get_request_error_no_outbox(self):
