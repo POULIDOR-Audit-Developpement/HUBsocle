@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2026 POULIDOR Audit & Développement (Valérian Poulidor)
+import re
 
 """
 Configuration de la base de données PostgreSQL avec SQLAlchemy async.
@@ -136,33 +137,67 @@ def _strip_sql_comments(sql_block: str) -> str:
 
 def _split_sql_statements(sql: str) -> list[str]:
     """Split un script SQL sur ';' en ignorant les points-virgules placés
-    dans des chaînes quotées ('...' avec échappement '' en SQL).
+    dans des chaînes quotées ('...' avec échappement '' en SQL) ET dans les
+    blocs dollar-quoted ($$...$$ / $tag$...$tag$) du plpgsql.
 
     Un split naïf sur ';' casse les statements contenant une valeur du type
     VALUES ('a;b') — le statement tronqué échoue et la donnée est perdue.
+    Sans prise en compte des blocs dollar, un CREATE FUNCTION plpgsql est
+    tronqué au premier ';' de son corps (RETURN NEW;) → asyncpg
+    'unterminated dollar-quoted string' → migration jamais appliquée,
+    re-jouée en échec à chaque boot (exemple-app 005, socle 2.34.1).
     """
+    dollar_tag_re = re.compile(r"\$[A-Za-z_][A-Za-z0-9_]*\$|\$\$")
     statements: list[str] = []
     buf: list[str] = []
     in_string = False
+    dollar_tag: str | None = None
     i = 0
-    while i < len(sql):
+    n = len(sql)
+    while i < n:
         ch = sql[i]
+        if dollar_tag is not None:
+            # Corps de bloc dollar-quoted : tout est littéral sauf la fermeture.
+            if sql.startswith(dollar_tag, i):
+                buf.append(dollar_tag)
+                i += len(dollar_tag)
+                dollar_tag = None
+            else:
+                buf.append(ch)
+                i += 1
+            continue
         if in_string:
             buf.append(ch)
             if ch == "'":
-                if i + 1 < len(sql) and sql[i + 1] == "'":
+                if i + 1 < n and sql[i + 1] == "'":
                     buf.append("'")  # '' échappé → un seul quote
                     i += 1
                 else:
                     in_string = False
-        elif ch == "'":
+            i += 1
+            continue
+        if ch == "'":
             in_string = True
             buf.append(ch)
-        elif ch == ';':
+            i += 1
+            continue
+        if ch == "$":
+            # Un '$$' DANS une chaîne n'arrive jamais ici (in_string ci-dessus).
+            m = dollar_tag_re.match(sql, i)
+            if m:
+                dollar_tag = m.group(0)
+                buf.append(dollar_tag)
+                i = m.end()
+            else:
+                buf.append(ch)
+                i += 1
+            continue
+        if ch == ";":
             statements.append("".join(buf))
             buf = []
-        else:
-            buf.append(ch)
+            i += 1
+            continue
+        buf.append(ch)
         i += 1
     if buf:
         statements.append("".join(buf))

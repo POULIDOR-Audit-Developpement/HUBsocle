@@ -188,3 +188,81 @@ class TestHappyPath:
             # Re-run : pas de doublon, pas d'erreur
         await database.apply_migrations(migrations_dir=migrations_dir, engine=migration_engine)
         assert "903" in applied
+
+
+class TestDollarQuotedBlocks:
+    """Bug 2.34.0 → 2.34.1 : _split_sql_statements ignorait les blocs
+    dollar-quoted ($$...$$ / $tag$...$tag$) du plpgsql. Les ';' du CORPS du
+    bloc (RETURN NEW;, END;) tronquaient le CREATE FUNCTION → asyncpg
+    'unterminated dollar-quoted string' → migration jamais appliquée et
+    re-jouée en échec à chaque boot (exemple-app 005_add_fulltext_search,
+    première app avec une migration plpgsql app-side).
+    """
+
+    FULLTEXT_SHAPE = (
+        "-- Migration: full-text search\n"
+        "CREATE TABLE IF NOT EXISTS zz_ft (id INTEGER, title TEXT, body TEXT);\n"
+        "CREATE OR REPLACE FUNCTION zz_ft_update() RETURNS trigger AS $$\n"
+        "BEGIN\n"
+        "    NEW.title := setweight(to_tsvector('french', coalesce(NEW.title, '')), 'A')\n"
+        "        || setweight(to_tsvector('french', 'l''objet; suite'), 'B');\n"
+        "    RETURN NEW;\n"
+        "END;\n"
+        "$$ LANGUAGE plpgsql;\n"
+        "CREATE TRIGGER trg_zz_ft BEFORE INSERT ON zz_ft\n"
+        "    FOR EACH ROW EXECUTE FUNCTION zz_ft_update();\n"
+    )
+
+    def test_split_respects_dollar_quoted_body(self):
+        """Le corps du bloc $$ (avec ';' et chaînes françaises) reste UN statement."""
+        statements = database._split_sql_statements(
+            database._strip_sql_comments(self.FULLTEXT_SHAPE)
+        )
+        assert len(statements) == 3, (
+            f"attendu 3 statements (table, function, trigger), obtenu {len(statements)} : "
+            f"{statements!r}"
+        )
+        fn = statements[1]
+        assert "$$" in fn and "RETURN NEW;" in fn and "LANGUAGE plpgsql" in fn, (
+            "le corps plpgsql a été tronqué au premier ';' interne"
+        )
+
+    def test_dollar_tag_with_dollars_inside(self):
+        """$tag$...$$...$tag$ : un $$ interne n'ouvre PAS un bloc."""
+        sql = (
+            "CREATE OR REPLACE FUNCTION zz_tag() RETURNS void AS $fn$\n"
+            "    RAISE NOTICE 'delim $$ interne';\n"
+            "$fn$ LANGUAGE plpgsql;\n"
+            "CREATE TABLE zz_tag_t (id INTEGER);\n"
+        )
+        statements = database._split_sql_statements(
+            database._strip_sql_comments(sql)
+        )
+        assert len(statements) == 2, (
+            f"le $$ interne du tag $fn$ a ouvert un bloc fantôme : {statements!r}"
+        )
+
+    def test_dollars_inside_string_do_not_open_block(self):
+        """Un '$$' dans une chaîne quotée n'ouvre pas un bloc dollar."""
+        sql = (
+            "CREATE TABLE zz_d (v TEXT);\n"
+            "INSERT INTO zz_d (v) VALUES ('prix $$ et $$ fin');\n"
+            "CREATE TABLE zz_d2 (id INTEGER);\n"
+        )
+        statements = database._split_sql_statements(
+            database._strip_sql_comments(sql)
+        )
+        assert len(statements) == 3, f"{statements!r}"
+        assert any("'prix $$ et $$ fin'" in s for s in statements)
+
+    def test_inline_comment_with_dollars_is_stripped_before_split(self):
+        """Un commentaire inline contenant '$$' est strippé AVANT le split :
+        il ne doit pas ouvrir un bloc fantôme."""
+        sql = (
+            "CREATE TABLE zz_c (id INTEGER);  -- bloc $$ factice dans commentaire\n"
+            "CREATE TABLE zz_c2 (id INTEGER);\n"
+        )
+        statements = database._split_sql_statements(
+            database._strip_sql_comments(sql)
+        )
+        assert len(statements) == 2, f"{statements!r}"
