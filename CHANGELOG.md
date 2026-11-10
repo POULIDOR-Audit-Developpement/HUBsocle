@@ -3,6 +3,23 @@
 Toutes les évolutions du socle applicatif POULIDOR.
 Format Keep a Changelog, versioning SemVer. VERSION = source de vérité.
 
+## [2.34.4] - 10 novembre 2026
+
+### Fixed
+
+- **M2M : cooldown long entre cycles applicatifs après 403 persistants** —
+  incident 09-10/11/2026 : atelier non approuvé → SA désactivé → chaque
+  `get_m2m_token()` faisait 3 réinscriptions + 4 mints (403 systématique),
+  et le cycle applicatif suivant (sync toutes les 2 min) repartait de
+  zéro, sans aucun état entre les invocations. Côté hub : 2019
+  réinscriptions legacy + 2523×403 + 257×429 en 2h35. Désormais, après
+  une série complète de resync en échec 403, un **cooldown persistant**
+  bloque tout appel réseau (mint ET register) pendant un délai
+  exponentiel entre cycles (60 s, 120 s, … plafonné à 30 min, strikes++),
+  levé au premier mint 200 (rétablissement). Comportement nominal
+  inchangé (premier 403 → resync immédiat). Tests : +2
+  (`test_hub_client_403_cooldown.py`), suite backend 392 vert.
+
 ## [2.34.3] - 9 novembre 2026
 
 ### Fixed

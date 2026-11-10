@@ -63,6 +63,13 @@ _storage_dir = _select_storage_dir(Path("/app/storage"))
 # Nombre max de tentatives de resync automatique
 MAX_RESYNC_ATTEMPTS = 3
 
+# Cooldown M2M après 403 persistants (incident 09-10/11/2026) : après une
+# série complète de resync en échec, on cesse TOUT appel réseau pendant un
+# délai exponentiel entre cycles applicatifs (sinon chaque cycle refait
+# register×3 + mint×4 → martèlement du hub). Levé au premier mint 200.
+_M2M_403_COOLDOWN_BASE_S = 60
+_M2M_403_COOLDOWN_MAX_S = 1800
+
 # Durée de cache pour les services découverts (en secondes)
 DISCOVERED_SERVICES_CACHE_TTL = 60
 
@@ -156,6 +163,11 @@ class HubClient:
         # sync post-register tient déjà le lock fichier. Sans ce flag,
         # le register interne attend un flock posé par lui-même → deadlock.
         self._register_in_progress = False
+        # Cooldown M2M après 403 persistants (voir _M2M_403_COOLDOWN_*) :
+        # None = pas de cooldown ; sinon datetime UTC jusqu'auquel on ne
+        # tente NI mint NI register (renvoie None sans appel réseau).
+        self._m2m_cooldown_until: Optional[datetime] = None
+        self._m2m_403_strikes: int = 0
 
     def _load_depends_yaml(self) -> list:
         """Lit depends.yaml (backend/ puis racine) s'il existe. Retourne [] sinon.
@@ -702,6 +714,16 @@ class HubClient:
                 return await self.get_m2m_token(_retry_count=_retry_count)
             logger.error("❌ Impossible d'enregistrer l'application")
             return None
+
+        # Cooldown post-403 : renvoyer None sans AUCUN appel réseau (ni mint
+        # ni register) tant que le délai n'est pas écoulé — l'app réessaiera
+        # au prochain cycle applicatif. Levé au premier mint 200.
+        now_utc = datetime.now(timezone.utc)
+        if self._m2m_cooldown_until and now_utc < self._m2m_cooldown_until:
+            logger.debug(
+                f"⏸️ Cooldown M2M actif jusqu'à {self._m2m_cooldown_until.isoformat()} "
+                f"(403 persistants) — pas de tentative")
+            return None
         
         # Vérifier si le token actuel est encore valide (marge de 2 min)
         if (self._credentials.access_token and 
@@ -727,6 +749,9 @@ class HubClient:
             if response.status_code == 200:
                 data = response.json()
                 self._credentials.access_token = data["access_token"]
+                # Mint réussi → rétablissement : cooldown et strikes remis à zéro
+                self._m2m_cooldown_until = None
+                self._m2m_403_strikes = 0
                 
                 # Parser l'expiration si fournie
                 if "expires_at" in data:
@@ -775,7 +800,20 @@ class HubClient:
                     else:
                         logger.error(f"❌ Réenregistrement échoué")
                 else:
-                    logger.error(f"❌ Max tentatives atteint ({MAX_RESYNC_ATTEMPTS}), abandon")
+                    # Série complète en échec → cooldown LONG entre cycles
+                    # applicatifs (incident 09-10/11/2026 : sans état entre
+                    # les invocations, chaque cycle refaisait register×3 +
+                    # mint×4 → 2019 réinscriptions / 2h35 côté hub).
+                    self._m2m_403_strikes += 1
+                    cooldown_s = min(
+                        _M2M_403_COOLDOWN_MAX_S,
+                        _M2M_403_COOLDOWN_BASE_S * (2 ** (self._m2m_403_strikes - 1)),
+                    )
+                    self._m2m_cooldown_until = datetime.now(timezone.utc) + timedelta(seconds=cooldown_s)
+                    logger.error(
+                        f"❌ Max tentatives atteint ({MAX_RESYNC_ATTEMPTS}), abandon — "
+                        f"cooldown M2M {cooldown_s}s (strike #{self._m2m_403_strikes}) : "
+                        f"l'app approuvée entre-temps rétablira au premier mint 200")
                 return None
             else:
                 logger.error(f"❌ Échec obtention token M2M: {response.status_code} - {response.text}")
