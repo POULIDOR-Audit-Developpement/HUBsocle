@@ -66,6 +66,15 @@ dependencies = [
     "odfpy>=1.4.0",
     # Fusion de PDF à l'envoi (exemple-app : routes/contrats.py — vague 2).
     "pypdf>=4.2.0,<6.0",
+    # Images (thumbnails, validation MIME), templating + PDF des reçus
+    # (exemple-app — vague 3). Bornes = requirements.txt qualifié de l'app fork.
+    "Pillow>=10.0.0,<12.0",
+    "Jinja2>=3.1.0,<4.0",
+    "weasyprint>=61.0,<64.0",
+    # Cache L2 Redis + comparaison d'états (exemple-app : cache L2 partagé
+    # avec le dataplane Rust, SSE delta — cadrage vague 3).
+    "redis[hiredis]>=5.0.0,<6.0",
+    "deepdiff>=7.0,<9.0",
     # Outils de test embarqués dans l'image runtime : `make test-docker` des
     # apps fines exécute pytest DANS le conteneur api (offline-first — aucun
     # pip install possible au build d'une app fine).
