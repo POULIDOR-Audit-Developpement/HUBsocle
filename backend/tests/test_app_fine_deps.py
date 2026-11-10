@@ -33,6 +33,8 @@ REQUIRED_RUNTIME_DEPS = [
     # Rendu Word des apps fines (exemple-app : document_generator.py,
     # `from docx import Document`) — vague B8.
     "python-docx",
+    # Export XLS 97-2003 (exemple-app-v3) — vague 5.
+    "xlwt",
 ]
 
 

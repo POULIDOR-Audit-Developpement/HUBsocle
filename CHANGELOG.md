@@ -3,6 +3,17 @@
 Toutes les évolutions du socle applicatif POULIDOR.
 Format Keep a Changelog, versioning SemVer. VERSION = source de vérité.
 
+## [2.34.9] - 10 novembre 2026
+
+### Added
+
+- **Deps métier apps fines (offline-first, vague 5)** — `xlwt`
+  (export XLS Excel 97-2003, exemple-app-v3 `GET /api/employees/export`).
+  Bornes = requirements.txt qualifié de l'app fork source
+  (`xlwt>=1.3.0,<2.0`, à côté de `xlrd` lecture). Rappel offline-first :
+  une app fine ne fait AUCUN pip install au build — toute dep demandée par
+  une app migre en runtime du socle.
+
 ## [2.34.8] - 10 novembre 2026
 
 ### Added
