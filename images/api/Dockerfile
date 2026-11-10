@@ -28,7 +28,12 @@ WORKDIR /app
 # gère le démarrage root (chown volumes → drop appuser) pour les apps qui
 # optent via compose (user: "0" + cap_add CHOWN/SETUID/SETGID) ; inutilisé
 # en mode par défaut.
-RUN apt-get update && apt-get install -y libpq5 curl gosu && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get install -y libpq5 curl gosu \
+      # Weasyprint (reçus PDF exemple-app) : libs système Pango/Cairo + polices
+      && apt-get install -y --no-install-recommends \
+           libpango-1.0-0 libpangoft2-1.0-0 libharfbuzz0b libcairo2 \
+           libgdk-pixbuf-2.0-0 fontconfig fonts-dejavu-core \
+      && rm -rf /var/lib/apt/lists/*
 RUN useradd -m -u 1000 appuser
 # Socle : dépendances + paquet hub_socle (installé depuis le checkout local)
 COPY --from=builder /build/wheels /tmp/wheels/

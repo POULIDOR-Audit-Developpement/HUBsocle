@@ -3,6 +3,18 @@
 Toutes les évolutions du socle applicatif POULIDOR.
 Format Keep a Changelog, versioning SemVer. VERSION = source de vérité.
 
+## [2.34.7] - 10 novembre 2026
+
+### Added
+
+- **Deps métier apps fines (offline-first, vague 3)** — `Pillow` +
+  `Jinja2` + `weasyprint` (reçus PDF de exemple-app ; libs système
+  Pango/Cairo/fontes ajoutées à l'image `poulidor/socle-api`) et
+  `redis[hiredis]` + `deepdiff` (cache L2 partagé / SSE delta — cadrage
+  exemple-app). Bornes = requirements.txt qualifiés des apps forks
+  sources. Rappel offline-first : une app fine ne fait AUCUN pip install
+  au build — toute dep demandée par une app migre en runtime du socle.
+
 ## [2.34.6] - 10 novembre 2026
 
 ### Added
