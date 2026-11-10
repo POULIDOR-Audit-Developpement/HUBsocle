@@ -51,6 +51,12 @@ dependencies = [
     # Rendu Word des apps fines (exemple-app : document_generator.py —
     # vague B8). Bornes = requirements.txt qualifié de l'app fork source.
     "python-docx>=1.1.0,<2.0",
+    # Parsing des .msg (exemple-app : preview des pièces dépositoire
+    # scanner — vague B8). Borne = requirements.txt qualifié de l'app fork.
+    "extract-msg>=0.55.0,<0.56.0",
+    # Préservation de la structure DOCX au remplacement de balises (exemple-app :
+    # services/document_generator.py — vague B8).
+    "lxml>=4.9.0,<5.0",
     # Outils de test embarqués dans l'image runtime : `make test-docker` des
     # apps fines exécute pytest DANS le conteneur api (offline-first — aucun
     # pip install possible au build d'une app fine).
