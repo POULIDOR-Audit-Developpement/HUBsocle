@@ -75,6 +75,9 @@ dependencies = [
     # avec le dataplane Rust, SSE delta — cadrage vague 3).
     "redis[hiredis]>=5.0.0,<6.0",
     "deepdiff>=7.0,<9.0",
+    # Génération PDF (exemple-V2 : courriers devis/contrat — vague 4).
+    # NB : l'app utilisait PyPDF2 (obsolète) → migrée vers pypdf (déjà socle).
+    "reportlab>=4.0.0,<5.0",
     # Outils de test embarqués dans l'image runtime : `make test-docker` des
     # apps fines exécute pytest DANS le conteneur api (offline-first — aucun
     # pip install possible au build d'une app fine).
