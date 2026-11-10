@@ -3,6 +3,17 @@
 Toutes les évolutions du socle applicatif POULIDOR.
 Format Keep a Changelog, versioning SemVer. VERSION = source de vérité.
 
+## [2.34.6] - 10 novembre 2026
+
+### Added
+
+- **Deps métier apps fines (offline-first, vague 2)** — `numpy` +
+  `scipy>=1.13,<1.18` (pin kstest du profilage) + `odfpy` (exemple-app,
+  datasets & génération anonymisée) et `pypdf` (fusion PDF à l'envoi,
+  exemple-app). Bornes = requirements.txt qualifiés des apps forks
+  sources. Rappel offline-first : une app fine ne fait AUCUN pip install au
+  build — toute dep demandée par une app migre en runtime du socle.
+
 ## [2.34.5] - 10 novembre 2026
 
 ### Added

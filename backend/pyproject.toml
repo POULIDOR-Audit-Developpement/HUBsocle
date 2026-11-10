@@ -57,6 +57,15 @@ dependencies = [
     # Préservation de la structure DOCX au remplacement de balises (exemple-app :
     # services/document_generator.py — vague B8).
     "lxml>=4.9.0,<5.0",
+    # Sci/data + parsing ODS (exemple-app : profilage kstest des datasets —
+    # vague 2, 10/11/2026). Bornes = requirements.txt qualifiés de l'app fork.
+    "numpy>=1.26.0",
+    # Pin <1.18 : scipy 1.18 casse scipy_stats.kstest(values, "norm", args=…)
+    # du profilage (même leçon que le profileur datagen).
+    "scipy>=1.13.0,<1.18",
+    "odfpy>=1.4.0",
+    # Fusion de PDF à l'envoi (exemple-app : routes/contrats.py — vague 2).
+    "pypdf>=4.2.0,<6.0",
     # Outils de test embarqués dans l'image runtime : `make test-docker` des
     # apps fines exécute pytest DANS le conteneur api (offline-first — aucun
     # pip install possible au build d'une app fine).
