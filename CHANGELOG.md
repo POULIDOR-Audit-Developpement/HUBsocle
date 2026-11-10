@@ -3,6 +3,18 @@
 Toutes les évolutions du socle applicatif POULIDOR.
 Format Keep a Changelog, versioning SemVer. VERSION = source de vérité.
 
+## [2.34.12] - 10 novembre 2026
+
+### Added
+
+- **Deps métier apps fines (offline-first, vague 6)** — `shapely`
+  (polygones GeoJSON secteurs/communes, exemple-app-api-v3
+  `backend/matching/` : union/intersections de périmètres). Bornes
+  `>=2.0.0,<3.0` ; wheel manylinux : libgeos embarquée, aucune lib
+  système ajoutée à l'image. Rappel offline-first : une app fine ne
+  fait AUCUN pip install au build — toute dep demandée par une app
+  migre en runtime du socle.
+
 ## [2.34.11] - 10 novembre 2026
 
 ### Fixed

@@ -35,6 +35,8 @@ REQUIRED_RUNTIME_DEPS = [
     "python-docx",
     # Export XLS 97-2003 (exemple-app-v3) — vague 5.
     "xlwt",
+    # Polygones GeoJSON (exemple-app-api-v3, backend/matching/) — vague 6.
+    "shapely",
 ]
 
 
