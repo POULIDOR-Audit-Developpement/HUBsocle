@@ -1,3 +1,22 @@
+# CHANGELOG — HUBsocle
+
+Toutes les évolutions du socle applicatif POULIDOR.
+Format Keep a Changelog, versioning SemVer. VERSION = source de vérité.
+
+## [2.34.11] - 10 novembre 2026
+
+### Fixed
+
+- **sync_version oublié au bump 2.34.10** — `backend/hub_socle/__version.py`
+  et `frontend/package.json` régénérés depuis VERSION (`scripts/sync_version.py`).
+  Toute image `poulidor/socle-api:2.34.10` construite rapportait
+  `socle_version: 2.34.9` (constaté côté exemple-app : `/api/health`
+  affichait 2.34.9 sur un pin `APP_SOCLE_VERSION=2.34.10`). Rappel du piège
+  migrate-app-to-socle : sync_version.py APRÈS chaque bump VERSION, AVANT
+  `hubctl socle build` (déjà payé 2.30.2→2.30.4, re-payé ici).
+- Au passage : entrée 2.34.10 replacée sous le header du CHANGELOG (elle
+  avait été insérée avant `# CHANGELOG — HUBsocle` lors du bump précédent).
+
 ## [2.34.10] - 10 novembre 2026
 
 ### Changed
@@ -13,11 +32,6 @@
   starlette qu'en bas (`>=0.46.0`) → starlette épinglé explicitement à la
   version qualifiée de l'image. Toute montée de fastapi/starlette = release
   socle explicite, qualifiée par la suite de tests.
-
-# CHANGELOG — HUBsocle
-
-Toutes les évolutions du socle applicatif POULIDOR.
-Format Keep a Changelog, versioning SemVer. VERSION = source de vérité.
 
 ## [2.34.9] - 10 novembre 2026
 
