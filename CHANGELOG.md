@@ -3,6 +3,18 @@
 Toutes les évolutions du socle applicatif POULIDOR.
 Format Keep a Changelog, versioning SemVer. VERSION = source de vérité.
 
+## [2.34.5] - 10 novembre 2026
+
+### Added
+
+- **Deps métier apps fines (offline-first, vague B8)** — `extract-msg`
+  (parsing des .msg pour la preview des pièces dépositoire scanner —
+  exemple-app) et `lxml` (préservation de la structure DOCX au
+  remplacement de balises — exemple-app, document_generator). Bornes =
+  requirements.txt qualifiés des apps forks sources. Rappel offline-first :
+  une app fine ne fait AUCUN pip install au build — toute dep demandée par
+  une app migre en runtime du socle.
+
 ## [2.34.4] - 10 novembre 2026
 
 ### Fixed
