@@ -1,3 +1,19 @@
+## [2.34.10] - 10 novembre 2026
+
+### Changed
+
+- **Pin exact de la stack web** — `fastapi==0.162.4`, `starlette==1.10.0`
+  (starlette désormais dépendance directe déclarée). Décision parc 10/11/2026
+  (incident exemple-app 1.14.1) : la fourchette large
+  `fastapi>=0.109.0,<1.0` faisait résoudre une version différente à chaque
+  build d'image (2.34.8 → 0.162.2, 2.34.9 → 0.162.4) alors que le comportement
+  d'inclusion des routers a changé entre les deux (`_IncludedRouter` lazy,
+  `.path` non matérialisé sur `app.routes`) — les apps et les envs de test
+  hôtes divergeaient silencieusement de la prod. fastapi 0.162.4 ne borne
+  starlette qu'en bas (`>=0.46.0`) → starlette épinglé explicitement à la
+  version qualifiée de l'image. Toute montée de fastapi/starlette = release
+  socle explicite, qualifiée par la suite de tests.
+
 # CHANGELOG — HUBsocle
 
 Toutes les évolutions du socle applicatif POULIDOR.

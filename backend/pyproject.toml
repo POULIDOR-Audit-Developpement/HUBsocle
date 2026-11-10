@@ -11,8 +11,17 @@ dynamic = ["version"]
 description = "Socle applicatif POULIDOR : auth Hub, outbox, M2M, backup, factory FastAPI"
 requires-python = ">=3.11"
 dependencies = [
-    # Bornes alignées sur HUBapp_TEMPLATE_base/backend/requirements.txt (2.21.x).
-    "fastapi>=0.109.0,<1.0",
+    # Pin exact (décision parc 10/11/2026 — incident exemple-app 1.14.1) :
+    # la fourchette large faisait résoudre une version de fastapi différente à
+    # CHAQUE build d'image (socle 2.34.8 → 0.162.2, 2.34.9 → 0.162.4) alors que
+    # l'inclusion des routers a changé de comportement entre les deux
+    # (_IncludedRouter lazy ≥ 0.162) — apps et envs de test divergeaient
+    # silencieusement. Le socle garantit la même stack fastapi/starlette à
+    # toutes les apps du parc ; toute montée = release socle explicite.
+    # NB : fastapi 0.162.4 ne borne starlette qu'en bas (>=0.46.0) → starlette
+    # épinglé explicitement à la même version qualifiée que l'image.
+    "fastapi==0.162.4",
+    "starlette==1.10.0",
     "uvicorn[standard]>=0.27.0,<1.0",
     # Pin conservateur <2.1 : SA 2.1.x durcit le comportement des AsyncSession
     # partagées — le test outbox de concurrence échoue en déterministe avec la
