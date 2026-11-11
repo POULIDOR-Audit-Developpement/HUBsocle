@@ -3,6 +3,39 @@
 Toutes les évolutions du socle applicatif POULIDOR.
 Format Keep a Changelog, versioning SemVer. VERSION = source de vérité.
 
+## [2.35.0] - 11 novembre 2026
+
+### Added
+
+- **`authenticate_websocket(token, min_role="admin")`** (`hub_socle.auth`) —
+  authentification WebSocket par token en query param (pas de header
+  Authorization sur un WS navigateur — pattern SSE du Hub), sémantique
+  fail-closed identique à `require_role` : ValueError sur rôle inconnu,
+  401 token absent/invalide, 403 rôle insuffisant. Porté d'exemple-app
+  (dictée vocale, 5 tests).
+- **Piggyback utilisateur** (`hub_socle.hub_client`) — ContextVar
+  `HUB_USER_TOKEN` + `user_token_context(token)` ; `call_hub_endpoint(...,
+  _auth_token=None)` résout : explicite > ContextVar > M2M. Une action
+  utilisateur ne part jamais en service account à l'insu, une action
+  service n'usurpe jamais un utilisateur. Porté d'exemple-app (outils agent,
+  3 tests de précédence).
+- **`MaskTokenQueryParamFilter`** (`hub_socle.logging_config`) — masque
+  `token=<valeur>` → `token=***` dans les messages `uvicorn.access` /
+  `uvicorn.error` : une WS authentifiée par JWT en query param n'apparaît
+  plus en clair dans les logs conteneur. Branché par `setup_logging`
+  (idempotent, 6 tests).
+- **Fix front `useApiQuery` / `useApiMutation`** — la forme imbriquée
+  documentée (`queryOptions:` / `mutationOptions:`) tombait dans le
+  rest-spread et n'était JAMAIS appliquée (polling `refetchInterval`
+  inopérant, `onSuccess` de vidage de saisie jamais appelé). Merge
+  nested+flat, flat prioritaire en collision. Porté d'exemple-app.
+- **Pont CustomEvent `open-message-archive`** (`MessageArchive`) — l'app
+  hôte peut ouvrir le panneau d'archive (entrées de type « Messages ») ;
+  comportement par défaut inchangé sans l'événement.
+- **Dep runtime `faster-whisper>=1.0.3,<2.0`** — dictée vocale (métier
+  exemple-app). Offline-first : une app fine ne fait AUCUN pip install au
+  build ; ctranslate2 requiert libgomp1 dans l'image.
+
 ## [2.34.12] - 10 novembre 2026
 
 ### Added

@@ -18,6 +18,8 @@ import asyncio
 import os
 import tempfile
 import time
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Optional, List, Dict
 
 # fcntl n'est pas disponible sur Windows — fallback sans file locking
@@ -37,6 +39,32 @@ from hub_socle.outbox import outbox_service
 import yaml
 
 logger = logging.getLogger(__name__)
+
+
+# ---------------------------------------------------------------------------
+# Piggyback utilisateur (porté d'exemple-app — agent/tools/_auth)
+#
+# Token utilisateur courant porté par une ContextVar : chaque requête/job
+# conserve son propre token sans le faire transiter par toutes les signatures
+# d'appels. `call_hub_endpoint` résout : _auth_token explicite > HUB_USER_TOKEN
+# > token M2M (service account). Le token n'est JAMAIS loggé.
+# ---------------------------------------------------------------------------
+HUB_USER_TOKEN: ContextVar[Optional[str]] = ContextVar("hub_user_token", default=None)
+
+
+@contextmanager
+def user_token_context(token: Optional[str]):
+    """Expose `token` comme token utilisateur pendant la durée du bloc.
+
+    Usage : `with user_token_context(token): await hub_client.call_hub_endpoint(...)`.
+    set → yield → reset : le token ne fuit pas hors du bloc, même en cas
+    d'exception.
+    """
+    reset_token = HUB_USER_TOKEN.set(token)
+    try:
+        yield
+    finally:
+        HUB_USER_TOKEN.reset(reset_token)
 
 # Répertoire pour les credentials - /app/storage en container, fallback /tmp en local/test
 def _select_storage_dir(primary: Path) -> Path:
@@ -1325,6 +1353,7 @@ class HubClient:
         method: str = "GET",
         _retry_on_401: bool = True,
         timeout: float = 30.0,
+        _auth_token: Optional[str] = None,
         **kwargs
     ) -> Optional[dict]:
         """
@@ -1338,16 +1367,30 @@ class HubClient:
             method: Méthode HTTP (GET, POST, PUT, DELETE)
             _retry_on_401: Réessayer automatiquement si 401 (défaut: True)
             timeout: Timeout en secondes (défaut: 30)
+            _auth_token: Token explicite (piggyback, identité utilisateur).
+                S'il est fourni, il remplace tout le reste (get_m2m_token() n'est
+                PAS appelé). Sinon la ContextVar HUB_USER_TOKEN est consultée
+                (cf. user_token_context), puis repli M2M. Paramètre nommé dédié
+                car un header Authorization passé dans **kwargs serait écrasé
+                par la construction des headers. Le token n'est jamais loggé.
             **kwargs: Arguments supplémentaires pour httpx (json, data, files, params, etc.)
         
         Returns:
             Réponse JSON ou None si erreur
         """
-        # Obtenir le token M2M
-        token = await self.get_m2m_token()
-        if not token:
-            logger.error(f"❌ Impossible d'obtenir un token M2M pour appeler le Hub")
-            return None
+        # Résolution du token : explicite > ContextVar (piggyback utilisateur,
+        # cf. user_token_context) > M2M.
+        if _auth_token:
+            token = _auth_token
+        else:
+            piggyback = HUB_USER_TOKEN.get()
+            if piggyback:
+                token = piggyback
+            else:
+                token = await self.get_m2m_token()
+                if not token:
+                    logger.error(f"❌ Impossible d'obtenir un token M2M pour appeler le Hub")
+                    return None
         
         url = f"{self.settings.hub_api_internal_url.rstrip('/')}{endpoint}"
         logger.debug(f"📡 Appel Hub: {method} {url}")

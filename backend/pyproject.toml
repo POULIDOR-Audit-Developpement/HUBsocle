@@ -89,6 +89,10 @@ dependencies = [
     # avec le dataplane Rust, SSE delta — cadrage vague 3).
     "redis[hiredis]>=5.0.0,<6.0",
     "deepdiff>=7.0,<9.0",
+    # Dictée vocale faster-whisper (exemple-app : dictation.py, modèle
+    # faster-whisper — migration socle 11/11/2026). Borne = requirements.txt
+    # qualifié de l'app fork ; ctranslate2 (wheel manylinux) requiert libgomp1.
+    "faster-whisper>=1.0.3,<2.0",
     # Génération PDF (exemple-V2 : courriers devis/contrat — vague 4).
     # NB : l'app utilisait PyPDF2 (obsolète) → migrée vers pypdf (déjà socle).
     "reportlab>=4.0.0,<5.0",
