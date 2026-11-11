@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import time
 from datetime import datetime, timedelta, timezone
 
@@ -31,6 +32,29 @@ LOG_FORMAT = "%(asctime)s | %(levelname)-8s | %(name)s | %(message)s"
 # (uvicorn.configure_logging() tourne AVANT l'import de l'app : notre
 # configuration, appliquée à l'import de main.py, a donc le dernier mot).
 _UVICORN_LOGGERS = ("uvicorn", "uvicorn.error", "uvicorn.access")
+
+# Valeur d'un query param `token=` : tout sauf séparateur (&), espace et
+# guillemet (les lignes uvicorn.access citent l'URL entre guillemets).
+_TOKEN_QUERY_RE = re.compile(r"([?&]token=)[^&\s\"]+", re.IGNORECASE)
+
+
+class MaskTokenQueryParamFilter(logging.Filter):
+    """Masque `token=<valeur>` dans les messages des loggers uvicorn.
+
+    Une WebSocket authentifiée par JWT en query param (contrainte navigateur :
+    pas d'en-têtes sur `new WebSocket()` — pattern SSE du Hub) est loggée par
+    uvicorn avec l'URL complète : la ligne d'acceptation passe par
+    `uvicorn.error`, les accès HTTP par `uvicorn.access` — le jeton finirait
+    en clair dans les logs conteneur. La valeur est remplacée par *** dans le
+    message, toutes routes confondues. Porté d'exemple-app (dictée WS).
+    """
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        message = record.getMessage()
+        masked = _TOKEN_QUERY_RE.sub(r"\1***", message)
+        if masked != message:
+            record.msg, record.args = masked, None
+        return True
 
 
 class HubClock:
@@ -132,3 +156,5 @@ def setup_logging(level: int | str | None = None) -> None:
         lg.handlers = [handler]
         lg.setLevel(resolved)
         lg.propagate = False
+        if not any(isinstance(f, MaskTokenQueryParamFilter) for f in lg.filters):
+            lg.addFilter(MaskTokenQueryParamFilter())
