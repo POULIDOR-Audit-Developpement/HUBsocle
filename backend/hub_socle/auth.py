@@ -907,3 +907,54 @@ def require_service_account():
     service_checker.__auth_level__ = "service"
     service_checker.__auth_roles__ = ("service",)
     return service_checker
+
+
+async def authenticate_websocket(
+    token: Optional[str], min_role: str = "admin"
+) -> TokenPayload:
+    """
+    Authentifie une connexion WebSocket par token en query param (pas de header
+    Authorization sur un WS navigateur — pattern SSE du Hub).
+
+    Même logique que `require_role`, mais avec résolution du singleton `hub_auth`
+    À L'APPEL (via `_decode_token_resilient`), pour que le mock conftest
+    (`patch('hub_socle.auth.hub_auth')`) s'applique comme pour les routes HTTP.
+    Le token n'est jamais loggé (ni ici, ni par les appelants).
+
+    Porté d'exemple-app (dictée WS).
+
+    Args:
+        token: Token JWT brut issu du query param (`?token=…`), ou None.
+        min_role: Rôle minimum requis sur l'app ("viewer", "user", "manager",
+            "admin", "service").
+
+    Returns:
+        TokenPayload décodé en cas de succès.
+
+    Raises:
+        ValueError: si min_role est inconnu — fail-closed (cf. require_role).
+        HTTPException: 401 si token absent/invalide, 403 si rôle insuffisant.
+    """
+    if min_role not in ROLE_MAPPING:
+        raise ValueError(
+            f"authenticate_websocket({min_role!r}): rôle inconnu. "
+            f"Rôles valides: {sorted(ROLE_MAPPING)}"
+        )
+    if not token:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Token d'authentification requis",
+        )
+
+    payload = await _decode_token_resilient(token)
+
+    app_settings = get_settings()
+    min_level = ROLE_MAPPING[min_role]
+    user_level = payload.get_app_role_level(app_settings.APP_SLUG)
+    if user_level < min_level:
+        role_name = payload.get_app_role(app_settings.APP_SLUG) or "aucun"
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"Rôle insuffisant. Requis: {min_role}, Actuel: {role_name}",
+        )
+    return payload
