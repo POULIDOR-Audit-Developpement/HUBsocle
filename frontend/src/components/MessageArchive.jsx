@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 POULIDOR Audit & Développement (Valérian Poulidor)
 
-import React, { useState } from 'react'
+import React, { useEffect, useState } from 'react'
 import { Check, CheckCheck, Mail, X } from 'lucide-react'
 import { useAuth } from '../context/AuthContext'
 
@@ -13,6 +13,16 @@ import { useAuth } from '../context/AuthContext'
 export default function MessageArchive() {
   const { unreadMessages, unreadCount, markMessageRead, markAllMessagesRead, isAuthenticated } = useAuth()
   const [isOpen, setIsOpen] = useState(false)
+
+  // Ouverture pilotée depuis l'app hôte (entrée « Messages » d'une sidebar,
+  // etc.) : le dispatch du CustomEvent 'open-message-archive' ouvre le
+  // panneau — le bouton flottant et son toggle restent tels quels.
+  // Porté d'exemple-app 0.25.0 (pont cockpit).
+  useEffect(() => {
+    const handleOpen = () => setIsOpen(true)
+    window.addEventListener('open-message-archive', handleOpen)
+    return () => window.removeEventListener('open-message-archive', handleOpen)
+  }, [])
 
   if (!isAuthenticated) return null
 
