@@ -21,9 +21,14 @@ import { formatApiError } from './apiError'
  * @param {Object} [options.queryOptions] - Options additionnelles passées à useQuery
  * @returns {import('@tanstack/react-query').UseQueryResult}
  */
-export function useApiQuery({ queryKey, endpoint, params, auth = false, ...queryOptions }) {
+export function useApiQuery({ queryKey, endpoint, params, auth = false, queryOptions: nestedQueryOptions = {}, ...flatQueryOptions }) {
   const config = useConfig()
   const { token, refreshAccessToken } = useAuth()
+  // Même piège que useApiMutation : la forme imbriquée documentée
+  // `queryOptions: { refetchInterval: ... }` tombait dans le rest-spread et
+  // n'était JAMAIS appliquée à useQuery (le polling du chat ne tournait pas).
+  // Merge : flat prioritaire sur imbriqué. Porté d'exemple-app 0.25.0.
+  const options = { ...nestedQueryOptions, ...flatQueryOptions }
 
   return useQuery({
     queryKey,
@@ -65,6 +70,6 @@ export function useApiQuery({ queryKey, endpoint, params, auth = false, ...query
       return response.json()
     },
     enabled: Boolean(config.apiUrl) && (!auth || Boolean(token)),
-    ...queryOptions,
+    ...options,
   })
 }

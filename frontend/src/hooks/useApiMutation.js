@@ -42,8 +42,15 @@ export function useApiMutation({
   invalidateKeys = [],
   optimisticUpdate,
   optimisticUpdates,
-  ...mutationOptions
+  // Forme imbriquée documentée (`mutationOptions: { onSuccess: ... }`) — la
+  // clé tombait dans le rest-spread et n'était JAMAIS lue (piège : un envoi
+  // réussi ne vidait jamais la zone de saisie de la console chat). Merge des
+  // deux formes ; les callbacks flat restent prioritaires en cas de collision.
+  // Porté d'exemple-app 0.25.0.
+  mutationOptions: nestedMutationOptions = {},
+  ...flatMutationOptions
 }) {
+  const mutationOptions = { ...nestedMutationOptions, ...flatMutationOptions }
   const config = useConfig()
   const { token, refreshAccessToken } = useAuth()
   const queryClient = useQueryClient()
