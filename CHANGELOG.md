@@ -3,6 +3,19 @@
 Toutes les évolutions du socle applicatif POULIDOR.
 Format Keep a Changelog, versioning SemVer. VERSION = source de vérité.
 
+## [2.35.1] - 12 novembre 2026
+
+### Changed
+
+- **`INITIALISE.py`** (générateur d'app fine) : le message d'échec compose
+  `APP_SOCLE_VERSION manquant` pointe désormais vers `make update-env`
+  (fusion `.env.example` → `.env`, qui crée les clés manquantes) au lieu
+  du texte vague « complète le .env » — `make sync-env` n'aligne qu'une
+  clé déjà présente, il n'en crée jamais (retour d'intégration station
+  2026-11-11 : apps legacy bloquées au rebuild post-socle 2.35.0).
+  Les nouveaux scaffolds embarquent le bon hint ; les apps existantes le
+  recevront à la prochaine vague `migrate-app-template`.
+
 ## [2.35.0] - 11 novembre 2026
 
 ### Added

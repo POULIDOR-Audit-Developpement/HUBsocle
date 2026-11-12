@@ -923,7 +923,7 @@ services:
         - APP_VERSION=${APP_VERSION:-0.0.0}
         # Image socle sur laquelle l'app fine est construite
         # (Dockerfile.backend : FROM poulidor/socle-api:${SOCLE_VERSION}).
-        - SOCLE_VERSION=${APP_SOCLE_VERSION:?APP_SOCLE_VERSION manquant — complète le .env (cf. .env.example, section socle)}
+        - SOCLE_VERSION=${APP_SOCLE_VERSION:?APP_SOCLE_VERSION manquant — lancez `make update-env` (fusionne .env.example dans .env)}
     container_name: ${APP_SLUG:-__slug__}-api
     environment:
       - APP_SLUG=${APP_SLUG}
