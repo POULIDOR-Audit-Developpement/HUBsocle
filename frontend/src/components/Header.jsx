@@ -13,9 +13,9 @@ function Header({ theme, toggleTheme }) {
   const { data, isLoading: checking } = useApiQuery({
     queryKey: ['hub-status'],
     endpoint: '/api/health/detailed',
-    refetchInterval: 15000,
+    refetchInterval: 60000,
     retry: false,
-    staleTime: 10_000,
+    staleTime: 45_000,
   })
 
   const online = Boolean(data?.hub?.can_authenticate || data?.hub?.connected)
