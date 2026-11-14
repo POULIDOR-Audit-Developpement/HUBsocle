@@ -3,6 +3,16 @@
 Toutes les évolutions du socle applicatif POULIDOR.
 Format Keep a Changelog, versioning SemVer. VERSION = source de vérité.
 
+## [2.35.2] - 14 novembre 2026
+
+### 📣 Pour les utilisateurs
+- **Amélioré** : les applications basées sur le socle sollicitent moins le Hub (statut vérifié toutes les minutes au lieu de toutes les 15 secondes) — contribue à des ouvertures plus fluides aux heures de pointe.
+
+### Changed
+- Header : polling du statut Hub `/api/health/detailed` 15 s → 60 s (`refetchInterval: 60000`, `staleTime: 45_000`) — réduit par 4 la charge permanente par onglet ouvert sur le hub-api (1 worker) en heure de pointe.
+- Schéma de réponse `/api/health/detailed` inchangé (consommateurs monitoring préservés).
+- Test d'amortissement verrouillant le comportement : 3 polls rapprochés → 1 seul appel live de découverte + ≤ 1 mint M2M (mock au boundary HTTP, cache réel `hub_client` exercé) ; expiration re-déclenche exactement 1 live call avec données fraîches servies. Suite backend : 410 passed.
+
 ## [2.35.1] - 12 novembre 2026
 
 ### Changed
