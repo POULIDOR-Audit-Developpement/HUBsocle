@@ -80,6 +80,36 @@ def ensure_aware_utc(dt: datetime) -> datetime:
     return dt.astimezone(timezone.utc)
 
 
+def _safe_tags(raw: Any) -> Optional[dict[str, list[str]]]:
+    """Valide le claim JWT `tags` (dict slug → liste de str).
+
+    Extraction tolérante : type inattendu ou contenu malformé → None
+    (jamais d'erreur — les tokens anciens n'ont pas ce claim).
+    """
+    if not isinstance(raw, dict) or not all(
+        isinstance(slug, str)
+        and isinstance(values, list)
+        and all(isinstance(v, str) for v in values)
+        for slug, values in raw.items()
+    ):
+        return None
+    return dict(raw)
+
+
+def _safe_tags_primary(raw: Any) -> Optional[dict[str, str]]:
+    """Valide le claim JWT `tags_primary` (dict slug → str).
+
+    Extraction tolérante : type inattendu ou contenu malformé → None
+    (jamais d'erreur — les tokens anciens n'ont pas ce claim).
+    """
+    if not isinstance(raw, dict) or not all(
+        isinstance(slug, str) and isinstance(value, str)
+        for slug, value in raw.items()
+    ):
+        return None
+    return dict(raw)
+
+
 @dataclass
 class TokenPayload:
     """Payload décodé du token JWT."""
@@ -90,6 +120,8 @@ class TokenPayload:
     iat: int  # Issued at timestamp
     jti: str  # Token ID unique
     roles: list = field(default_factory=list)  # Rôles globaux (claim JWT `roles`, compat métier)
+    tags: Optional[dict[str, list[str]]] = None  # Préférences {slug: [valeurs]} (claim JWT `tags`)
+    tags_primary: Optional[dict[str, str]] = None  # Valeur principale par catégorie (claim JWT `tags_primary`)
 
     def get_app_role(self, app_slug: str) -> Optional[str]:
         """Retourne le rôle pour une application spécifique."""
@@ -518,6 +550,8 @@ class HubAuth:
                 iat=payload.get("iat", 0),
                 jti=payload.get("jti", ""),
                 roles=payload.get("roles", []),
+                tags=_safe_tags(payload.get("tags")),
+                tags_primary=_safe_tags_primary(payload.get("tags_primary")),
             )
             
         except jwt.ExpiredSignatureError:
@@ -747,6 +781,19 @@ async def get_current_user(
         )
 
     return await _decode_token_resilient(credentials.credentials)
+
+
+async def get_current_user_tags(
+    current_user: TokenPayload = Depends(get_current_user)
+) -> tuple[Optional[dict[str, list[str]]], Optional[dict[str, str]]]:
+    """
+    Dépendance FastAPI : préférences utilisateur portées par le token JWT.
+
+    Renvoie le couple (tags, tags_primary) décodé du token par
+    get_current_user (aucun appel réseau supplémentaire) ; (None, None)
+    pour les tokens anciens sans ces claims.
+    """
+    return (current_user.tags, current_user.tags_primary)
 
 
 async def get_optional_user(
