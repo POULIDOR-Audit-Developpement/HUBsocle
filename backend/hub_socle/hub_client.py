@@ -477,6 +477,66 @@ class HubClient:
                 except:
                     pass
     
+    async def _mint_access_token(self) -> Optional[str]:
+        """Mint un token M2M (client_credentials) à partir des credentials locaux.
+
+        Appelé AVANT le POST /api/apps/register : le Hub n'accepte un token
+        SA que dans ce cas pour basculer l'app en mode enforced
+        (m2m_enforcement_mode: compat → enforced, audit m2m_reregistration_enforced
+        au lieu de legacy_reregistration).
+
+        Ne déclenche JAMAIS register() (aucune récursion — contrairement à
+        get_m2m_token). En cas d'échec (secret invalide, Hub injoignable),
+        retourne None : l'appelant retombe sur le register sans token,
+        encore toléré tant que l'app est en mode compat.
+        """
+        if not (self._credentials and self._credentials.client_id
+                and self._credentials.client_secret):
+            return None
+        # Token en cache encore valide (marge 2 min) → réutiliser tel quel
+        now_utc = datetime.now(timezone.utc)
+        if (self._credentials.access_token
+                and self._credentials.token_expires_at
+                and now_utc < self._credentials.token_expires_at - timedelta(minutes=2)):
+            return self._credentials.access_token
+        try:
+            client = await self._get_client()
+            response = await client.post(
+                f"{self.settings.hub_api_internal_url}/api/auth/token",
+                data={
+                    "grant_type": "client_credentials",
+                    "client_id": self._credentials.client_id,
+                    "client_secret": self._credentials.client_secret,
+                }
+            )
+            if response.status_code == 200:
+                data = response.json()
+                self._credentials.access_token = data["access_token"]
+                if "expires_at" in data:
+                    try:
+                        expires_str = data["expires_at"].replace("Z", "+00:00")
+                        parsed = datetime.fromisoformat(expires_str)
+                        if parsed.tzinfo is None:
+                            parsed = parsed.replace(tzinfo=timezone.utc)
+                        self._credentials.token_expires_at = parsed
+                    except (ValueError, TypeError):
+                        self._credentials.token_expires_at = now_utc + timedelta(minutes=28)
+                else:
+                    self._credentials.token_expires_at = now_utc + timedelta(minutes=28)
+                logger.info("🔑 Token M2M minté pour l'enregistrement (mode enforced)")
+                return self._credentials.access_token
+            logger.warning(
+                f"⚠️ Mint token M2M refusé ({response.status_code}) — "
+                f"register sans token (fallback legacy, toléré en mode compat)"
+            )
+            return None
+        except httpx.RequestError as e:
+            logger.warning(
+                f"⚠️ Mint token M2M impossible ({type(e).__name__}) — "
+                f"register sans token (fallback legacy, toléré en mode compat)"
+            )
+            return None
+
     async def _do_register(self) -> bool:
         """Effectue l'enregistrement réel auprès du Hub."""
         try:
@@ -504,6 +564,11 @@ class HubClient:
                 logger.info(f"📍 Application LOCALE : enregistrement avec custom_host={self.settings.app_host}")
             
             request_kwargs = {"json": payload}
+            # Credentials locaux présents → minter un token SA avant le
+            # register : le Hub l'exige pour passer l'app en mode enforced
+            # (sans token = legacy_reregistration, toléré seulement en compat).
+            if self._credentials and not self._credentials.access_token:
+                await self._mint_access_token()
             if self._credentials and self._credentials.access_token:
                 request_kwargs["headers"] = {
                     "Authorization": f"Bearer {self._credentials.access_token}"
@@ -584,9 +649,21 @@ class HubClient:
                     f"🔄 Appel Hub: POST /api/apps/register "
                     f"(self-healing, slug: {self.settings.APP_SLUG})"
                 )
+                # Parité avec _do_register : minter un token SA si possible
+                # (mode enforced). Si le secret local est invalide, le mint
+                # échoue silencieusement → register sans token ; le Hub
+                # (mode compat) rotate alors le secret et renvoie des
+                # credentials frais — le cycle suivant sera authentifié.
+                await self._mint_access_token()
+                auth_headers = (
+                    {"Authorization": f"Bearer {self._credentials.access_token}"}
+                    if self._credentials and self._credentials.access_token
+                    else None
+                )
                 response = await client.post(
                     f"{self.settings.hub_api_internal_url}/api/apps/register",
                     json=payload,
+                    headers=auth_headers,
                 )
 
                 if response.status_code == 200:
