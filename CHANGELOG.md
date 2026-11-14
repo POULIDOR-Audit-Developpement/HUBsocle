@@ -3,6 +3,26 @@
 Toutes les évolutions du socle applicatif POULIDOR.
 Format Keep a Changelog, versioning SemVer. VERSION = source de vérité.
 
+## [2.35.2] - 14 novembre 2026
+
+### Fixed
+
+- **Register authentifié (mode enforced)** — `_do_register()` et
+  `_recover_credentials()` postaient toujours à `/api/apps/register` SANS
+  header `Authorization` : `access_token` n'existe pas dans les credentials
+  chargés du fichier (client_id/secret/version) et n'était minté qu'APRÈS
+  le register. Le Hub journalisait `legacy_reregistration` et laissait
+  l'app en `m2m_enforcement_mode=compat` — constat 14/11/2026 : les 32 apps
+  du parc en compat, aucune en enforced (cas déclencheur : exemple-app).
+  Nouveau helper `_mint_access_token()` (grant client_credentials, zéro
+  récursion register contrairement à `get_m2m_token()`, token en cache
+  réutilisé, fallback silencieux si le mint échoue — register sans token,
+  toléré en compat) + attachement du Bearer dans les deux voies. La
+  première inscription d'une app neuve reste sans token (création SA) ;
+  toute réinscription (montée de version, self-healing) devient
+  authentifiée → bascule `compat → enforced` côté Hub. Tests :
+  `test_hub_client_register_token.py` (5 cas, dont fallback mint 401).
+
 ## [2.35.1] - 12 novembre 2026
 
 ### Changed
