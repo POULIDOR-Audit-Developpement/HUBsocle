@@ -16,7 +16,7 @@ from unittest.mock import MagicMock, patch
 from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.hazmat.primitives import serialization
 
-from hub_socle.auth import hub_auth
+from hub_socle.auth import get_current_user, get_current_user_tags, hub_auth
 
 KID = "tags-test-kid"
 
@@ -100,3 +100,23 @@ class TestDecodeTokenTagsClaims:
 
         assert payload.tags == tags
         assert payload.tags_primary is None
+
+
+class TestGetCurrentUserTagsDependency:
+    """La dépendance FastAPI expose le couple (tags, tags_primary)."""
+
+    async def test_dependency_returns_pair(self, signing_key):
+        """get_current_user_tags renvoie (tags, tags_primary) du TokenPayload."""
+        key, pem = signing_key
+        tags = {"secteurs": ["Vente"]}
+        tags_primary = {"secteurs": "Vente"}
+        token = mint_token(key, {"tags": tags, "tags_primary": tags_primary})
+        credentials = MagicMock(scheme="Bearer", credentials=token)
+
+        with patch.object(hub_auth, "_jwk_client", MagicMock()), \
+             patch.object(hub_auth, "_jwks_available", True), \
+             patch.object(hub_auth, "_jwks_keys_cache", {KID: pem}):
+            user = await get_current_user(credentials)
+            pair = await get_current_user_tags(user)
+
+        assert pair == (tags, tags_primary)

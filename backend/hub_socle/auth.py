@@ -783,6 +783,19 @@ async def get_current_user(
     return await _decode_token_resilient(credentials.credentials)
 
 
+async def get_current_user_tags(
+    current_user: TokenPayload = Depends(get_current_user)
+) -> tuple[Optional[dict[str, list[str]]], Optional[dict[str, str]]]:
+    """
+    Dépendance FastAPI : préférences utilisateur portées par le token JWT.
+
+    Renvoie le couple (tags, tags_primary) décodé du token par
+    get_current_user (aucun appel réseau supplémentaire) ; (None, None)
+    pour les tokens anciens sans ces claims.
+    """
+    return (current_user.tags, current_user.tags_primary)
+
+
 async def get_optional_user(
     credentials: Optional[HTTPAuthorizationCredentials] = Depends(security_scheme)
 ) -> Optional[TokenPayload]:
