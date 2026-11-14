@@ -3,6 +3,15 @@
 Toutes les évolutions du socle applicatif POULIDOR.
 Format Keep a Changelog, versioning SemVer. VERSION = source de vérité.
 
+## [2.36.0] - 14 novembre 2026
+
+### 📣 Pour les utilisateurs
+- **Ajouté** : les applications basées sur ce socle connaissent désormais automatiquement les préférences de l'utilisateur connecté (secteurs gérés et secteur principal, configurés dans le portail) — sans aucun appel réseau supplémentaire. Prérequis pour les filtrages par secteur à venir dans les apps.
+
+### Added
+- **`TokenPayload.tags` / `TokenPayload.tags_primary`** : nouveaux champs optionnels (`None` par défaut) peuplés depuis les claims JWT `tags` / `tags_primary` émis par le Hub — extraction tolérante (claim absent sur tokens anciens, ou type inattendu → `None`, jamais d'erreur ; validation clé par clé, copie défensive).
+- **Dépendance `get_current_user_tags()`** : retourne `(tags, tags_primary)` du token courant, utilisable par toute route FastAPI des apps sans appel réseau au Hub.
+
 ## [2.35.3] - 14 novembre 2026
 
 ### 📣 Pour les utilisateurs
