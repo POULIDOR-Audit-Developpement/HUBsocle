@@ -1,0 +1,20 @@
+# CHANGELOG — HUBsocle rust (workspace)
+
+Évolutions de la variante Rust du socle (crate `hub-client`, puis squelette
+`app-skeleton`). Format Keep a Changelog, versioning SemVer.
+`rust/VERSION` = source de vérité.
+
+Matrice de compatibilité (socle Python ↔ hub-client Rust) :
+
+| socle | hub-client |
+|---|---|
+| socle 2.36.x | hub-client 0.1.0 |
+
+## [0.1.0] - 2026-11-15
+
+### Added
+- Workspace Cargo `HUBsocle/rust/` (membre `hub-client` ; `app-skeleton` suivi en Task 10).
+- `hub-client::config` : parité stricte avec `hub_socle.config` — mêmes variables
+  d'environnement, mêmes valeurs par défaut, mêmes validators (chaîne vide → `None`,
+  ports Hub vides → défauts) ; `app_version()` (chaîne `/app/VERSION` → `./VERSION` →
+  `0.0.0`) ; URLs Hub et base de données ; IP locale détectée UDP 8.8.8.8.

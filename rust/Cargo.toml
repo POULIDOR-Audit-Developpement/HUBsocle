@@ -1,0 +1,11 @@
+# Workspace Cargo de la variante Rust du socle POULIDOR.
+# Plan : docs/superpowers/plans/2026-11-15-template-rust-variant.md
+[workspace]
+resolver = "2"
+# `app-skeleton` (squelette généré) rejoindra cette liste à la Task 10 du plan :
+# cargo exige que la crate existe dès sa déclaration comme membre.
+members = ["hub-client"]
+
+[profile.release]
+lto = "thin"
+strip = true
