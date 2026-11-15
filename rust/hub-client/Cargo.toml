@@ -26,9 +26,24 @@ fs2 = "0.4"
 serde_yaml = "0.9"
 # GuaranteeSink (trait outbox async) — parité outbox_service.enqueue.
 async-trait = "0.1"
+# Auth JWT RS256 (validation exp-only, parité auth.py:499-504) + extracteurs axum.
+jsonwebtoken = "9"
+sqlx = { version = "0.8", default-features = false, features = [
+    "runtime-tokio",
+    "tls-rustls",
+    "postgres",
+] }
+axum = "0.8"
 
 [dev-dependencies]
 # Hub HTTP de test in-process (jamais de Hub réel dans les tests unitaires).
 wiremock = "0.6"
 tokio = { version = "1", features = ["test-util"] }
 tempfile = "3"
+# Fixtures RSA en test (le Hub sert des JWKS ; on signe des tokens réels).
+rsa = { version = "0.9", features = ["pem"] }
+rand = "0.8"
+base64 = "0.22"
+# oneshot() sur les routeurs axum des tests d'extracteurs.
+tower = { version = "0.5", features = ["util"] }
+http-body-util = "0.1"

@@ -965,7 +965,7 @@ pub fn select_storage_dir(primary: PathBuf) -> PathBuf {
 /// Client HTTP partagé : TLS rustls (pas de native-tls), gzip, timeout défaut
 /// 10 s (parité `httpx.AsyncClient(timeout=10.0)` ; chaque appel passe son
 /// timeout explicite via `.timeout()`).
-fn build_http_client() -> reqwest::Client {
+pub(crate) fn build_http_client() -> reqwest::Client {
     reqwest::Client::builder()
         .use_rustls_tls()
         .gzip(true)

@@ -7,6 +7,7 @@
 //! Crate incrémentale : les modules sont déclarés au fil des tâches du plan
 //! « Variante Rust du template Hub » (registry, M2M, auth, etc. suivront).
 
+pub mod auth;
 pub mod clock;
 pub mod config;
 pub mod logging;
