@@ -117,6 +117,17 @@ pub trait GuaranteeSink: Send + Sync {
 /// Retry max par défaut d'un message outbox — parité `max_retries=10`.
 pub const OUTBOX_DEFAULT_MAX_RETRIES: i32 = 10;
 
+/// Fournisseur d'authentification de livraison outbox — parité du callback
+/// `_outbox_auth_provider` (app.py) : régénère un token M2M frais AU MOMENT
+/// de la livraison (le token stocké dans le message serait expiré).
+/// Headers = `{"Authorization": "Bearer …", "X-Slug": <slug cible>}` ;
+/// `None` = token indisponible (livraison sans en-têtes d'auth — parité du
+/// dict vide `{}` Python). Le token n'est jamais loggé (convention parc).
+#[async_trait]
+pub trait AuthProvider: Send + Sync {
+    async fn headers(&self, target_slug: Option<&str>) -> Option<Value>;
+}
+
 // ---------------------------------------------------------------------------
 // Piggyback utilisateur — équivalent ContextVar `HUB_USER_TOKEN`
 // ---------------------------------------------------------------------------
@@ -360,7 +371,12 @@ struct TokenState {
 pub struct M2M {
     config: Arc<Config>,
     registry: Arc<Registry>,
-    sink: Option<Arc<dyn GuaranteeSink>>,
+    /// Sink de garantie (posé via [`M2M::with_sink`] builder ou
+    /// [`M2M::set_sink`] pour l'assemblage Task 8). Stockage fort assumé :
+    /// le cycle AppState (M2M → outbox → M2M comme [`AuthProvider`]) est la
+    /// parité exacte des singletons Python immortels (`hub_client` ↔
+    /// `outbox_service.set_auth_provider`) — les deux vivent tout le process.
+    sink: Mutex<Option<Arc<dyn GuaranteeSink>>>,
     clock: Arc<dyn Clock>,
     http: reqwest::Client,
     token: Mutex<Option<TokenState>>,
@@ -378,7 +394,7 @@ impl M2M {
         M2M {
             config,
             registry,
-            sink: None,
+            sink: Mutex::new(None),
             clock: Arc::new(SystemClock),
             http: build_http_client(),
             token: Mutex::new(None),
@@ -388,11 +404,29 @@ impl M2M {
         }
     }
 
+    fn lock_sink(&self) -> MutexGuard<'_, Option<Arc<dyn GuaranteeSink>>> {
+        self.sink
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     /// Branche le sink de garantie (outbox Task 7). Sans sink, les 5xx/erreurs
     /// réseau d'écritures sont journalisés mais non rejouables.
-    pub fn with_sink(mut self, sink: Arc<dyn GuaranteeSink>) -> M2M {
-        self.sink = Some(sink);
+    pub fn with_sink(self, sink: Arc<dyn GuaranteeSink>) -> M2M {
+        *self.lock_sink() = Some(sink);
         self
+    }
+
+    /// Variante setter pour l'assemblage [`crate::state::AppState`] : le
+    /// outbox dépend de M2M (AuthProvider) et M2M du outbox (sink) — le
+    /// builder `with_sink` ne peut pas résoudre ce cycle en une expression.
+    pub fn set_sink(&self, sink: Arc<dyn GuaranteeSink>) {
+        *self.lock_sink() = Some(sink);
+    }
+
+    /// Clone du sink branché (`None` = absent).
+    fn sink_upgraded(&self) -> Option<Arc<dyn GuaranteeSink>> {
+        self.lock_sink().clone()
     }
 
     /// Injection de l'horloge (tests : cooldowns sans sleep réel).
@@ -1097,7 +1131,7 @@ impl M2M {
         target_slug: Option<String>,
         auth_context: Value,
     ) -> Option<i64> {
-        let Some(sink) = &self.sink else {
+        let Some(sink) = self.sink_upgraded() else {
             warn!(
                 "⚠️ Pas de sink de garantie branché — message non rejouable \
                  ({method} {target_url})"
@@ -1118,6 +1152,26 @@ impl M2M {
         {
             id => Some(id),
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// AuthProvider — implémentation M2M (callback de livraison outbox)
+// ---------------------------------------------------------------------------
+
+#[async_trait]
+impl AuthProvider for M2M {
+    /// Régénère un token M2M frais (cache marge 2 min inclus) — parité du
+    /// callback `_outbox_auth_provider` : `{"Authorization": "Bearer …",
+    /// "X-Slug": slug}` ou `None` si le mint échoue (dict vide Python).
+    /// Le token n'est jamais loggé.
+    async fn headers(&self, target_slug: Option<&str>) -> Option<Value> {
+        let token = self.get_token().await.ok()?;
+        let slug = target_slug.unwrap_or("unknown");
+        Some(json!({
+            "Authorization": format!("Bearer {token}"),
+            "X-Slug": slug,
+        }))
     }
 }
 

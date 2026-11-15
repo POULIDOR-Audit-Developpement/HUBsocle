@@ -13,6 +13,7 @@ pub mod config;
 pub mod database;
 pub mod logging;
 pub mod m2m;
+pub mod outbox;
 pub mod registry;
 
 /// Services découverts via le Hub (re-export : `registry_discovery::Service`
