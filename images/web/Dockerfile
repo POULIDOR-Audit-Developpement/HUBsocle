@@ -9,6 +9,9 @@ LABEL org.opencontainers.image.version="${SOCLE_VERSION}"
 RUN apk add --no-cache openssl && mkdir -p /etc/nginx/ssl
 COPY nginx/nginx.conf /etc/nginx/conf.d/default.conf
 COPY nginx/nginx-ssl.conf /etc/nginx/nginx-ssl.conf.template
+# Snippet headers sécurité — dans templates/ (PAS conf.d/ : auto-inclusion
+# http sinon), inclus explicitement par les confs server + locations.
+COPY nginx/security-headers.conf /etc/nginx/templates/security-headers.conf
 # Durcissement non-root (pattern HUB_base, audit #21) — ssl inclus pour la
 # génération de certificats par l'entrypoint non-root
 RUN chown -R nginx:nginx /var/cache/nginx /var/log/nginx /etc/nginx/conf.d /etc/nginx/ssl \

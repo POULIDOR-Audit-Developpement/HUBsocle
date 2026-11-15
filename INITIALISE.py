@@ -58,6 +58,7 @@ INFRA_FILES = [
     "MAJ.sh",
     "nginx.conf",
     "nginx-ssl.conf",
+    "security-headers.conf",
     ".dockerignore",
     ".gitignore",
     "opencode.json",
@@ -836,6 +837,8 @@ RUN mkdir -p /etc/nginx/ssl
 # Copier les configurations nginx (HTTP et HTTPS)
 COPY nginx.conf /etc/nginx/conf.d/default.conf
 COPY nginx-ssl.conf /etc/nginx/nginx-ssl.conf.template
+# Snippet headers sécurité (templates/, PAS conf.d/ : auto-inclusion http sinon)
+COPY security-headers.conf /etc/nginx/templates/security-headers.conf
 
 # Copier l'entrypoint
 COPY frontend/docker-entrypoint.sh /docker-entrypoint.sh
