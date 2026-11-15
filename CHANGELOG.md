@@ -3,6 +3,14 @@
 Toutes les évolutions du socle applicatif POULIDOR.
 Format Keep a Changelog, versioning SemVer. VERSION = source de vérité.
 
+## [2.36.1] - 15 novembre 2026
+
+### ⚡ Fix sécurité : headers de sécurité nginx effectivement envoyés (include factorisé)
+
+- **Bug latent** : une `location` nginx définissant le moindre `add_header` hérite d'AUCUN `add_header` du bloc `server` → les locations de cache perdaient les 5 headers de sécurité sur toutes les réponses HTML/assets.
+- **Fix** (2 endroits) : image `socle-web` — snippet `images/web/nginx/security-headers.conf` (COPY `/etc/nginx/templates/` dans le Dockerfile) inclus au niveau `server` + chaque location à `add_header` propre ; `INITIALISE.py` — `"security-headers.conf"` ajouté à `INFRA_FILES` (copié depuis HUBapp_TEMPLATE_base, warning+skip si absent) et `COPY` ajouté au `DOCKERFILE_FRONTEND` embarqué. Syntaxe INITIALISE.py validée (ast.parse).
+- **Vérification** : conteneurs jetables nginx:alpine HTTP (:18080) + SSL (:18443) — 5 headers + Cache-Control sur `/`, `/index.html`, `/app.js`. Le push main déclenche la CI de publication de l'image socle-web (workflows GitHub) — attendu, pas une action à faire.
+
 ## [2.36.0] - 14 novembre 2026
 
 ### 📣 Pour les utilisateurs
