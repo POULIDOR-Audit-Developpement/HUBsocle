@@ -11,6 +11,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -62,6 +63,33 @@ async fn mount_register(server: &MockServer, responder: impl Respond + 'static) 
         .respond_with(responder)
         .mount(server)
         .await;
+}
+
+/// Répondeur séquentiel : templates dans l'ordre, puis `tail` indéfiniment.
+struct SeqResponder {
+    counter: AtomicUsize,
+    templates: Vec<ResponseTemplate>,
+    tail: ResponseTemplate,
+}
+
+impl SeqResponder {
+    fn new(templates: Vec<ResponseTemplate>, tail: ResponseTemplate) -> Self {
+        Self {
+            counter: AtomicUsize::new(0),
+            templates,
+            tail,
+        }
+    }
+}
+
+impl Respond for SeqResponder {
+    fn respond(&self, _request: &Request) -> ResponseTemplate {
+        let n = self.counter.fetch_add(1, Ordering::SeqCst);
+        self.templates
+            .get(n)
+            .cloned()
+            .unwrap_or_else(|| self.tail.clone())
+    }
 }
 
 async fn mount_regenerate(server: &MockServer, template: ResponseTemplate) {
@@ -212,18 +240,20 @@ async fn test_register_payload_with_https_port() {
 }
 
 // ---------------------------------------------------------------------------
-// Self-heal : 409 / 200-sans-secret → regenerate-secret
+// Self-heal : chaîne complète 409 / 200-sans-secret (I1, parité L588-604)
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn test_register_409_falls_back_to_regenerate_secret() {
+async fn test_register_409_trusted_reregister_recovers() {
+    // Chaîne Python : 409 au register → re-register TRUSTED (`_recover_credentials`)
+    // → 200 avec secret → credentials écrites ; regenerate-secret NON appelé.
     let server = MockServer::start().await;
-    mount_register(&server, ResponseTemplate::new(409)).await;
-    mount_regenerate(
+    mount_register(
         &server,
-        ResponseTemplate::new(200).set_body_json(json!({
-            "credentials": {"client_id": "cid-regen", "client_secret": "sec-regen"},
-        })),
+        SeqResponder::new(
+            vec![ResponseTemplate::new(409)],
+            register_ok_template("cid-healed", "sec-healed", false),
+        ),
     )
     .await;
 
@@ -231,32 +261,72 @@ async fn test_register_409_falls_back_to_regenerate_secret() {
     let cfg = test_config(&server.uri(), &[]);
     let registry = registry_for(cfg.clone(), dir.path());
 
-    let creds = registry.register().await.expect("409 → récupération ok");
-    assert_eq!(creds.client_id, "cid-regen");
-    assert_eq!(creds.client_secret, "sec-regen");
+    let creds = registry.register().await.expect("409 → chaîne trusted ok");
+    assert_eq!(creds.client_id, "cid-healed");
+    assert_eq!(creds.client_secret, "sec-healed");
 
-    let file = dir.path().join(".hub_credentials");
-    let content = fs::read_to_string(&file).expect("credentials sauvées");
-    assert_eq!(content, format!("cid-regen\nsec-regen\n{}", cfg.app_version()));
+    let content = fs::read_to_string(dir.path().join(".hub_credentials")).expect("lire");
+    assert_eq!(content, format!("cid-healed\nsec-healed\n{}", cfg.app_version()));
 
-    let requests = received(&server).await;
-    assert_eq!(requests.len(), 2, "register 409 + regenerate-secret");
-    let regen = &requests[1];
-    assert_eq!(regen.url.path(), "/api/apps/me/regenerate-secret");
-    let slug = regen
-        .headers
-        .get("x-slug")
-        .and_then(|v| v.to_str().ok())
-        .expect("header X-Slug");
-    assert_eq!(slug, "mon-app");
-    // Pas de credentials connues à ce stade → pas de X-Client-ID.
-    assert!(regen.headers.get("x-client-id").is_none(), "X-Client-ID absent sans credentials");
+    assert_eq!(
+        received_at(&server, "/api/apps/register").await.len(),
+        2,
+        "register initial (409) + re-register trusted"
+    );
+    assert_eq!(
+        received_at(&server, "/api/apps/me/regenerate-secret").await.len(),
+        0,
+        "regenerate-secret non appelé quand le trusted réussit"
+    );
+}
+
+#[tokio::test]
+async fn test_register_409_trusted_without_secret_falls_back_to_regenerate() {
+    // Chaîne Python : 409 → trusted re-register répond 200 SANS secret (Hub
+    // legacy sans rotation) → fallback legacy regenerate-secret.
+    let server = MockServer::start().await;
+    mount_register(
+        &server,
+        SeqResponder::new(
+            vec![ResponseTemplate::new(409)],
+            ResponseTemplate::new(200).set_body_json(json!({
+                "is_new": false,
+                "credentials": {"client_id": "cid-existing"},
+            })),
+        ),
+    )
+    .await;
+    mount_regenerate(
+        &server,
+        ResponseTemplate::new(200).set_body_json(json!({
+            "credentials": {"client_id": "cid-existing", "client_secret": "sec-new"},
+        })),
+    )
+    .await;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let registry = registry_for(test_config(&server.uri(), &[]), dir.path());
+
+    let creds = registry
+        .register()
+        .await
+        .expect("chaîne complète → fallback legacy ok");
+    assert_eq!(creds.client_id, "cid-existing");
+    assert_eq!(creds.client_secret, "sec-new");
+
+    assert_eq!(received_at(&server, "/api/apps/register").await.len(), 2);
+    assert_eq!(
+        received_at(&server, "/api/apps/me/regenerate-secret").await.len(),
+        1,
+        "fallback legacy après trusted sans rotation de secret"
+    );
 }
 
 #[tokio::test]
 async fn test_register_200_without_secret_falls_back() {
+    // 200-sans-secret → chaîne trusted (2ᵉ register, même réponse legacy) →
+    // fallback regenerate-secret → credentials récupérées.
     let server = MockServer::start().await;
-    // Hub legacy : register 200 mais sans client_secret → fallback regenerate.
     mount_register(
         &server,
         ResponseTemplate::new(200).set_body_json(json!({
@@ -282,13 +352,33 @@ async fn test_register_200_without_secret_falls_back() {
         .expect("200 sans secret → récupération ok");
     assert_eq!(creds.client_id, "cid-existing");
     assert_eq!(creds.client_secret, "sec-new");
+    assert_eq!(
+        received_at(&server, "/api/apps/register").await.len(),
+        2,
+        "register initial + re-register trusted avant le fallback"
+    );
+    assert_eq!(
+        received_at(&server, "/api/apps/me/regenerate-secret").await.len(),
+        1
+    );
 }
 
 #[tokio::test]
 async fn test_regenerate_sends_x_client_id_when_credentials_known() {
+    // Chaîne complète avec credentials connues (version ≠) : 409 au register →
+    // trusted 200-sans-secret → fallback regenerate avec X-Slug + X-Client-ID.
     let server = MockServer::start().await;
-    // Credentials en cache (version ≠) → re-register complet → 409 → regenerate.
-    mount_register(&server, ResponseTemplate::new(409)).await;
+    mount_register(
+        &server,
+        SeqResponder::new(
+            vec![ResponseTemplate::new(409)],
+            ResponseTemplate::new(200).set_body_json(json!({
+                "is_new": false,
+                "credentials": {"client_id": "old-cid"},
+            })),
+        ),
+    )
+    .await;
     mount_regenerate(
         &server,
         ResponseTemplate::new(200).set_body_json(json!({
@@ -301,7 +391,10 @@ async fn test_regenerate_sends_x_client_id_when_credentials_known() {
     write_credentials_file(dir.path(), "old-cid\nold-sec\n1.2.2");
     let registry = registry_for(test_config(&server.uri(), &[]), dir.path());
 
-    let creds = registry.register().await.expect("récupération ok");
+    let creds = registry
+        .register()
+        .await
+        .expect("chaîne complète → regenerate fallback ok");
     assert_eq!(creds.client_id, "cid-regen");
 
     let regen_requests = received_at(&server, "/api/apps/me/regenerate-secret").await;

@@ -9,9 +9,12 @@
 //!   `client_id\nclient_secret\nversion`, mode `0600` ;
 //! - re-register complet si la version de l'app a changé (rotation M2M) ;
 //! - override env `M2M_CLIENT_ID`/`M2M_CLIENT_SECRET` (déploiements pilotés) ;
-//! - self-heal : 409 / 200-sans-secret → `POST /api/apps/me/regenerate-secret`
-//!   (headers `X-Slug` + `X-Client-ID`) ; resync 401 → re-register trusted avec
-//!   cooldown 30 s (cf. [`Registry::auto_resync`], consommé par `m2m`) ;
+//! - self-heal (chaîne Python complète, parité `_do_register` + `_recover_credentials`)
+//!   : 409 / 200-sans-secret → re-register TRUSTED (même payload, mint SA) ;
+//!   trusted 200-sans-secret → fallback legacy `POST /api/apps/me/regenerate-secret`
+//!   (headers `X-Slug` + `X-Client-ID`) ; trusted 404 → purge + register frais ;
+//!   resync 401 → même chaîne avec cooldown 30 s (cf. [`Registry::auto_resync`],
+//!   consommé par `m2m`) ;
 //! - mint d'un token SA avant le register quand des credentials locales
 //!   existent (mode enforced du Hub, parité `_mint_access_token`) ;
 //! - `push_depends` : depends.yaml → `POST /api/apps/dependencies` ;
@@ -475,7 +478,8 @@ impl Registry {
 
     /// Enregistrement réel : payload exact (ordre preserve_order), mint SA
     /// préalable si credentials locales (mode enforced), 200+secret → fichier
-    /// 0600 ; 409 / 200-sans-secret → regenerate-secret (brief Task 3).
+    /// 0600 ; 409 / 200-sans-secret → chaîne self-heal complète
+    /// [`Registry::recover_credentials`] (parité L588-604).
     async fn do_register(&self) -> Result<Credentials> {
         let payload = self.register_payload();
         let url = format!("{}/api/apps/register", self.config.hub_api_internal_url());
@@ -515,7 +519,7 @@ impl Registry {
 
         if status == 409 {
             info!("Application déjà enregistrée, récupération des credentials…");
-            return self.recover_via_regenerate_secret().await;
+            return Box::pin(self.recover_credentials()).await;
         }
 
         let data: serde_json::Value = match response.json().await {
@@ -535,10 +539,10 @@ impl Registry {
             .to_string();
         let client_secret = creds.get("client_secret").and_then(|v| v.as_str());
 
-        // 200 sans secret (app existante) → fallback regenerate-secret.
+        // 200 sans secret (app existante) → chaîne self-heal complète.
         let Some(client_secret) = client_secret else {
-            info!("Register 200 sans client_secret — récupération du secret…");
-            return self.recover_via_regenerate_secret().await;
+            info!("Register 200 sans client_secret — chaîne de récupération…");
+            return Box::pin(self.recover_credentials()).await;
         };
 
         let stored = StoredCredentials {
@@ -593,10 +597,10 @@ impl Registry {
 
     // -- self-heal -----------------------------------------------------------
 
-    /// Fallback self-service : `POST /api/apps/me/regenerate-secret` avec
-    /// headers `X-Slug` (+ `X-Client-ID` si credentials connues). Parité
-    /// `_recover_credentials_legacy` (chemin chiffré par le brief Task 3 pour
-    /// les 409 / 200-sans-secret du register).
+    /// Fallback self-service legacy : `POST /api/apps/me/regenerate-secret`
+    /// avec headers `X-Slug` (+ `X-Client-ID` si credentials connues). Parité
+    /// `_recover_credentials_legacy` : uniquement atteint quand le re-register
+    /// TRUSTED répond 200 sans client_secret (Hub legacy sans rotation).
     async fn recover_via_regenerate_secret(&self) -> Result<Credentials> {
         let url = format!(
             "{}/api/apps/me/regenerate-secret",
