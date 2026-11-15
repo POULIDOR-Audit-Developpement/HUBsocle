@@ -10,6 +10,7 @@
 pub mod auth;
 pub mod clock;
 pub mod config;
+pub mod database;
 pub mod logging;
 pub mod m2m;
 pub mod registry;
