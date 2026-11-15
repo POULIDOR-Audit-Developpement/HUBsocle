@@ -97,7 +97,10 @@ fn test_database_url_override() {
         ("POSTGRES_PASSWORD", "s3cret"),
         ("POSTGRES_DB", "appdb"),
     ]));
-    assert_eq!(cfg.database_url(), "postgresql://bob:s3cret@db.interne:6543/appdb");
+    assert_eq!(
+        cfg.database_url(),
+        "postgresql://bob:s3cret@db.interne:6543/appdb"
+    );
 }
 
 #[test]

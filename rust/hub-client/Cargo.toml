@@ -13,3 +13,7 @@ serde_json = { version = "1", features = ["preserve_order"] }
 thiserror = "2"
 dotenvy = "0.15"
 num_cpus = "1"
+chrono = "0.4"
+tracing = "0.1"
+# NB : la feature se nomme `fmt` (pas `format`) dans tracing-subscriber 0.3.
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }

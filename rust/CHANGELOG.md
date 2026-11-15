@@ -18,3 +18,9 @@ Matrice de compatibilité (socle Python ↔ hub-client Rust) :
   d'environnement, mêmes valeurs par défaut, mêmes validators (chaîne vide → `None`,
   ports Hub vides → défauts) ; `app_version()` (chaîne `/app/VERSION` → `./VERSION` →
   `0.0.0`) ; URLs Hub et base de données ; IP locale détectée UDP 8.8.8.8.
+- `hub-client::clock` : `HubClock` — heure du Hub maintenue par offset (point médian
+  request/réponse `apply_epoch_ms`, mesures en ms), singleton `shared()`, `now_utc()`
+  horodaté Hub (parité `logging_config.HubClock`).
+- `hub-client::logging` : format ligne socle `<ts> | <LEVEL-8> | <name> | <msg>` avec
+  ts ISO 8601 UTC millisecondes à l'heure Hub (`hub_timestamp`), subscriber `tracing`
+  (`init_logging`, niveau `LOG_LEVEL`/`INFO`).
