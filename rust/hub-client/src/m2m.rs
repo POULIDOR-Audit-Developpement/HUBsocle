@@ -936,6 +936,7 @@ impl M2M {
                         endpoint,
                         body,
                         response_format,
+                        None, // erreur réseau → outbox si écriture JSON (parité L1313)
                         M2mError::Network(err.to_string()),
                     )
                     .await;
@@ -1010,6 +1011,7 @@ impl M2M {
             endpoint,
             body,
             response_format,
+            Some(status),
             M2mError::ServiceError {
                 slug: service_slug.to_string(),
                 status,
@@ -1020,8 +1022,11 @@ impl M2M {
 
     /// Chemin d'erreur commun : outbox uniquement pour les écritures non-GET
     /// en JSON (incidents 09/11 : GET exclus — replay sans query params ;
-    /// bytes/stream exclus — garantie JSON-only). Retourne toujours une
-    /// erreur enrichie.
+    /// bytes/stream exclus — garantie JSON-only) ET uniquement sur **5xx ou
+    /// erreur réseau** (`http_status = None`) — un 4xx métier (400/409/422)
+    /// n'est JAMAIS rejoué (gate parité hub_client.py L1285). Retourne
+    /// toujours une erreur enrichie.
+    #[allow(clippy::too_many_arguments)]
     async fn service_failure(
         &self,
         service_slug: &str,
@@ -1030,6 +1035,7 @@ impl M2M {
         endpoint: &str,
         body: Option<Value>,
         response_format: ResponseFormat,
+        http_status: Option<u16>,
         error: M2mError,
     ) -> Result<Response> {
         if response_format != ResponseFormat::Json {
@@ -1044,6 +1050,15 @@ impl M2M {
                  (lecture : l'appelant refetchera)"
             );
             return Err(error);
+        }
+        if let Some(status) = http_status {
+            if status < 500 {
+                warn!(
+                    "⚠️ HTTP {status} métier sur {service_slug}{endpoint} — pas \
+                     d'outbox (erreur client : le replay échouerait pareil)"
+                );
+                return Err(error);
+            }
         }
         self.enqueue_guarantee(
             url.to_string(),

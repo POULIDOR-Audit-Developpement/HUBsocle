@@ -793,6 +793,85 @@ async fn test_5xx_non_get_enqueues_outbox() {
 }
 
 #[tokio::test]
+async fn test_4xx_does_not_enqueue() {
+    // Gate parité hub_client.py L1285 : seuls les 5xx partent en outbox.
+    // Un 400/409/422 métier en écriture JSON → erreur, sink JAMAIS appelé.
+    let server = MockServer::start().await;
+    let s = setup(&server).await;
+    mount_seq(
+        &server,
+        "POST",
+        "/api/auth/token",
+        SeqResponder::new(vec![], token_ok(&s.clock, "tok-4xx", 30)),
+    )
+    .await;
+    mount_seq(
+        &server,
+        "GET",
+        "/api/apps/discover",
+        SeqResponder::new(
+            vec![ResponseTemplate::new(200).set_body_json(json!({
+                "shared_services": [{"slug": "svc-a", "api_url": server.uri()}],
+            }))],
+            ResponseTemplate::new(500),
+        ),
+    )
+    .await;
+    // 400 puis 409 (métier), tail 400.
+    mount_seq(
+        &server,
+        "POST",
+        "/api/orders",
+        SeqResponder::new(
+            vec![ResponseTemplate::new(400).set_body_string("bad payload"),
+                 ResponseTemplate::new(409).set_body_string("conflict")],
+            ResponseTemplate::new(400),
+        ),
+    )
+    .await;
+
+    let err_400 = s
+        .m2m
+        .call_discovered_service(
+            "svc-a",
+            "/api/orders",
+            "POST",
+            Duration::from_secs(30),
+            ResponseFormat::Json,
+            Some(json!({"a": 1})),
+        )
+        .await
+        .expect_err("400 → erreur");
+    assert!(
+        matches!(err_400, M2mError::ServiceError { status: 400, .. }),
+        "{err_400:?}"
+    );
+
+    let err_409 = s
+        .m2m
+        .call_discovered_service(
+            "svc-a",
+            "/api/orders",
+            "POST",
+            Duration::from_secs(30),
+            ResponseFormat::Json,
+            Some(json!({"a": 2})),
+        )
+        .await
+        .expect_err("409 → erreur");
+    assert!(
+        matches!(err_409, M2mError::ServiceError { status: 409, .. }),
+        "{err_409:?}"
+    );
+
+    assert!(
+        s.sink.snapshot().is_empty(),
+        "4xx métier jamais en outbox (replay interdit), reçu {:?}",
+        s.sink.snapshot().iter().map(|r| r.target_url.clone()).collect::<Vec<_>>()
+    );
+}
+
+#[tokio::test]
 async fn test_bytes_format_returns_raw_body() {
     let server = MockServer::start().await;
     let s = setup(&server).await;
