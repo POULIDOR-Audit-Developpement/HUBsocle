@@ -11,7 +11,7 @@ use std::sync::Arc;
 use chrono::{Duration, TimeZone, Utc};
 
 use hub_client::clock::HubClock;
-use hub_client::logging::hub_timestamp;
+use hub_client::logging::{hub_timestamp, resolve_directive};
 
 /// Vérifie `^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$` sans la crate
 /// `regex` (hors deps du groupe).
@@ -105,4 +105,33 @@ fn test_shared_singleton() {
     let a = HubClock::shared();
     let b = HubClock::shared();
     assert!(Arc::ptr_eq(&a, &b));
+}
+
+#[test]
+fn test_invalid_log_level_falls_back_to_info() {
+    // Finding review round 1 : EnvFilter::try_new("INF0") RÉUSSIT (le mot nu
+    // devient une directive cible @ TRACE) → zéro log applicatif émis ;
+    // parité `_resolve_level` (logging_config.py:128-134) : retombée sur INFO.
+    assert_eq!(resolve_directive("INF0"), "info");
+    assert_eq!(resolve_directive("bogus"), "info");
+    // Niveaux valides préservés (casse-insensible, normalisés en minuscules)
+    assert_eq!(resolve_directive("INFO"), "info");
+    assert_eq!(resolve_directive("Debug"), "debug");
+    assert_eq!(resolve_directive("TRACE"), "trace");
+    assert_eq!(resolve_directive("off"), "off");
+    assert_eq!(resolve_directive("  warn  "), "warn");
+}
+
+#[test]
+fn test_log_level_env_priority_and_fallback() {
+    // Priorité : argument explicite > LOG_LEVEL (env) > "info"
+    // (parité `_resolve_level`). Process dédié de ce binaire de test :
+    // aucun autre test ne lit LOG_LEVEL → pas de course.
+    std::env::set_var("LOG_LEVEL", "INF0");
+    assert_eq!(resolve_directive(""), "info");
+    assert_eq!(resolve_directive("debug"), "debug"); // explicite prioritaire
+    std::env::set_var("LOG_LEVEL", "warn");
+    assert_eq!(resolve_directive(""), "warn");
+    std::env::remove_var("LOG_LEVEL");
+    assert_eq!(resolve_directive(""), "info");
 }

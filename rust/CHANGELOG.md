@@ -12,6 +12,12 @@ Matrice de compatibilité (socle Python ↔ hub-client Rust) :
 
 ## [0.1.0] - 2026-11-15
 
+### Fixed
+- `init_logging` : whitelist des niveaux valides (`error|warn|info|debug|trace|off`,
+  casse-insensible) avant construction du `EnvFilter` — un niveau invalide
+  (ex. `LOG_LEVEL=INF0`) retombe sur `INFO` au lieu de produire un filtre
+  silencieux (parité `_resolve_level`, review round 1).
+
 ### Added
 - Workspace Cargo `HUBsocle/rust/` (membre `hub-client` ; `app-skeleton` suivi en Task 10).
 - `hub-client::config` : parité stricte avec `hub_socle.config` — mêmes variables

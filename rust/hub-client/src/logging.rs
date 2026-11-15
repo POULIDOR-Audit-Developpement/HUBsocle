@@ -76,17 +76,37 @@ where
     }
 }
 
-/// Configure le subscriber global `tracing` avec le format ligne socle
-/// (stdout). Niveau : argument explicite > `LOG_LEVEL` (env) > `INFO` —
-/// parité `_resolve_level` ; niveau invalide → `INFO`. Idempotent :
-/// ré-appeler ne remplace pas un subscriber déjà posé (`try_init`).
-pub fn init_logging(level: &str) {
-    let directive = if level.trim().is_empty() {
-        std::env::var("LOG_LEVEL").unwrap_or_else(|_| "info".to_string())
+/// Niveaux simples acceptés pour la directive de filtre (casse-insensible).
+/// Sans cette garde, `EnvFilter::try_new("INF0")` RÉUSSIT — le mot nu devient
+/// une directive cible (`INF0` @ TRACE) et aucun log applicatif n'est émis :
+/// silence au lieu du fallback INFO du socle (`_resolve_level`).
+const VALID_LEVELS: [&str; 6] = ["error", "warn", "info", "debug", "trace", "off"];
+
+/// Résout la directive de filtre : argument explicite > `LOG_LEVEL` (env) >
+/// `"info"` — parité `_resolve_level` (logging_config.py:128-134). Whistlist
+/// casse-insensible des niveaux valides, normalisée en minuscules ; toute
+/// autre valeur (vide, mal typée, mot nu inconnu) → `"info"`.
+pub fn resolve_directive(level: &str) -> String {
+    let raw = if level.trim().is_empty() {
+        std::env::var("LOG_LEVEL").unwrap_or_default()
     } else {
         level.trim().to_string()
     };
-    let filter = EnvFilter::try_new(directive).unwrap_or_else(|_| EnvFilter::new("info"));
+    let normalized = raw.trim().to_ascii_lowercase();
+    if VALID_LEVELS.contains(&normalized.as_str()) {
+        normalized
+    } else {
+        "info".to_string()
+    }
+}
+
+/// Configure le subscriber global `tracing` avec le format ligne socle
+/// (stdout). Niveau : argument explicite > `LOG_LEVEL` (env) > `INFO` —
+/// parité `_resolve_level`, via la whitelist [`resolve_directive`] (niveau
+/// invalide → `INFO`, jamais de filtre silencieux). Idempotent :
+/// ré-appeler ne remplace pas un subscriber déjà posé (`try_init`).
+pub fn init_logging(level: &str) {
+    let filter = EnvFilter::new(resolve_directive(level));
     let _ = tracing_subscriber::fmt()
         .with_env_filter(filter)
         .event_format(SocleFormat)
@@ -123,5 +143,24 @@ mod tests {
         assert_eq!(format!("{:<8}", "ERROR").len(), 8);
         assert_eq!(format!("{:<8}", "DEBUG").len(), 8);
         assert_eq!(format!("{:<8}", "TRACE").len(), 8);
+    }
+
+    #[test]
+    fn test_filter_built_from_resolved_directive() {
+        // Finding round 1 : le filtre construit doit être le niveau résolu
+        // (max_level_hint == INFO), pas une directive cible silencieuse.
+        use tracing_subscriber::filter::LevelFilter;
+        assert_eq!(
+            EnvFilter::new(resolve_directive("INF0")).max_level_hint(),
+            Some(LevelFilter::INFO)
+        );
+        assert_eq!(
+            EnvFilter::new(resolve_directive("Debug")).max_level_hint(),
+            Some(LevelFilter::DEBUG)
+        );
+        assert_eq!(
+            EnvFilter::new(resolve_directive("off")).max_level_hint(),
+            Some(LevelFilter::OFF)
+        );
     }
 }
