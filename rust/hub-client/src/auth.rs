@@ -128,8 +128,10 @@ pub enum AuthError {
 /// Niveau de rôle hiérarchique. Wrapper typé sur l'entier de parité : deux
 /// constructeurs partagent la valeur 3 (MANAGER et SERVICE), comme l'IntEnum
 /// Python — et un niveau inconnu est inconstruible (fail-closed structural).
+/// Champ privé : une valeur arbitraire est inconstruible hors de ce module
+/// (ledger G3) — lecture via [`RoleLevel::level`] uniquement.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct RoleLevel(pub i32);
+pub struct RoleLevel(i32);
 
 impl RoleLevel {
     pub const VIEWER: RoleLevel = RoleLevel(1);
