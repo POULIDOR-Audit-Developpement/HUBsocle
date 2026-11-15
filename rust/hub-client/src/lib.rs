@@ -10,4 +10,9 @@
 pub mod clock;
 pub mod config;
 pub mod logging;
+pub mod m2m;
 pub mod registry;
+
+/// Services découverts via le Hub (re-export : `registry_discovery::Service`
+/// résout aussi à la racine de la crate, cf. interface pinée Task 4).
+pub use m2m::registry_discovery;

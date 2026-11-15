@@ -841,7 +841,7 @@ impl Registry {
             }
         };
         let token = data.get("access_token").and_then(|v| v.as_str())?.to_string();
-        let expires_at = parse_expires_at(&data, now, self.clock.as_ref());
+        let expires_at = parse_expires_at(&data, now);
         if let Some(current) = self.lock_state().as_mut() {
             current.access_token = Some(token.clone());
             current.token_expires_at = Some(expires_at);
@@ -972,11 +972,7 @@ fn build_http_client() -> reqwest::Client {
 
 /// `expires_at` ISO du Hub → `DateTime<Utc>` ; absent/illisible → fallback
 /// now + 28 min (parité `get_m2m_token`/`_mint_access_token`).
-pub(crate) fn parse_expires_at(
-    data: &serde_json::Value,
-    now: DateTime<Utc>,
-    clock: &dyn Clock,
-) -> DateTime<Utc> {
+pub fn parse_expires_at(data: &serde_json::Value, now: DateTime<Utc>) -> DateTime<Utc> {
     let fallback = || now + chrono::Duration::minutes(TOKEN_EXPIRY_FALLBACK_MINUTES);
     let Some(raw) = data.get("expires_at").and_then(|v| v.as_str()) else {
         return fallback();
@@ -987,7 +983,6 @@ pub(crate) fn parse_expires_at(
         Ok(parsed) => parsed.with_timezone(&Utc),
         Err(_) => {
             warn!("⚠️ expires_at illisible ({raw}) — fallback 28 min");
-            let _ = clock.now_utc();
             fallback()
         }
     }
@@ -1041,21 +1036,18 @@ mod tests {
 
     #[test]
     fn test_parse_expires_at_fallback_28min() {
-        let clock = MockClock::new(fixed_epoch());
         let parsed = parse_expires_at(
             &serde_json::json!({"expires_at": "2026-01-01T01:00:00Z"}),
             fixed_epoch(),
-            &clock,
         );
         assert_eq!(parsed, fixed_epoch() + chrono::Duration::hours(1));
         // Absent → fallback now + 28 min.
-        let fallback = parse_expires_at(&serde_json::json!({}), fixed_epoch(), &clock);
+        let fallback = parse_expires_at(&serde_json::json!({}), fixed_epoch());
         assert_eq!(fallback, fixed_epoch() + chrono::Duration::minutes(28));
         // Illisible → fallback.
         let bad = parse_expires_at(
             &serde_json::json!({"expires_at": "pas-une-date"}),
             fixed_epoch(),
-            &clock,
         );
         assert_eq!(bad, fixed_epoch() + chrono::Duration::minutes(28));
     }
