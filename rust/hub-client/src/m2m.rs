@@ -164,7 +164,19 @@ impl Drop for UserTokenGuard {
     fn drop(&mut self) {
         match &self.scope {
             TokenScope::Task(id) => {
-                lock_task_tokens().remove(id);
+                // Équivalent ContextVar.reset : restaure la valeur précédente
+                // (review I3 — `remove` systématique perdait le token externe
+                // lors d'un nesting dans la même tâche). `previous = None`
+                // signifie « aucun contexte avant ce guard » → entrée retirée.
+                let mut tokens = lock_task_tokens();
+                match self.previous.clone() {
+                    Some(previous) => {
+                        tokens.insert(id.clone(), Some(previous));
+                    }
+                    None => {
+                        tokens.remove(id);
+                    }
+                }
             }
             TokenScope::Thread => {
                 THREAD_TOKEN.with(|cell| *cell.borrow_mut() = self.previous.clone());
@@ -1164,6 +1176,35 @@ mod tests {
         // le None ne masque pas le M2M, il est simplement ignoré).
         let _guard = user_token_context(None);
         assert_eq!(current_user_token(), None);
+    }
+
+    #[tokio::test]
+    async fn test_user_token_guard_nesting_same_task() {
+        // Chemin TASK (map par tokio::task::Id) — review I3 : le drop doit
+        // restaurer `previous` (équivalent ContextVar.reset), pas supprimer
+        // l'entrée (sinon le nesting perd le token externe). Tout le scénario
+        // vit dans tokio::spawn pour garantir un contexte de tâche.
+        tokio::spawn(async {
+            assert_eq!(current_user_token(), None, "aucun token avant le guard");
+
+            let outer = user_token_context(Some("tok-outer".to_string()));
+            assert_eq!(current_user_token().as_deref(), Some("tok-outer"));
+
+            let inner = user_token_context(Some("tok-inner".to_string()));
+            assert_eq!(current_user_token().as_deref(), Some("tok-inner"));
+
+            drop(inner);
+            assert_eq!(
+                current_user_token().as_deref(),
+                Some("tok-outer"),
+                "nesting même tâche : le drop interne restaure le token externe"
+            );
+
+            drop(outer);
+            assert_eq!(current_user_token(), None, "drop externe : plus aucun token");
+        })
+        .await
+        .expect("tâche de nesting sans panic");
     }
 
     #[test]
