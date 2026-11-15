@@ -358,6 +358,17 @@ impl HubAuth {
         })
     }
 
+    /// Variante `Arc` avec cache disque redirigé (tests : tmpdir — aucune
+    /// écriture hors conteneur ; même mécanique de reconnexion de fond que
+    /// [`HubAuth::new_arc`]).
+    pub fn new_arc_with_cache_path(config: Arc<Config>, cache_path: PathBuf) -> Arc<HubAuth> {
+        Arc::new_cyclic(|weak| {
+            let auth = HubAuth::new(config).with_cache_path(cache_path);
+            let _ = auth.weak_self.set(weak.clone());
+            auth
+        })
+    }
+
     /// Chemin du cache disque (tests : tmpdir — prod inchangée).
     pub fn with_cache_path(mut self, path: PathBuf) -> HubAuth {
         self.cache_path = path;
@@ -1008,7 +1019,6 @@ pub struct RoleGuard {
     min: RoleLevel,
     payload: TokenPayload,
 }
-
 impl RoleGuard {
     /// Payload du token validé (le garde SERT de source de vérité : ne pas
     /// ajouter `HubUser` dans le même handler, cela validerait deux fois).
@@ -1060,6 +1070,64 @@ where
             min: requirement.min,
             payload: user,
         })
+    }
+}
+
+/// Exigence service account produite par [`require_service_account`] — à
+/// poser en `Extension` de route (même pattern que [`require_role`]), lue
+/// par l'extracteur [`ServiceAccountGuard`].
+#[derive(Debug, Clone, Copy)]
+pub struct ServiceRequirement;
+
+/// Exige un service account (M2M) — parité `require_service_account`
+/// (auth.py:939-956) : endpoints inter-services. Usage :
+/// `get(h).route_layer(Extension(require_service_account()))`.
+pub fn require_service_account() -> ServiceRequirement {
+    ServiceRequirement
+}
+
+/// Garde de route service-only : token valide + [`TokenPayload::
+/// is_service_account`], sinon 403 `{"detail":"Accès réservé aux service
+/// accounts"}` (shape auth.py:947-951). Porte le payload décodé.
+pub struct ServiceAccountGuard {
+    payload: TokenPayload,
+}
+
+impl ServiceAccountGuard {
+    /// Payload du token validé (une seule validation par requête).
+    pub fn payload(&self) -> &TokenPayload {
+        &self.payload
+    }
+}
+
+impl<S> FromRequestParts<S> for ServiceAccountGuard
+where
+    S: Send + Sync,
+{
+    type Rejection = Response;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        parts
+            .extensions
+            .get::<ServiceRequirement>()
+            .ok_or_else(|| {
+                auth_rejection(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Route gated sans Extension(require_service_account()) — fail-closed",
+                )
+            })?;
+        let HubUser { user } = HubUser::from_request_parts(parts, state).await?;
+        if !user.is_service_account() {
+            warn!(
+                "⛔ {} n'est pas un service account — accès service-only refusé",
+                user.sub
+            );
+            return Err(auth_rejection(
+                StatusCode::FORBIDDEN,
+                "Accès réservé aux service accounts",
+            ));
+        }
+        Ok(ServiceAccountGuard { payload: user })
     }
 }
 

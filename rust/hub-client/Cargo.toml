@@ -36,6 +36,9 @@ sqlx = { version = "0.8", default-features = false, features = [
     "macros",
 ] }
 axum = "0.8"
+# Layers socle : catch-panic (parité CatchExceptionsMiddleware, 500 JSON
+# sous CORS) + CORS (origines create_app:222-229).
+tower-http = { version = "0.6", features = ["catch-panic", "cors"] }
 
 [dev-dependencies]
 # Hub HTTP de test in-process (jamais de Hub réel dans les tests unitaires).

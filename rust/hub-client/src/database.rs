@@ -62,6 +62,24 @@ pub async fn connect(cfg: &Config) -> Result<PgPool> {
         .map_err(|err| DatabaseError::Connect(err.to_string()))
 }
 
+/// Pool paresseux : mêmes options, AUCUNE connexion vérifiée à la
+/// construction (équivalent du `create_async_engine` SQLAlchemy, paresseux
+/// par défaut — la première requête déclenche la connexion, le boot
+/// n'attend jamais la base). Utilisé par `state::AppState::build` en
+/// best-effort.
+pub fn connect_lazy(cfg: &Config) -> PgPool {
+    let options: sqlx::postgres::PgConnectOptions = cfg
+        .database_url()
+        .parse()
+        .expect("URL PostgreSQL invalide");
+    PgPoolOptions::new()
+        .max_connections(15)
+        .acquire_timeout(Duration::from_secs(30))
+        .idle_timeout(Duration::from_secs(1800))
+        .test_before_acquire(true)
+        .connect_lazy_with(options)
+}
+
 // ---------------------------------------------------------------------------
 // SQL — strip commentaires + split statements (ports verbatim du socle)
 // ---------------------------------------------------------------------------

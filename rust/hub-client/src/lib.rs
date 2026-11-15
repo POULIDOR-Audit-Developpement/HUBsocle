@@ -7,14 +7,17 @@
 //! Crate incrémentale : les modules sont déclarés au fil des tâches du plan
 //! « Variante Rust du template Hub » (registry, M2M, auth, etc. suivront).
 
+pub mod app;
 pub mod auth;
 pub mod clock;
 pub mod config;
+pub mod core;
 pub mod database;
 pub mod logging;
 pub mod m2m;
 pub mod outbox;
 pub mod registry;
+pub mod state;
 
 /// Services découverts via le Hub (re-export : `registry_discovery::Service`
 /// résout aussi à la racine de la crate, cf. interface pinée Task 4).

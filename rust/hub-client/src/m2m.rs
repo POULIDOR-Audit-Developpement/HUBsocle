@@ -789,6 +789,24 @@ impl M2M {
         self.discover_inner(false).await
     }
 
+    /// Découverte en ignorant le cache (parité `force_refresh=True` des
+    /// routes `/api/apps/discover` et `/api/m2m/discover`).
+    pub async fn discover_force(&self) -> Vec<Service> {
+        self.discover_inner(true).await
+    }
+
+    /// Services du cache courant (sans réseau) — parité
+    /// `hub_client._discovered_services` (lecture pure).
+    pub fn cached_discovered_services(&self) -> Vec<Service> {
+        self.cached_services()
+    }
+
+    /// Date du dernier fetch de découverte réussi — parité
+    /// `hub_client._discovered_services_fetched_at`.
+    pub fn discovered_fetched_at(&self) -> Option<DateTime<Utc>> {
+        self.lock_discovered().as_ref().map(|(at, _)| *at)
+    }
+
     async fn discover_inner(&self, force_refresh: bool) -> Vec<Service> {
         if !force_refresh {
             if let Some((fetched_at, services)) = self.lock_discovered().as_ref() {
@@ -878,6 +896,12 @@ impl M2M {
             .as_ref()
             .map(|(_, services)| services.clone())
             .unwrap_or_default()
+    }
+
+    /// Récupère un service découvert par son slug (cache, sans refresh
+    /// forcé) — parité `get_service_by_slug(slug, force_refresh=False)`.
+    pub async fn get_service_by_slug(&self, slug: &str) -> Option<Service> {
+        self.find_service(slug, false).await
     }
 
     async fn find_service(&self, slug: &str, force_refresh: bool) -> Option<Service> {
