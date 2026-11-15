@@ -1,0 +1,558 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 POULIDOR Audit & Développement (Valérian Poulidor)
+
+//! Tests de parité registry ↔ socle Python (`hub_socle/hub_client.py`).
+//!
+//! Hub simulé in-process via wiremock (jamais de Hub réel) ; storage injecté
+//! dans un dossier temporaire par test ; horloge injectable (MockClock) pour
+//! la boucle register — aucun sleep réel > 1 s.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use chrono::{DateTime, Utc};
+use serde_json::{json, Value};
+use wiremock::matchers::{method, path};
+use wiremock::{Mock, MockServer, Respond, Request, ResponseTemplate};
+
+use hub_client::config::Config;
+use hub_client::registry::{Clock, MockClock, Registry, RegistryError};
+
+/// Construit une map env de test (résolution contrôleur, cf. test_config.rs).
+fn map(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+    pairs
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect()
+}
+
+/// Config pointant vers le serveur wiremock (hub_api_internal_url = mock).
+fn test_config(server_uri: &str, extra: &[(&str, &str)]) -> Config {
+    let rest = server_uri.strip_prefix("http://").expect("uri http://");
+    let (host, port) = rest.rsplit_once(':').expect("host:port");
+    let mut pairs = vec![
+        ("APP_SLUG", "mon-app"),
+        ("APP_NAME", "Mon Application"),
+        ("HUB_INTERNAL_HOST", host),
+        ("HUB_API_PORT", port),
+        ("APP_HOST", "10.0.0.42"),
+    ];
+    pairs.extend_from_slice(extra);
+    Config::from_map(&map(&pairs))
+}
+
+fn registry_for(cfg: Config, storage: &Path) -> Registry {
+    Registry::new(Arc::new(cfg)).with_storage_dir(storage.to_path_buf())
+}
+
+fn register_ok_template(client_id: &str, client_secret: &str, is_new: bool) -> ResponseTemplate {
+    ResponseTemplate::new(200).set_body_json(json!({
+        "is_new": is_new,
+        "credentials": {"client_id": client_id, "client_secret": client_secret},
+    }))
+}
+
+async fn mount_register(server: &MockServer, responder: impl Respond + 'static) {
+    Mock::given(method("POST"))
+        .and(path("/api/apps/register"))
+        .respond_with(responder)
+        .mount(server)
+        .await;
+}
+
+async fn mount_regenerate(server: &MockServer, template: ResponseTemplate) {
+    Mock::given(method("POST"))
+        .and(path("/api/apps/me/regenerate-secret"))
+        .respond_with(template)
+        .mount(server)
+        .await;
+}
+
+async fn mount_token(server: &MockServer, template: ResponseTemplate) {
+    Mock::given(method("POST"))
+        .and(path("/api/auth/token"))
+        .respond_with(template)
+        .mount(server)
+        .await;
+}
+
+async fn received(server: &MockServer) -> Vec<Request> {
+    server
+        .received_requests()
+        .await
+        .expect("requêtes enregistrées")
+}
+
+/// Requêtes filtrées par chemin (le mint pré-register POST /api/auth/token
+/// s'ajoute aux requêtes quand des credentials locales existent — parité).
+async fn received_at(server: &MockServer, path_name: &str) -> Vec<Request> {
+    received(server)
+        .await
+        .into_iter()
+        .filter(|r| r.url.path() == path_name)
+        .collect()
+}
+
+fn write_credentials_file(storage: &Path, content: &str) -> PathBuf {
+    let file = storage.join(".hub_credentials");
+    fs::write(&file, content).expect("écrire credentials préexistantes");
+    file
+}
+
+fn iso_now_plus(mock: &MockClock, minutes: i64) -> String {
+    (mock.now_utc() + chrono::Duration::minutes(minutes)).format("%Y-%m-%dT%H:%M:%SZ").to_string()
+}
+
+fn fixed_epoch() -> DateTime<Utc> {
+    DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z")
+        .expect("epoch fixe")
+        .with_timezone(&Utc)
+}
+
+// ---------------------------------------------------------------------------
+// Register : écriture credentials 0600 + payload exact
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn test_register_writes_credentials_0600() {
+    let server = MockServer::start().await;
+    mount_register(
+        &server,
+        ResponseTemplate::new(200).set_body_json(json!({
+            "is_new": true,
+            "credentials": {"client_id": "cid-123", "client_secret": "sec-456"},
+        })),
+    )
+    .await;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cfg = test_config(&server.uri(), &[]);
+    let registry = registry_for(cfg.clone(), dir.path());
+
+    let creds = registry.register().await.expect("register doit réussir");
+    assert_eq!(creds.client_id, "cid-123");
+    assert_eq!(creds.client_secret, "sec-456");
+    // credentials() reflète l'état en mémoire
+    let cached = registry.credentials().expect("credentials en mémoire");
+    assert_eq!(cached.client_id, "cid-123");
+    assert_eq!(cached.client_secret, "sec-456");
+
+    // Fichier partagé : mode 0600 + 3 lignes id/secret/version
+    let file = dir.path().join(".hub_credentials");
+    let mode = fs::metadata(&file).expect("metadata").permissions().mode();
+    assert_eq!(mode & 0o777, 0o600, "credentials en mode 0600");
+    let content = fs::read_to_string(&file).expect("lire credentials");
+    assert_eq!(
+        content,
+        format!("cid-123\nsec-456\n{}", cfg.app_version()),
+        "3 lignes : client_id\\nclient_secret\\nversion"
+    );
+}
+
+#[tokio::test]
+async fn test_register_payload_exact_order() {
+    let server = MockServer::start().await;
+    mount_register(&server, register_ok_template("cid", "sec", true)).await;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cfg = test_config(&server.uri(), &[]);
+    let registry = registry_for(cfg.clone(), dir.path());
+    registry.register().await.expect("register ok");
+
+    let requests = received(&server).await;
+    assert_eq!(requests.len(), 1, "un seul POST register");
+    let req = &requests[0];
+    assert_eq!(req.url.path(), "/api/apps/register");
+
+    let body: Value = serde_json::from_slice(&req.body).expect("body json");
+    // Ordre EXACT des champs (serde_json preserve_order) — contrainte plan.
+    let keys: Vec<&String> = body.as_object().expect("objet").keys().collect();
+    assert_eq!(
+        keys,
+        vec![
+            &"slug".to_string(),
+            &"name".to_string(),
+            &"description".to_string(),
+            &"api_port".to_string(),
+            &"frontend_port".to_string(),
+            &"is_shared".to_string(),
+            &"version".to_string(),
+            &"custom_host".to_string(),
+        ]
+    );
+    assert_eq!(body["slug"], "mon-app");
+    assert_eq!(body["name"], "Mon Application");
+    assert_eq!(body["api_port"], 9045);
+    assert_eq!(body["frontend_port"], 4250);
+    assert_eq!(body["is_shared"], false);
+    assert_eq!(body["version"], cfg.app_version());
+    assert_eq!(body["custom_host"], "10.0.0.42");
+}
+
+#[tokio::test]
+async fn test_register_payload_with_https_port() {
+    let server = MockServer::start().await;
+    mount_register(&server, register_ok_template("cid", "sec", true)).await;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cfg = test_config(&server.uri(), &[("HTTPS_ENABLED", "true"), ("FRONTEND_HTTPS_PORT", "4251")]);
+    let registry = registry_for(cfg, dir.path());
+    registry.register().await.expect("register ok");
+
+    let body: Value =
+        serde_json::from_slice(&received(&server).await[0].body).expect("body json");
+    let keys: Vec<&String> = body.as_object().expect("objet").keys().collect();
+    assert_eq!(keys.len(), 9, "champ frontend_https_port ajouté en dernier");
+    assert_eq!(keys.last().unwrap().as_str(), "frontend_https_port");
+    assert_eq!(body["frontend_https_port"], 4251);
+}
+
+// ---------------------------------------------------------------------------
+// Self-heal : 409 / 200-sans-secret → regenerate-secret
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn test_register_409_falls_back_to_regenerate_secret() {
+    let server = MockServer::start().await;
+    mount_register(&server, ResponseTemplate::new(409)).await;
+    mount_regenerate(
+        &server,
+        ResponseTemplate::new(200).set_body_json(json!({
+            "credentials": {"client_id": "cid-regen", "client_secret": "sec-regen"},
+        })),
+    )
+    .await;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cfg = test_config(&server.uri(), &[]);
+    let registry = registry_for(cfg.clone(), dir.path());
+
+    let creds = registry.register().await.expect("409 → récupération ok");
+    assert_eq!(creds.client_id, "cid-regen");
+    assert_eq!(creds.client_secret, "sec-regen");
+
+    let file = dir.path().join(".hub_credentials");
+    let content = fs::read_to_string(&file).expect("credentials sauvées");
+    assert_eq!(content, format!("cid-regen\nsec-regen\n{}", cfg.app_version()));
+
+    let requests = received(&server).await;
+    assert_eq!(requests.len(), 2, "register 409 + regenerate-secret");
+    let regen = &requests[1];
+    assert_eq!(regen.url.path(), "/api/apps/me/regenerate-secret");
+    let slug = regen
+        .headers
+        .get("x-slug")
+        .and_then(|v| v.to_str().ok())
+        .expect("header X-Slug");
+    assert_eq!(slug, "mon-app");
+    // Pas de credentials connues à ce stade → pas de X-Client-ID.
+    assert!(regen.headers.get("x-client-id").is_none(), "X-Client-ID absent sans credentials");
+}
+
+#[tokio::test]
+async fn test_register_200_without_secret_falls_back() {
+    let server = MockServer::start().await;
+    // Hub legacy : register 200 mais sans client_secret → fallback regenerate.
+    mount_register(
+        &server,
+        ResponseTemplate::new(200).set_body_json(json!({
+            "is_new": false,
+            "credentials": {"client_id": "cid-existing"},
+        })),
+    )
+    .await;
+    mount_regenerate(
+        &server,
+        ResponseTemplate::new(200).set_body_json(json!({
+            "credentials": {"client_id": "cid-existing", "client_secret": "sec-new"},
+        })),
+    )
+    .await;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let registry = registry_for(test_config(&server.uri(), &[]), dir.path());
+
+    let creds = registry
+        .register()
+        .await
+        .expect("200 sans secret → récupération ok");
+    assert_eq!(creds.client_id, "cid-existing");
+    assert_eq!(creds.client_secret, "sec-new");
+}
+
+#[tokio::test]
+async fn test_regenerate_sends_x_client_id_when_credentials_known() {
+    let server = MockServer::start().await;
+    // Credentials en cache (version ≠) → re-register complet → 409 → regenerate.
+    mount_register(&server, ResponseTemplate::new(409)).await;
+    mount_regenerate(
+        &server,
+        ResponseTemplate::new(200).set_body_json(json!({
+            "credentials": {"client_id": "cid-regen", "client_secret": "sec-regen"},
+        })),
+    )
+    .await;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    write_credentials_file(dir.path(), "old-cid\nold-sec\n1.2.2");
+    let registry = registry_for(test_config(&server.uri(), &[]), dir.path());
+
+    let creds = registry.register().await.expect("récupération ok");
+    assert_eq!(creds.client_id, "cid-regen");
+
+    let regen_requests = received_at(&server, "/api/apps/me/regenerate-secret").await;
+    assert_eq!(regen_requests.len(), 1, "un POST regenerate-secret");
+    let regen = &regen_requests[0];
+    let client_id = regen
+        .headers
+        .get("x-client-id")
+        .and_then(|v| v.to_str().ok())
+        .expect("header X-Client-ID");
+    assert_eq!(client_id, "old-cid", "X-Client-ID = credentials connues");
+}
+
+// ---------------------------------------------------------------------------
+// Restart même version : réutilisation sans re-register
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn test_restart_same_version_reuses_credentials() {
+    let server = MockServer::start().await;
+    // Aucune route montée : tout appel réseau échouerait le test via received().
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cfg = test_config(&server.uri(), &[]);
+    write_credentials_file(
+        dir.path(),
+        &format!("cid-cached\nsec-cached\n{}", cfg.app_version()),
+    );
+    let registry = registry_for(cfg, dir.path());
+
+    let creds = registry
+        .register()
+        .await
+        .expect("credentials en cache réutilisées");
+    assert_eq!(creds.client_id, "cid-cached");
+    assert_eq!(creds.client_secret, "sec-cached");
+
+    let requests = received(&server).await;
+    assert!(
+        requests.is_empty(),
+        "AUCUN POST register quand la version est inchangée (reçu {:?})",
+        requests.iter().map(|r| r.url.path().to_string()).collect::<Vec<_>>()
+    );
+}
+
+#[tokio::test]
+async fn test_version_mismatch_reregisters() {
+    let server = MockServer::start().await;
+    // Mint SA pré-register possible (credentials en cache) → mode enforced.
+    mount_token(
+        &server,
+        ResponseTemplate::new(200).set_body_json(json!({
+            "access_token": "tok-rot",
+            "expires_at": iso_now_plus(&MockClock::new(fixed_epoch()), 30),
+        })),
+    )
+    .await;
+    mount_register(&server, register_ok_template("cid-2", "sec-2", false)).await;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cfg = test_config(&server.uri(), &[]);
+    write_credentials_file(dir.path(), "old-cid\nold-sec\n1.2.2");
+    let registry = registry_for(cfg.clone(), dir.path());
+
+    let creds = registry
+        .register()
+        .await
+        .expect("version ≠ → re-register complet");
+    assert_eq!(creds.client_id, "cid-2");
+    assert_eq!(creds.client_secret, "sec-2");
+
+    // Fichier mis à jour avec la version courante.
+    let content = fs::read_to_string(dir.path().join(".hub_credentials")).expect("lire");
+    assert_eq!(content, format!("cid-2\nsec-2\n{}", cfg.app_version()));
+
+    let registers = received_at(&server, "/api/apps/register").await;
+    assert_eq!(registers.len(), 1, "un POST register (rotation)");
+    // Parité enforced : le re-register porte le token SA minté.
+    let auth = registers[0]
+        .headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .expect("Authorization");
+    assert_eq!(auth, "Bearer tok-rot");
+}
+
+#[tokio::test]
+async fn test_legacy_2_line_file_reregisters() {
+    // Fichier legacy 2 lignes (version absente) → traité comme version ≠.
+    let server = MockServer::start().await;
+    mount_register(&server, register_ok_template("cid-new", "sec-new", false)).await;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    write_credentials_file(dir.path(), "legacy-cid\nlegacy-sec");
+    let registry = registry_for(test_config(&server.uri(), &[]), dir.path());
+
+    let creds = registry.register().await.expect("re-register sur legacy");
+    assert_eq!(creds.client_id, "cid-new");
+    assert_eq!(
+        received_at(&server, "/api/apps/register").await.len(),
+        1,
+        "re-register déclenché"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Hub down : register → Err, boucle re-planifie, aucun panic
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn test_register_hub_down_app_stays_up() {
+    let server = MockServer::start().await;
+    mount_register(&server, ResponseTemplate::new(500)).await;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cfg = test_config(&server.uri(), &[]);
+    let clock = Arc::new(MockClock::new(fixed_epoch()));
+    let registry = Arc::new(
+        Registry::new(Arc::new(cfg))
+            .with_storage_dir(dir.path().to_path_buf())
+            .with_clock(clock.clone()),
+    );
+
+    // register() direct : 500 → Err (l'app reste up, pas de panic)
+    let err = registry
+        .register()
+        .await
+        .expect_err("500 → RegistryError");
+    assert!(
+        matches!(err, RegistryError::RegisterFailed { status: 500 }),
+        "erreur register : {err:?}"
+    );
+
+    // Boucle de fond : re-planifie avec backoff 1/2/4… cap 60 s, shutdown propre.
+    let (tx, rx) = tokio::sync::watch::channel(false);
+    let loop_registry = registry.clone();
+    let handle = tokio::spawn(async move {
+        loop_registry.run_register_loop(rx).await;
+    });
+
+    // Attendre au moins 2 tentatives ré-planifiées (poll, micro-sleeps réels).
+    let mut attempts = 0;
+    for _ in 0..30 {
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        attempts = received(&server).await.len();
+        if attempts >= 2 {
+            break;
+        }
+    }
+    assert!(attempts >= 2, "la boucle re-planifie après échec ({attempts} tentatives)");
+
+    // Backoff 1/2/4 s (horloge virtuelle — aucun sleep réel).
+    let sleeps = clock.recorded_sleeps();
+    assert!(
+        sleeps.len() >= 3,
+        "backoffs enregistrés : {:?}",
+        sleeps.iter().map(|d| d.as_secs()).collect::<Vec<_>>()
+    );
+    assert_eq!(sleeps[0], Duration::from_secs(1));
+    assert_eq!(sleeps[1], Duration::from_secs(2));
+    assert_eq!(sleeps[2], Duration::from_secs(4));
+
+    tx.send(true).expect("envoyer shutdown");
+    let joined = tokio::time::timeout(Duration::from_secs(2), handle).await;
+    assert!(joined.is_ok(), "la boucle s'arrête au shutdown (aucun blocage)");
+    assert!(joined.unwrap().is_ok(), "aucun panic dans la boucle register");
+}
+
+// ---------------------------------------------------------------------------
+// push_depends : depends.yaml → POST /api/apps/dependencies
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn test_push_depends_payload() {
+    let server = MockServer::start().await;
+    mount_token(
+        &server,
+        ResponseTemplate::new(200).set_body_json(json!({
+            "access_token": "tok-deps",
+            "expires_at": iso_now_plus(&MockClock::new(fixed_epoch()), 30),
+        })),
+    )
+    .await;
+    Mock::given(method("POST"))
+        .and(path("/api/apps/dependencies"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"ok": true})))
+        .mount(&server)
+        .await;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cfg = test_config(&server.uri(), &[]);
+    // App déjà enregistrée (credentials en cache, version courante).
+    write_credentials_file(
+        dir.path(),
+        &format!("cid\nsec\n{}", cfg.app_version()),
+    );
+    let registry = registry_for(cfg, dir.path());
+    registry.register().await.expect("cache-hit register");
+
+    let depends = dir.path().join("depends.yaml");
+    fs::write(&depends, "depends_on:\n  - slug: x\n    note: n\n").expect("écrire depends.yaml");
+
+    registry
+        .push_depends(&depends)
+        .await
+        .expect("push_depends ok");
+
+    let requests = received(&server).await;
+    let paths: Vec<&str> = requests.iter().map(|r| r.url.path()).collect();
+    assert!(
+        paths.contains(&"/api/apps/dependencies"),
+        "POST dependencies attendu, reçu {paths:?}"
+    );
+    let deps_req = requests
+        .iter()
+        .find(|r| r.url.path() == "/api/apps/dependencies")
+        .expect("requête dependencies");
+    let body: Value = serde_json::from_slice(&deps_req.body).expect("body json");
+    assert_eq!(
+        body,
+        json!({"depends_on": [{"slug": "x", "note": "n"}]}),
+        "payload depends exact"
+    );
+    let auth = deps_req
+        .headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .expect("Authorization");
+    assert_eq!(auth, "Bearer tok-deps");
+    let slug = deps_req
+        .headers
+        .get("x-slug")
+        .and_then(|v| v.to_str().ok())
+        .expect("X-Slug");
+    assert_eq!(slug, "mon-app");
+}
+
+#[tokio::test]
+async fn test_push_depends_missing_file_is_noop() {
+    let server = MockServer::start().await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cfg = test_config(&server.uri(), &[]);
+    write_credentials_file(dir.path(), &format!("cid\nsec\n{}", cfg.app_version()));
+    let registry = registry_for(cfg, dir.path());
+    registry.register().await.expect("cache-hit register");
+
+    registry
+        .push_depends(&dir.path().join("absent.yaml"))
+        .await
+        .expect("fichier absent → no-op Ok");
+    assert!(
+        received(&server).await.is_empty(),
+        "aucun appel réseau sans depends.yaml (parité _load_depends_yaml)"
+    );
+}

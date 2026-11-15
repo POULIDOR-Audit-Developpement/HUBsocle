@@ -17,3 +17,16 @@ chrono = "0.4"
 tracing = "0.1"
 # NB : la feature se nomme `fmt` (pas `format`) dans tracing-subscriber 0.3.
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+# Contrat Hub sortant (registry + M2M) — deps alignées dataplane exemple-app :
+# reqwest rustls (pas de native-tls), flock anti-registrations concurrentes.
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "gzip", "json"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+fs2 = "0.4"
+serde_yaml = "0.9"
+
+[dev-dependencies]
+# Hub HTTP de test in-process (jamais de Hub réel dans les tests unitaires).
+wiremock = "0.6"
+tokio = { version = "1", features = ["test-util"] }
+tempfile = "3"
