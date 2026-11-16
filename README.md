@@ -101,6 +101,29 @@ Historique : [`CHANGELOG.md`](CHANGELOG.md).
 - [`INITIALISE.py`](INITIALISE.py) — générateur d'app à partir du socle
 - Spec d'origine : (voir la documentation interne du parc, non publiée)
 
+## Suite de contrat backend-agnostique (`make test-contract`)
+
+`tests/contract/` est une suite **HTTP noir** qui prouve la parité d'API entre le
+socle Python et la variante Rust (`--backend rust`) : mêmes shapes, mêmes messages,
+mêmes codes HTTP contre N'IMPORTE QUELLE app fine sur socle (canari Python ou canari
+Rust). Elle s'exécute depuis la racine HUBsocle :
+
+```bash
+export CONTRACT_BASE_URL=http://localhost:46901     # app cible (canary-rust)
+export CONTRACT_ADMIN_TOKEN=<jeton Hub, rôle admin SUR l'app cible>
+export CONTRACT_USER_TOKEN=<jeton sans rôle, optionnel — tests 403>
+make test-contract
+```
+
+Acquisition du jeton : `POST /api/auth/token` (grant_type=password) sur le Hub, puis
+assignation du rôle applicatif (`POST /api/users/{id}/apps`, pattern banc
+`APPS/canary-socle/scripts/banc/`). Sans ces variables, la cible **skip
+gracieusement** avec la procédure actionnable. Groupes : `core` (health/version/
+config/me/outbox), `authz` (401/403/rôles), `backup` (estimate → backup → download →
+restore round-trip → list → delete), `items` (détection du dialecte : contrat démo
+socle PaginatedResponse/PUT côté variante Rust, contrat métier app_items côté
+canari Python — skips documentés, jamais de faux verts).
+
 ---
 
 Projet interne — POULIDOR Audit & Développement.
