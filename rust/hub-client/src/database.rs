@@ -68,10 +68,8 @@ pub async fn connect(cfg: &Config) -> Result<PgPool> {
 /// n'attend jamais la base). Utilisé par `state::AppState::build` en
 /// best-effort.
 pub fn connect_lazy(cfg: &Config) -> PgPool {
-    let options: sqlx::postgres::PgConnectOptions = cfg
-        .database_url()
-        .parse()
-        .expect("URL PostgreSQL invalide");
+    let options: sqlx::postgres::PgConnectOptions =
+        cfg.database_url().parse().expect("URL PostgreSQL invalide");
     PgPoolOptions::new()
         .max_connections(15)
         .acquire_timeout(Duration::from_secs(30))

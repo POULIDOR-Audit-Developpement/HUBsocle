@@ -98,8 +98,7 @@ impl TestDb {
     /// Pool + migrations crate (table `outbox` socle 090/091) appliquées.
     async fn with_migrations() -> Option<(TestDb, PgPool)> {
         let db = setup_test_db().await?;
-        let dirs = vec![std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("migrations")];
+        let dirs = vec![std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("migrations")];
         apply_migrations(&db.pool, dirs)
             .await
             .expect("migrations crate (table outbox)");
@@ -110,9 +109,8 @@ impl TestDb {
 
 /// Service outbox avec horloge injectée et provider stub (aucun Hub réel).
 fn service(pool: PgPool, provider: std::sync::Arc<StubProvider>) -> OutboxService {
-    OutboxService::new(pool, provider).with_clock(std::sync::Arc::new(
-        hub_client::registry::SystemClock,
-    ))
+    OutboxService::new(pool, provider)
+        .with_clock(std::sync::Arc::new(hub_client::registry::SystemClock))
 }
 
 /// URL de livraison qui échoue instantanément (connexion refusée, aucun
@@ -161,14 +159,18 @@ impl AuthProvider for StubProvider {
 // ---------------------------------------------------------------------------
 
 async fn row(pool: &PgPool, id: i64) -> (String, Option<DateTime<Utc>>, i32, Option<String>) {
-    let (status, next_retry_at, retry_count, last_error): (String, Option<DateTime<Utc>>, i32, Option<String>) =
-        sqlx::query_as(
-            "SELECT status, next_retry_at, retry_count, last_error FROM outbox WHERE id = $1",
-        )
-        .bind(id)
-        .fetch_one(pool)
-        .await
-        .expect("ligne outbox");
+    let (status, next_retry_at, retry_count, last_error): (
+        String,
+        Option<DateTime<Utc>>,
+        i32,
+        Option<String>,
+    ) = sqlx::query_as(
+        "SELECT status, next_retry_at, retry_count, last_error FROM outbox WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_one(pool)
+    .await
+    .expect("ligne outbox");
     (status, next_retry_at, retry_count, last_error)
 }
 
@@ -189,9 +191,7 @@ async fn test_enqueue_and_claim_skip_locked() {
     let Some((db, pool)) = TestDb::with_migrations().await else {
         return;
     };
-    let svc = std::sync::Arc::new(
-        service(pool.clone(), StubProvider::with_token("tok")),
-    );
+    let svc = std::sync::Arc::new(service(pool.clone(), StubProvider::with_token("tok")));
 
     // Enqueue via le trait GuaranteeSink (OutboxService EST le sink).
     let sink: std::sync::Arc<dyn GuaranteeSink> = svc.clone();
@@ -231,10 +231,10 @@ async fn test_enqueue_and_claim_skip_locked() {
         sqlx::query_as::<_, (String, Option<DateTime<Utc>>, i32, Option<String>)>(
             "SELECT status, next_retry_at, retry_count, last_error FROM outbox WHERE id = $1",
         )
-            .bind(id)
-            .fetch_one(&pool)
-            .await
-            .expect("ligne");
+        .bind(id)
+        .fetch_one(&pool)
+        .await
+        .expect("ligne");
     assert!(next_retry_at.is_some(), "next_retry_at posé à l'enqueue");
 
     // Enqueue explicite : slug conservé.
@@ -249,13 +249,12 @@ async fn test_enqueue_and_claim_skip_locked() {
             3,
         )
         .await;
-    let (slug, max_retries, headers): (String, i32, Value) = sqlx::query_as(
-        "SELECT target_slug, max_retries, headers FROM outbox WHERE id = $1",
-    )
-    .bind(id2)
-    .fetch_one(&pool)
-    .await
-    .expect("ligne 2");
+    let (slug, max_retries, headers): (String, i32, Value) =
+        sqlx::query_as("SELECT target_slug, max_retries, headers FROM outbox WHERE id = $1")
+            .bind(id2)
+            .fetch_one(&pool)
+            .await
+            .expect("ligne 2");
     assert_eq!(slug, "svc");
     assert_eq!(max_retries, 3);
     assert_eq!(headers, json!({"X-Trace": "t"}));
@@ -263,11 +262,10 @@ async fn test_enqueue_and_claim_skip_locked() {
     // SKIP LOCKED : lignes verrouillées par une transaction externe → le
     // claim n'en prend AUCUNE (deux workers ne prennent jamais le même msg).
     let mut tx = pool.begin().await.expect("tx externe");
-    let _locked: Vec<i64> =
-        sqlx::query_scalar("SELECT id FROM outbox ORDER BY id FOR UPDATE")
-            .fetch_all(&mut *tx)
-            .await
-            .expect("lock");
+    let _locked: Vec<i64> = sqlx::query_scalar("SELECT id FROM outbox ORDER BY id FOR UPDATE")
+        .fetch_all(&mut *tx)
+        .await
+        .expect("lock");
     let processed = svc.process_batch_once().await;
     assert_eq!(processed, 0, "SKIP LOCKED : lignes verrouillées ignorées");
     tx.rollback().await.expect("rollback");
@@ -322,7 +320,10 @@ async fn test_worker_delivers_and_marks_delivered() {
 
     // Livraison : Authorization M2M régénéré + X-Slug cible + corps JSON.
     assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
-    assert_eq!(provider.slugs.lock().unwrap().as_slice(), &[Some("hub".to_string())]);
+    assert_eq!(
+        provider.slugs.lock().unwrap().as_slice(),
+        &[Some("hub".to_string())]
+    );
     let requests = server.received_requests().await.expect("requests");
     assert_eq!(requests.len(), 1);
     assert_eq!(
@@ -333,20 +334,27 @@ async fn test_worker_delivers_and_marks_delivered() {
         Some("Bearer tok-123")
     );
     assert_eq!(
-        requests[0].headers.get("x-slug").and_then(|v| v.to_str().ok()),
+        requests[0]
+            .headers
+            .get("x-slug")
+            .and_then(|v| v.to_str().ok()),
         Some("hub")
     );
     assert_eq!(&requests[0].body[..], br#"{"event":"test"}"#);
 
     // État : delivered + delivered_at + next_retry_at purgé.
-    let (status, next_retry_at, retry_count, _): (String, Option<DateTime<Utc>>, i32, Option<String>) =
-        sqlx::query_as(
-            "SELECT status, next_retry_at, retry_count, last_error FROM outbox WHERE id = $1",
-        )
-        .bind(id)
-        .fetch_one(&pool)
-        .await
-        .expect("ligne");
+    let (status, next_retry_at, retry_count, _): (
+        String,
+        Option<DateTime<Utc>>,
+        i32,
+        Option<String>,
+    ) = sqlx::query_as(
+        "SELECT status, next_retry_at, retry_count, last_error FROM outbox WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_one(&pool)
+    .await
+    .expect("ligne");
     assert_eq!(status, "delivered");
     assert!(next_retry_at.is_none());
     assert_eq!(retry_count, 0);
@@ -375,10 +383,7 @@ async fn test_worker_failed_after_max_retries() {
         .mount(&server)
         .await;
 
-    let svc = std::sync::Arc::new(service(
-        pool.clone(),
-        StubProvider::with_token("tok"),
-    ));
+    let svc = std::sync::Arc::new(service(pool.clone(), StubProvider::with_token("tok")));
     let id = svc
         .enqueue(
             format!("{}/hook", server.uri()),
@@ -401,7 +406,10 @@ async fn test_worker_failed_after_max_retries() {
         (25..=35).contains(&due_in),
         "backoff tentative 1 = 30 s (obtenu {due_in}s)"
     );
-    assert!(last_error.as_deref().unwrap_or_default().contains("HTTP 500"));
+    assert!(last_error
+        .as_deref()
+        .unwrap_or_default()
+        .contains("HTTP 500"));
 
     // Tentative 2 (due forcée) → retry_count atteint max_retries → dead
     // letter : failed SANS next_retry_at, plus jamais réclamé.
@@ -446,10 +454,7 @@ async fn test_stale_in_progress_reclaimed() {
         .mount(&server)
         .await;
 
-    let svc = std::sync::Arc::new(service(
-        pool.clone(),
-        StubProvider::with_token("tok"),
-    ));
+    let svc = std::sync::Arc::new(service(pool.clone(), StubProvider::with_token("tok")));
     let id = svc
         .enqueue(
             format!("{}/hook", server.uri()),
@@ -492,10 +497,7 @@ async fn test_stats_shape() {
         .mount(&server)
         .await;
 
-    let svc = std::sync::Arc::new(service(
-        pool.clone(),
-        StubProvider::with_token("tok"),
-    ));
+    let svc = std::sync::Arc::new(service(pool.clone(), StubProvider::with_token("tok")));
     // 1 delivered (mock 200), 1 failed retryable (URL refusée), 1 pending.
     let _ = svc
         .enqueue(
@@ -570,38 +572,56 @@ async fn test_cleanup_respects_retention() {
     let Some((db, pool)) = TestDb::with_migrations().await else {
         return;
     };
-    let svc = std::sync::Arc::new(service(
-        pool.clone(),
-        StubProvider::with_token("tok"),
-    ));
+    let svc = std::sync::Arc::new(service(pool.clone(), StubProvider::with_token("tok")));
 
     let now = Utc::now();
-    let insert = |status: &str, delivered_age: Option<chrono::Duration>, created_age: chrono::Duration| {
-        let status = status.to_string();
-        let pool = pool.clone();
-        let delivered_at = delivered_age.map(|d| now - d);
-        let created_at = now - created_age;
-        async move {
-            sqlx::query(
-                "INSERT INTO outbox (target_url, status, created_at, delivered_at) \
+    let insert =
+        |status: &str, delivered_age: Option<chrono::Duration>, created_age: chrono::Duration| {
+            let status = status.to_string();
+            let pool = pool.clone();
+            let delivered_at = delivered_age.map(|d| now - d);
+            let created_at = now - created_age;
+            async move {
+                sqlx::query(
+                    "INSERT INTO outbox (target_url, status, created_at, delivered_at) \
                  VALUES ($1, $2, $3, $4)",
-            )
-            .bind("http://127.0.0.1:1/x")
-            .bind(&status)
-            .bind(created_at)
-            .bind(delivered_at)
-            .execute(&pool)
-            .await
-            .expect("insert retention")
-        }
-    };
+                )
+                .bind("http://127.0.0.1:1/x")
+                .bind(&status)
+                .bind(created_at)
+                .bind(delivered_at)
+                .execute(&pool)
+                .await
+                .expect("insert retention")
+            }
+        };
 
     // delivered : purgé au-delà de 7 jours, conservé en dessous.
-    insert("delivered", Some(chrono::Duration::days(DELIVERED_RETENTION_DAYS + 1)), chrono::Duration::days(8)).await;
-    insert("delivered", Some(chrono::Duration::days(DELIVERED_RETENTION_DAYS - 1)), chrono::Duration::days(6)).await;
+    insert(
+        "delivered",
+        Some(chrono::Duration::days(DELIVERED_RETENTION_DAYS + 1)),
+        chrono::Duration::days(8),
+    )
+    .await;
+    insert(
+        "delivered",
+        Some(chrono::Duration::days(DELIVERED_RETENTION_DAYS - 1)),
+        chrono::Duration::days(6),
+    )
+    .await;
     // failed : purgé au-delà de 30 jours (selon created_at), conservé en dessous.
-    insert("failed", None, chrono::Duration::days(FAILED_RETENTION_DAYS + 1)).await;
-    insert("failed", None, chrono::Duration::days(FAILED_RETENTION_DAYS - 1)).await;
+    insert(
+        "failed",
+        None,
+        chrono::Duration::days(FAILED_RETENTION_DAYS + 1),
+    )
+    .await;
+    insert(
+        "failed",
+        None,
+        chrono::Duration::days(FAILED_RETENTION_DAYS - 1),
+    )
+    .await;
     // pending : jamais purgé, même très vieux.
     insert("pending", None, chrono::Duration::days(100)).await;
 
@@ -621,10 +641,7 @@ async fn test_worker_start_stop_mechanics() {
     let Some((db, pool)) = TestDb::with_migrations().await else {
         return;
     };
-    let svc = std::sync::Arc::new(service(
-        pool.clone(),
-        StubProvider::with_token("tok"),
-    ));
+    let svc = std::sync::Arc::new(service(pool.clone(), StubProvider::with_token("tok")));
 
     // Démarrage + arrêt gracieux (< 1 s — aucune livraison dans la fenêtre,
     // le worker Dort 5 s avant son premier batch, parité sleep-then-process).
@@ -664,10 +681,7 @@ async fn test_admin_queries_log_db_failure() {
         return;
     };
     pool.close().await; // panne DB simulée : toute requête échoue instantanément
-    let svc = std::sync::Arc::new(service(
-        pool.clone(),
-        StubProvider::with_token("tok"),
-    ));
+    let svc = std::sync::Arc::new(service(pool.clone(), StubProvider::with_token("tok")));
 
     let buffer = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
     let writer_buf = buffer.clone();
@@ -683,7 +697,11 @@ async fn test_admin_queries_log_db_failure() {
     assert_eq!(stats["total"], 0, "shape préservée en panne DB");
     assert_eq!(stats["delivered"], 0);
     assert_eq!(stats["last_message_at"], Value::Null);
-    assert_eq!(svc.cleanup_old().await, 0, "cleanup : 0 supprimé, pas de panic");
+    assert_eq!(
+        svc.cleanup_old().await,
+        0,
+        "cleanup : 0 supprimé, pas de panic"
+    );
     assert!(!svc.retry_failed(1).await, "retry : false, pas de panic");
 
     let text = String::from_utf8_lossy(&buffer.lock().unwrap()).to_string();

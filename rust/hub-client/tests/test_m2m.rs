@@ -18,10 +18,10 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
 use wiremock::matchers::{method, path};
-use wiremock::{Mock, MockServer, Respond, Request, ResponseTemplate};
+use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
 use hub_client::config::Config;
-use hub_client::m2m::{user_token_context, GuaranteeSink, M2M, M2mError, ResponseFormat};
+use hub_client::m2m::{user_token_context, GuaranteeSink, M2mError, ResponseFormat, M2M};
 use hub_client::registry::{Clock, MockClock, Registry};
 
 fn map(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
@@ -237,7 +237,10 @@ async fn test_token_cached_until_margin() {
 
     // Au-delà de la marge → nouveau mint.
     s.clock.advance(Duration::from_secs(2 * 60));
-    assert_eq!(s.m2m.get_token().await.expect("re-mint après marge"), "tok-b");
+    assert_eq!(
+        s.m2m.get_token().await.expect("re-mint après marge"),
+        "tok-b"
+    );
     assert_eq!(received_at(&server, "/api/auth/token").await.len(), 2);
 }
 
@@ -251,8 +254,7 @@ async fn test_token_fallback_28min() {
         "POST",
         "/api/auth/token",
         SeqResponder::new(
-            vec![ResponseTemplate::new(200)
-                .set_body_json(json!({"access_token": "tok-x"}))],
+            vec![ResponseTemplate::new(200).set_body_json(json!({"access_token": "tok-x"}))],
             token_ok(&s.clock, "tok-y", 30),
         ),
     )
@@ -262,13 +264,19 @@ async fn test_token_fallback_28min() {
     // Fallback 28 min − marge 2 min = cache effectif 26 min (parité Python).
     s.clock.advance(Duration::from_secs(25 * 60));
     assert_eq!(
-        s.m2m.get_token().await.expect("encore dans le fallback 28 min"),
+        s.m2m
+            .get_token()
+            .await
+            .expect("encore dans le fallback 28 min"),
         "tok-x"
     );
     assert_eq!(received_at(&server, "/api/auth/token").await.len(), 1);
 
     s.clock.advance(Duration::from_secs(2 * 60)); // T0+27min > 26min
-    assert_eq!(s.m2m.get_token().await.expect("re-mint après fallback"), "tok-y");
+    assert_eq!(
+        s.m2m.get_token().await.expect("re-mint après fallback"),
+        "tok-y"
+    );
     assert_eq!(received_at(&server, "/api/auth/token").await.len(), 2);
 }
 
@@ -329,9 +337,16 @@ async fn test_401_triggers_resync_then_retry() {
     );
 
     let token_hits = received_at(&server, "/api/auth/token").await.len();
-    assert_eq!(token_hits, 4, "mint initial + 401 + mint resync + retry mint");
+    assert_eq!(
+        token_hits, 4,
+        "mint initial + 401 + mint resync + retry mint"
+    );
     let registers = received_at(&server, "/api/apps/register").await;
-    assert_eq!(registers.len(), 1, "UN SEUL register (2e resync bloquée cooldown 30 s)");
+    assert_eq!(
+        registers.len(),
+        1,
+        "UN SEUL register (2e resync bloquée cooldown 30 s)"
+    );
     // Parité enforced : le register trusted porte le token minté au passage.
     let auth = registers[0]
         .headers
@@ -385,7 +400,9 @@ async fn test_m2m_403_cooldown_bounded() {
     // Série 2 après cooldown : strike 2 → 120 s.
     s.clock.advance(Duration::from_secs(61));
     let err2 = s.m2m.get_token().await.expect_err("403 série 2");
-    assert!(matches!(err2, M2mError::CooldownUntil { until: u2 } if u2 > match err { M2mError::CooldownUntil { until: u1 } => u1, _ => unreachable!() }));
+    assert!(
+        matches!(err2, M2mError::CooldownUntil { until: u2 } if u2 > match err { M2mError::CooldownUntil { until: u1 } => u1, _ => unreachable!() })
+    );
     assert_eq!(received_at(&server, "/api/apps/register").await.len(), 6);
 
     // Série 3 : strike 3 → 240 s.
@@ -518,8 +535,14 @@ async fn test_discovery_parses_shared_services_shape() {
 #[tokio::test]
 async fn test_discovery_accepts_services_and_apps_keys() {
     let shapes = [
-        ("services", json!({"services": [{"slug": "s1", "api_url": "http://s1"}]})),
-        ("apps", json!({"apps": [{"slug": "s1", "api_url": "http://s1"}]})),
+        (
+            "services",
+            json!({"services": [{"slug": "s1", "api_url": "http://s1"}]}),
+        ),
+        (
+            "apps",
+            json!({"apps": [{"slug": "s1", "api_url": "http://s1"}]}),
+        ),
         ("list", json!([{"slug": "s1", "api_url": "http://s1"}])),
     ];
     for (label, shape) in shapes {
@@ -575,7 +598,11 @@ async fn test_discovery_status_default_offline_when_unhealthy() {
     let services = s.m2m.discover().await;
     let svc = &services[0];
     assert!(!svc.is_healthy);
-    assert_eq!(svc.status.as_deref(), Some("offline"), "statut dérivé par défaut");
+    assert_eq!(
+        svc.status.as_deref(),
+        Some("offline"),
+        "statut dérivé par défaut"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -755,7 +782,10 @@ async fn test_5xx_non_get_enqueues_outbox() {
         )
         .await
         .expect_err("bytes 5xx → erreur");
-    assert!(matches!(err_bytes, M2mError::ServiceError { status: 500, .. }));
+    assert!(matches!(
+        err_bytes,
+        M2mError::ServiceError { status: 500, .. }
+    ));
     assert_eq!(s.sink.snapshot().len(), 1, "bytes → pas d'outbox");
 
     // 4. Erreur réseau (connexion refusée) en POST → outbox.
@@ -823,8 +853,10 @@ async fn test_4xx_does_not_enqueue() {
         "POST",
         "/api/orders",
         SeqResponder::new(
-            vec![ResponseTemplate::new(400).set_body_string("bad payload"),
-                 ResponseTemplate::new(409).set_body_string("conflict")],
+            vec![
+                ResponseTemplate::new(400).set_body_string("bad payload"),
+                ResponseTemplate::new(409).set_body_string("conflict"),
+            ],
             ResponseTemplate::new(400),
         ),
     )
@@ -867,7 +899,11 @@ async fn test_4xx_does_not_enqueue() {
     assert!(
         s.sink.snapshot().is_empty(),
         "4xx métier jamais en outbox (replay interdit), reçu {:?}",
-        s.sink.snapshot().iter().map(|r| r.target_url.clone()).collect::<Vec<_>>()
+        s.sink
+            .snapshot()
+            .iter()
+            .map(|r| r.target_url.clone())
+            .collect::<Vec<_>>()
     );
 }
 
@@ -973,7 +1009,13 @@ async fn test_call_hub_endpoint_auth_order() {
     // Phase 1 : token explicite (piggyback paramètre).
     let r1 = s
         .m2m
-        .call_hub_endpoint("/api/thing", "GET", Duration::from_secs(30), Some("user-tok-1"), None)
+        .call_hub_endpoint(
+            "/api/thing",
+            "GET",
+            Duration::from_secs(30),
+            Some("user-tok-1"),
+            None,
+        )
         .await
         .expect("200 explicite");
     assert_eq!(r1, json!({"n": 1}));

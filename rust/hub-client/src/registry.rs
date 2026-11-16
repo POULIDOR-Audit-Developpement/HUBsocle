@@ -127,7 +127,9 @@ impl MockClock {
 
     fn lock(&self) -> MutexGuard<'_, MockState> {
         // Résilient au poisoning : jamais de panic secondaire.
-        self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 }
 
@@ -265,7 +267,9 @@ impl Registry {
 
     /// Credentials M2M courantes (état mémoire chargé par `register`).
     pub fn credentials(&self) -> Option<Credentials> {
-        self.lock_state().as_ref().map(StoredCredentials::credentials)
+        self.lock_state()
+            .as_ref()
+            .map(StoredCredentials::credentials)
     }
 
     fn stored_clone(&self) -> Option<StoredCredentials> {
@@ -282,7 +286,10 @@ impl Registry {
         *self.lock_state() = None;
         if let Err(err) = std::fs::remove_file(self.credentials_path()) {
             if err.kind() != std::io::ErrorKind::NotFound {
-                warn!("⚠️ Impossible de supprimer {}: {err}", self.credentials_path().display());
+                warn!(
+                    "⚠️ Impossible de supprimer {}: {err}",
+                    self.credentials_path().display()
+                );
             }
         }
     }
@@ -328,7 +335,10 @@ impl Registry {
     fn save_credentials_to_file(&self, stored: &StoredCredentials) {
         let path = self.credentials_path();
         if let Err(err) = std::fs::create_dir_all(&self.storage_dir) {
-            warn!("⚠️ Impossible de créer {}: {err}", self.storage_dir.display());
+            warn!(
+                "⚠️ Impossible de créer {}: {err}",
+                self.storage_dir.display()
+            );
             return;
         }
         let write = || -> std::io::Result<()> {
@@ -354,7 +364,10 @@ impl Registry {
             Ok(())
         };
         match write() {
-            Ok(()) => debug!("💾 Credentials sauvegardés dans {} (mode 0600)", path.display()),
+            Ok(()) => debug!(
+                "💾 Credentials sauvegardés dans {} (mode 0600)",
+                path.display()
+            ),
             Err(err) => warn!("⚠️ Impossible de sauvegarder les credentials: {err}"),
         }
     }
@@ -456,7 +469,10 @@ impl Registry {
         {
             Ok(file) => file,
             Err(err) => {
-                warn!("⚠️ Lock register indisponible ({}): {err}", self.lock_path().display());
+                warn!(
+                    "⚠️ Lock register indisponible ({}): {err}",
+                    self.lock_path().display()
+                );
                 return RegisterLockGuard { file: None };
             }
         };
@@ -495,7 +511,10 @@ impl Registry {
             self.mint_access_token().await;
         }
 
-        let mut request = self.http.post(&url).json(&serde_json::Value::Object(payload));
+        let mut request = self
+            .http
+            .post(&url)
+            .json(&serde_json::Value::Object(payload));
         if let Some(token) = self.stored_clone().and_then(|s| s.access_token) {
             request = request.header("Authorization", format!("Bearer {token}"));
         }
@@ -513,7 +532,10 @@ impl Registry {
         let status = response.status().as_u16();
         if status != 200 && status != 409 {
             let body = response.text().await.unwrap_or_default();
-            error!("❌ Échec enregistrement Hub: {status} - {}", truncate_chars(&body, 200));
+            error!(
+                "❌ Échec enregistrement Hub: {status} - {}",
+                truncate_chars(&body, 200)
+            );
             return Err(RegistryError::RegisterFailed { status });
         }
 
@@ -557,7 +579,11 @@ impl Registry {
         info!(
             "✅ Application '{}' {} au Hub",
             self.config.app_slug,
-            if is_new { "enregistrée" } else { "reconnectée" }
+            if is_new {
+                "enregistrée"
+            } else {
+                "reconnectée"
+            }
         );
         Ok(stored.credentials())
     }
@@ -577,12 +603,12 @@ impl Registry {
             Value::String(cfg.app_description.clone()),
         );
         payload.insert("api_port".to_string(), serde_json::json!(cfg.api_port));
-        payload.insert("frontend_port".to_string(), serde_json::json!(cfg.frontend_port));
-        payload.insert("is_shared".to_string(), serde_json::json!(cfg.is_shared));
         payload.insert(
-            "version".to_string(),
-            Value::String(cfg.app_version()),
+            "frontend_port".to_string(),
+            serde_json::json!(cfg.frontend_port),
         );
+        payload.insert("is_shared".to_string(), serde_json::json!(cfg.is_shared));
+        payload.insert("version".to_string(), Value::String(cfg.app_version()));
         // IP de l'app (APP_HOST sinon HUB_HOST sinon IP détectée) — le Hub
         // construit les URLs dynamiques à partir de custom_host.
         payload.insert("custom_host".to_string(), Value::String(cfg.app_host()));
@@ -620,7 +646,10 @@ impl Registry {
         );
 
         let response = request.send().await.map_err(|err| {
-            error!("❌ Erreur regenerate-secret via {}: {err}", self.config.hub_api_internal_url());
+            error!(
+                "❌ Erreur regenerate-secret via {}: {err}",
+                self.config.hub_api_internal_url()
+            );
             RegistryError::HubUnreachable(err.to_string())
         })?;
         let status = response.status().as_u16();
@@ -714,7 +743,10 @@ impl Registry {
         // Parité : minter un token SA si possible (mode enforced) — un échec
         // silencieux laisse partir le register sans token.
         self.mint_access_token().await;
-        let mut request = self.http.post(&url).json(&serde_json::Value::Object(payload));
+        let mut request = self
+            .http
+            .post(&url)
+            .json(&serde_json::Value::Object(payload));
         if let Some(token) = self.stored_clone().and_then(|s| s.access_token) {
             request = request.header("Authorization", format!("Bearer {token}"));
         }
@@ -844,7 +876,10 @@ impl Registry {
                 return None;
             }
         };
-        let token = data.get("access_token").and_then(|v| v.as_str())?.to_string();
+        let token = data
+            .get("access_token")
+            .and_then(|v| v.as_str())?
+            .to_string();
         let expires_at = parse_expires_at(&data, now);
         if let Some(current) = self.lock_state().as_mut() {
             current.access_token = Some(token.clone());
@@ -870,7 +905,10 @@ impl Registry {
             .mint_access_token()
             .await
             .ok_or(RegistryError::NotRegistered)?;
-        let url = format!("{}/api/apps/dependencies", self.config.hub_api_internal_url());
+        let url = format!(
+            "{}/api/apps/dependencies",
+            self.config.hub_api_internal_url()
+        );
         let response = self
             .http
             .post(&url)
@@ -906,9 +944,7 @@ impl Registry {
                     return;
                 }
                 Err(err) => {
-                    warn!(
-                        "⏳ Register échoué ({err}) — nouvelle tentative dans {backoff_secs}s"
-                    );
+                    warn!("⏳ Register échoué ({err}) — nouvelle tentative dans {backoff_secs}s");
                 }
             }
             tokio::select! {
@@ -958,7 +994,10 @@ pub fn select_storage_dir(primary: PathBuf) -> PathBuf {
             Err(_) => {}
         }
     }
-    warn!("⚠️ {} inaccessible en écriture, fallback vers /tmp", primary.display());
+    warn!(
+        "⚠️ {} inaccessible en écriture, fallback vers /tmp",
+        primary.display()
+    );
     PathBuf::from("/tmp")
 }
 

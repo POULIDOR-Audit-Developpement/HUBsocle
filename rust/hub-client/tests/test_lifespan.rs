@@ -74,9 +74,12 @@ async fn test_lifespan_returns_immediately_and_serves_health_hub_down() {
     // la boucle de register backoff tournerait indéfiniment) — retour en
     // moins de 5 s avec les JoinHandles de fond.
     let started = std::time::Instant::now();
-    let handles = tokio::time::timeout(Duration::from_secs(5), run_lifespan(state.clone(), shutdown_rx))
-        .await
-        .expect("run_lifespan doit retourner immédiatement (register en tâche de fond)");
+    let handles = tokio::time::timeout(
+        Duration::from_secs(5),
+        run_lifespan(state.clone(), shutdown_rx),
+    )
+    .await
+    .expect("run_lifespan doit retourner immédiatement (register en tâche de fond)");
     assert!(
         started.elapsed() < Duration::from_secs(5),
         "retour du lifespan : {:?}",

@@ -63,7 +63,10 @@ impl AppState {
         let pool = if resolves(&cfg.postgres_host, cfg.postgres_port) {
             match database::connect(&cfg).await {
                 Ok(pool) => {
-                    info!("✅ Connexion PostgreSQL vérifiée ({}:{})", cfg.postgres_host, cfg.postgres_port);
+                    info!(
+                        "✅ Connexion PostgreSQL vérifiée ({}:{})",
+                        cfg.postgres_host, cfg.postgres_port
+                    );
                     pool
                 }
                 Err(err) => {

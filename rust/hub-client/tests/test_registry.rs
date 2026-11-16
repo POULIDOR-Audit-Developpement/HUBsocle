@@ -18,7 +18,7 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
 use wiremock::matchers::{method, path};
-use wiremock::{Mock, MockServer, Respond, Request, ResponseTemplate};
+use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
 use hub_client::config::Config;
 use hub_client::registry::{Clock, MockClock, Registry, RegistryError};
@@ -132,7 +132,9 @@ fn write_credentials_file(storage: &Path, content: &str) -> PathBuf {
 }
 
 fn iso_now_plus(mock: &MockClock, minutes: i64) -> String {
-    (mock.now_utc() + chrono::Duration::minutes(minutes)).format("%Y-%m-%dT%H:%M:%SZ").to_string()
+    (mock.now_utc() + chrono::Duration::minutes(minutes))
+        .format("%Y-%m-%dT%H:%M:%SZ")
+        .to_string()
 }
 
 fn fixed_epoch() -> DateTime<Utc> {
@@ -227,12 +229,14 @@ async fn test_register_payload_with_https_port() {
     mount_register(&server, register_ok_template("cid", "sec", true)).await;
 
     let dir = tempfile::tempdir().expect("tempdir");
-    let cfg = test_config(&server.uri(), &[("HTTPS_ENABLED", "true"), ("FRONTEND_HTTPS_PORT", "4251")]);
+    let cfg = test_config(
+        &server.uri(),
+        &[("HTTPS_ENABLED", "true"), ("FRONTEND_HTTPS_PORT", "4251")],
+    );
     let registry = registry_for(cfg, dir.path());
     registry.register().await.expect("register ok");
 
-    let body: Value =
-        serde_json::from_slice(&received(&server).await[0].body).expect("body json");
+    let body: Value = serde_json::from_slice(&received(&server).await[0].body).expect("body json");
     let keys: Vec<&String> = body.as_object().expect("objet").keys().collect();
     assert_eq!(keys.len(), 9, "champ frontend_https_port ajouté en dernier");
     assert_eq!(keys.last().unwrap().as_str(), "frontend_https_port");
@@ -266,7 +270,10 @@ async fn test_register_409_trusted_reregister_recovers() {
     assert_eq!(creds.client_secret, "sec-healed");
 
     let content = fs::read_to_string(dir.path().join(".hub_credentials")).expect("lire");
-    assert_eq!(content, format!("cid-healed\nsec-healed\n{}", cfg.app_version()));
+    assert_eq!(
+        content,
+        format!("cid-healed\nsec-healed\n{}", cfg.app_version())
+    );
 
     assert_eq!(
         received_at(&server, "/api/apps/register").await.len(),
@@ -274,7 +281,9 @@ async fn test_register_409_trusted_reregister_recovers() {
         "register initial (409) + re-register trusted"
     );
     assert_eq!(
-        received_at(&server, "/api/apps/me/regenerate-secret").await.len(),
+        received_at(&server, "/api/apps/me/regenerate-secret")
+            .await
+            .len(),
         0,
         "regenerate-secret non appelé quand le trusted réussit"
     );
@@ -316,7 +325,9 @@ async fn test_register_409_trusted_without_secret_falls_back_to_regenerate() {
 
     assert_eq!(received_at(&server, "/api/apps/register").await.len(), 2);
     assert_eq!(
-        received_at(&server, "/api/apps/me/regenerate-secret").await.len(),
+        received_at(&server, "/api/apps/me/regenerate-secret")
+            .await
+            .len(),
         1,
         "fallback legacy après trusted sans rotation de secret"
     );
@@ -358,7 +369,9 @@ async fn test_register_200_without_secret_falls_back() {
         "register initial + re-register trusted avant le fallback"
     );
     assert_eq!(
-        received_at(&server, "/api/apps/me/regenerate-secret").await.len(),
+        received_at(&server, "/api/apps/me/regenerate-secret")
+            .await
+            .len(),
         1
     );
 }
@@ -435,7 +448,10 @@ async fn test_restart_same_version_reuses_credentials() {
     assert!(
         requests.is_empty(),
         "AUCUN POST register quand la version est inchangée (reçu {:?})",
-        requests.iter().map(|r| r.url.path().to_string()).collect::<Vec<_>>()
+        requests
+            .iter()
+            .map(|r| r.url.path().to_string())
+            .collect::<Vec<_>>()
     );
 }
 
@@ -518,10 +534,7 @@ async fn test_register_hub_down_app_stays_up() {
     );
 
     // register() direct : 500 → Err (l'app reste up, pas de panic)
-    let err = registry
-        .register()
-        .await
-        .expect_err("500 → RegistryError");
+    let err = registry.register().await.expect_err("500 → RegistryError");
     assert!(
         matches!(err, RegistryError::RegisterFailed { status: 500 }),
         "erreur register : {err:?}"
@@ -543,7 +556,10 @@ async fn test_register_hub_down_app_stays_up() {
             break;
         }
     }
-    assert!(attempts >= 2, "la boucle re-planifie après échec ({attempts} tentatives)");
+    assert!(
+        attempts >= 2,
+        "la boucle re-planifie après échec ({attempts} tentatives)"
+    );
 
     // Backoff 1/2/4 s (horloge virtuelle — aucun sleep réel).
     let sleeps = clock.recorded_sleeps();
@@ -558,8 +574,14 @@ async fn test_register_hub_down_app_stays_up() {
 
     tx.send(true).expect("envoyer shutdown");
     let joined = tokio::time::timeout(Duration::from_secs(2), handle).await;
-    assert!(joined.is_ok(), "la boucle s'arrête au shutdown (aucun blocage)");
-    assert!(joined.unwrap().is_ok(), "aucun panic dans la boucle register");
+    assert!(
+        joined.is_ok(),
+        "la boucle s'arrête au shutdown (aucun blocage)"
+    );
+    assert!(
+        joined.unwrap().is_ok(),
+        "aucun panic dans la boucle register"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -586,10 +608,7 @@ async fn test_push_depends_payload() {
     let dir = tempfile::tempdir().expect("tempdir");
     let cfg = test_config(&server.uri(), &[]);
     // App déjà enregistrée (credentials en cache, version courante).
-    write_credentials_file(
-        dir.path(),
-        &format!("cid\nsec\n{}", cfg.app_version()),
-    );
+    write_credentials_file(dir.path(), &format!("cid\nsec\n{}", cfg.app_version()));
     let registry = registry_for(cfg, dir.path());
     registry.register().await.expect("cache-hit register");
 

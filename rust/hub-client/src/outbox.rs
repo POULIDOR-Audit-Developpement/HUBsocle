@@ -27,8 +27,8 @@
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-use axum::http::{HeaderMap, HeaderName, HeaderValue};
 use async_trait::async_trait;
+use axum::http::{HeaderMap, HeaderName, HeaderValue};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use serde_json::{json, Value};
 use sqlx::postgres::PgPool;
@@ -218,19 +218,18 @@ impl OutboxService {
                 return 0;
             }
         };
-        let messages: Vec<OutboxRow> =
-            match sqlx::query_as::<_, OutboxRow>(CLAIM_PENDING_SQL)
-                .bind(now)
-                .bind(BATCH_SIZE)
-                .fetch_all(&mut *tx)
-                .await
-            {
-                Ok(rows) => rows,
-                Err(err) => {
-                    error!("❌ Outbox worker: claim impossible: {err}");
-                    return 0;
-                }
-            };
+        let messages: Vec<OutboxRow> = match sqlx::query_as::<_, OutboxRow>(CLAIM_PENDING_SQL)
+            .bind(now)
+            .bind(BATCH_SIZE)
+            .fetch_all(&mut *tx)
+            .await
+        {
+            Ok(rows) => rows,
+            Err(err) => {
+                error!("❌ Outbox worker: claim impossible: {err}");
+                return 0;
+            }
+        };
         if messages.is_empty() {
             return 0;
         }
@@ -267,7 +266,10 @@ impl OutboxService {
                 .execute(&mut *tx)
                 .await
                 {
-                    error!("❌ Outbox #{}: finalisation delivered impossible: {err}", msg.id);
+                    error!(
+                        "❌ Outbox #{}: finalisation delivered impossible: {err}",
+                        msg.id
+                    );
                     continue;
                 }
             } else {
@@ -289,7 +291,10 @@ impl OutboxService {
                     .execute(&mut *tx)
                     .await
                     {
-                        error!("❌ Outbox #{}: finalisation failed impossible: {err}", msg.id);
+                        error!(
+                            "❌ Outbox #{}: finalisation failed impossible: {err}",
+                            msg.id
+                        );
                         continue;
                     }
                 } else {
@@ -310,7 +315,10 @@ impl OutboxService {
                     .execute(&mut *tx)
                     .await
                     {
-                        error!("❌ Outbox #{}: finalisation retry impossible: {err}", msg.id);
+                        error!(
+                            "❌ Outbox #{}: finalisation retry impossible: {err}",
+                            msg.id
+                        );
                         continue;
                     }
                 }
@@ -345,7 +353,10 @@ impl OutboxService {
         }
 
         // Auth régénérée à la livraison (le token stocké serait expiré).
-        if msg.auth_context.as_ref().and_then(|ctx| ctx.get("type").and_then(Value::as_str))
+        if msg
+            .auth_context
+            .as_ref()
+            .and_then(|ctx| ctx.get("type").and_then(Value::as_str))
             == Some("m2m")
         {
             let slug = msg
@@ -363,8 +374,14 @@ impl OutboxService {
         }
 
         let Ok(verb) = reqwest::Method::from_bytes(msg.method.as_bytes()) else {
-            warn!("⚠️ Outbox #{}: méthode HTTP invalide: {}", msg.id, msg.method);
-            return (false, Some(format!("méthode HTTP invalide : {}", msg.method)));
+            warn!(
+                "⚠️ Outbox #{}: méthode HTTP invalide: {}",
+                msg.id, msg.method
+            );
+            return (
+                false,
+                Some(format!("méthode HTTP invalide : {}", msg.method)),
+            );
         };
 
         let mut request = self
@@ -385,8 +402,19 @@ impl OutboxService {
                     return (true, None);
                 }
                 let text = response.text().await.unwrap_or_default();
-                warn!("⚠️ Outbox #{} HTTP {} -> {}", msg.id, status, msg.target_slug.as_deref().unwrap_or("unknown"));
-                (false, Some(format!("HTTP {status}: {}", crate::m2m::truncate(&text, 200))))
+                warn!(
+                    "⚠️ Outbox #{} HTTP {} -> {}",
+                    msg.id,
+                    status,
+                    msg.target_slug.as_deref().unwrap_or("unknown")
+                );
+                (
+                    false,
+                    Some(format!(
+                        "HTTP {status}: {}",
+                        crate::m2m::truncate(&text, 200)
+                    )),
+                )
             }
             Err(err) => {
                 warn!(
@@ -407,17 +435,16 @@ impl OutboxService {
     /// mais CHAQUE échec est journalisé `warn` : des zéros silencieux ne
     /// doivent pas masquer une panne DB sur un endpoint d'observabilité.
     pub async fn stats(&self) -> Value {
-        let total: i64 =
-            match sqlx::query_scalar("SELECT COUNT(*) FROM outbox")
-                .fetch_one(&self.pool)
-                .await
-            {
-                Ok(total) => total,
-                Err(err) => {
-                    warn!("⚠️ Outbox stats: total impossible: {err}");
-                    0
-                }
-            };
+        let total: i64 = match sqlx::query_scalar("SELECT COUNT(*) FROM outbox")
+            .fetch_one(&self.pool)
+            .await
+        {
+            Ok(total) => total,
+            Err(err) => {
+                warn!("⚠️ Outbox stats: total impossible: {err}");
+                0
+            }
+        };
         let counts: std::collections::HashMap<String, i64> =
             match sqlx::query_as("SELECT status, COUNT(*) FROM outbox GROUP BY status")
                 .fetch_all(&self.pool)
@@ -430,19 +457,18 @@ impl OutboxService {
                 }
             };
         let count = |status: &str| counts.get(status).copied().unwrap_or(0);
-        let last: Option<DateTime<Utc>> =
-            match sqlx::query_scalar(
-                "SELECT created_at FROM outbox ORDER BY created_at DESC LIMIT 1",
-            )
-            .fetch_optional(&self.pool)
-            .await
-            {
-                Ok(last) => last,
-                Err(err) => {
-                    warn!("⚠️ Outbox stats: last_message_at impossible: {err}");
-                    None
-                }
-            };
+        let last: Option<DateTime<Utc>> = match sqlx::query_scalar(
+            "SELECT created_at FROM outbox ORDER BY created_at DESC LIMIT 1",
+        )
+        .fetch_optional(&self.pool)
+        .await
+        {
+            Ok(last) => last,
+            Err(err) => {
+                warn!("⚠️ Outbox stats: last_message_at impossible: {err}");
+                None
+            }
+        };
         json!({
             "total": total,
             "pending": count("pending"),

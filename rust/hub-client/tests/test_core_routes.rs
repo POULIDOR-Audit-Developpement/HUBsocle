@@ -184,9 +184,7 @@ fn get_req(uri: &str, token: Option<&str>) -> Request<Body> {
 }
 
 fn post_req(uri: &str, token: Option<&str>) -> Request<Body> {
-    let mut builder = Request::builder()
-        .method("POST")
-        .uri(uri);
+    let mut builder = Request::builder().method("POST").uri(uri);
     if let Some(token) = token {
         builder = builder.header(AUTHORIZATION, format!("Bearer {token}"));
     }
@@ -294,7 +292,10 @@ async fn test_health_shape_exact() {
     );
     assert_eq!(body["status"], "healthy");
     assert_eq!(body["app"], "mon-app");
-    assert_eq!(body["socle_version"], "2.36.1", "socle_version = APP_SOCLE_TARGET");
+    assert_eq!(
+        body["socle_version"], "2.36.1",
+        "socle_version = APP_SOCLE_TARGET"
+    );
     assert_eq!(body["hub_connected"], false, "non enregistrée au boot test");
     assert!(body["version"].is_string());
     assert!(body["timestamp"].is_string(), "timestamp via HubClock");
@@ -313,14 +314,25 @@ async fn test_health_detailed_hub_block() {
     assert_eq!(status, StatusCode::OK);
     // status dégradé : app non enregistrée (parité "healthy" if registered).
     assert_eq!(body["status"], "degraded");
-    assert_eq!(body["app"], json!({"slug": "mon-app", "name": "Mon Application", "version": body["app"]["version"]}));
+    assert_eq!(
+        body["app"],
+        json!({"slug": "mon-app", "name": "Mon Application", "version": body["app"]["version"]})
+    );
     // Bloc hub (parité routes/core.py:97-102) ; api_url = HUB_HOST:HUB_API_PORT.
-    let hub_port = server.uri().rsplit_once(':').map(|(_, p)| p.to_string()).expect("port wiremock");
+    let hub_port = server
+        .uri()
+        .rsplit_once(':')
+        .map(|(_, p)| p.to_string())
+        .expect("port wiremock");
     let hub = &body["hub"];
     assert!(hub.is_object());
     assert_eq!(hub["connected"], false);
     assert!(hub["can_authenticate"].is_boolean());
-    assert_eq!(hub["m2m_token_available"], Value::Null, "IS_SHARED=false → null (parité)");
+    assert_eq!(
+        hub["m2m_token_available"],
+        Value::Null,
+        "IS_SHARED=false → null (parité)"
+    );
     assert_eq!(hub["api_url"], format!("http://10.0.0.1:{hub_port}"));
     // Bloc services.
     let services = &body["services"];
@@ -343,15 +355,28 @@ async fn test_config_shape() {
     let (status, body) = serve(router, get_req("/api/config", None)).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(
-        body.as_object().expect("config objet").keys().collect::<Vec<_>>(),
-        vec!["app_slug", "app_name", "hub_frontend_url", "hub_api_url", "api_url"]
+        body.as_object()
+            .expect("config objet")
+            .keys()
+            .collect::<Vec<_>>(),
+        vec![
+            "app_slug",
+            "app_name",
+            "hub_frontend_url",
+            "hub_api_url",
+            "api_url"
+        ]
     );
     assert_eq!(body["app_slug"], "mon-app");
     assert_eq!(body["app_name"], "Mon Application");
     // hub_frontend_url = frontend du HUB (HUB_FRONTEND_PORT défaut 80), pas
     // le FRONTEND_PORT de l'app (parité Settings.hub_frontend_url).
     assert_eq!(body["hub_frontend_url"], "http://10.0.0.1:80");
-    let hub_port = server.uri().rsplit_once(':').map(|(_, p)| p.to_string()).expect("port wiremock");
+    let hub_port = server
+        .uri()
+        .rsplit_once(':')
+        .map(|(_, p)| p.to_string())
+        .expect("port wiremock");
     assert_eq!(body["hub_api_url"], format!("http://10.0.0.1:{hub_port}"));
     assert_eq!(body["api_url"], "http://10.0.0.42:9045");
 }
@@ -366,7 +391,10 @@ async fn test_version_shape() {
     assert_eq!(status, StatusCode::OK);
     // Parité routes/core.py:153-160 (4 champs).
     assert_eq!(
-        body.as_object().expect("version objet").keys().collect::<Vec<_>>(),
+        body.as_object()
+            .expect("version objet")
+            .keys()
+            .collect::<Vec<_>>(),
         vec!["version", "socle_version", "app", "name"]
     );
     assert_eq!(body["socle_version"], "2.36.1");
@@ -432,7 +460,10 @@ async fn test_role_endpoints_and_shapes() {
     // Rôles hiérarchiques : viewer passe viewer-only (200) mais PAS admin-only.
     let (status, body) = serve(router.clone(), get_req("/api/viewer-only", Some(&viewer))).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(body, json!({"message": "Accès viewer accordé", "user": "alice", "role": "viewer"}));
+    assert_eq!(
+        body,
+        json!({"message": "Accès viewer accordé", "user": "alice", "role": "viewer"})
+    );
     let (status, body) = serve(router.clone(), get_req("/api/admin-only", Some(&viewer))).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
     assert_eq!(body, json!({"detail": "Insufficient permissions"}));
@@ -455,7 +486,10 @@ async fn test_role_endpoints_and_shapes() {
     // service → 200.
     let (status, body) = serve(router.clone(), get_req("/api/service-only", Some(&admin))).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
-    assert_eq!(body, json!({"detail": "Accès réservé aux service accounts"}));
+    assert_eq!(
+        body,
+        json!({"detail": "Accès réservé aux service accounts"})
+    );
     let service = token(&key, "service", "service");
     let (status, body) = serve(router, get_req("/api/service-only", Some(&service))).await;
     assert_eq!(status, StatusCode::OK);
@@ -492,8 +526,18 @@ async fn test_outbox_admin_routes_and_migrations() {
     let (status, body) = serve(router.clone(), get_req("/api/outbox/stats", Some(&admin))).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(
-        body.as_object().expect("stats objet").keys().collect::<Vec<_>>(),
-        vec!["total", "pending", "in_progress", "delivered", "failed", "last_message_at"]
+        body.as_object()
+            .expect("stats objet")
+            .keys()
+            .collect::<Vec<_>>(),
+        vec![
+            "total",
+            "pending",
+            "in_progress",
+            "delivered",
+            "failed",
+            "last_message_at"
+        ]
     );
     assert_eq!(body["total"], 0);
 
@@ -503,15 +547,28 @@ async fn test_outbox_admin_routes_and_migrations() {
     assert_eq!(body, json!({"detail": "Insufficient permissions"}));
 
     // retry sur un id absent → 404 parité (detail exact).
-    let (status, body) =
-        serve(router.clone(), post_req("/api/outbox/4242/retry", Some(&admin))).await;
+    let (status, body) = serve(
+        router.clone(),
+        post_req("/api/outbox/4242/retry", Some(&admin)),
+    )
+    .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
-    assert_eq!(body, json!({"detail": "Message #4242 introuvable ou pas en échec"}));
+    assert_eq!(
+        body,
+        json!({"detail": "Message #4242 introuvable ou pas en échec"})
+    );
 
     // cleanup → shape parité.
-    let (status, body) = serve(router.clone(), post_req("/api/outbox/cleanup", Some(&admin))).await;
+    let (status, body) = serve(
+        router.clone(),
+        post_req("/api/outbox/cleanup", Some(&admin)),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(body, json!({"success": true, "message": "Nettoyage effectué"}));
+    assert_eq!(
+        body,
+        json!({"success": true, "message": "Nettoyage effectué"})
+    );
 
     // Cycle complet : dead letter → retry route → pending.
     let id = {
@@ -527,12 +584,22 @@ async fn test_outbox_admin_routes_and_migrations() {
         )
         .await
     };
-    assert_eq!(state.outbox.process_batch_once().await, 1, "dead letter posée");
-    let (status, body) =
-        serve(router.clone(), post_req(&format!("/api/outbox/{id}/retry"), Some(&admin))).await;
+    assert_eq!(
+        state.outbox.process_batch_once().await,
+        1,
+        "dead letter posée"
+    );
+    let (status, body) = serve(
+        router.clone(),
+        post_req(&format!("/api/outbox/{id}/retry"), Some(&admin)),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["success"], true);
-    assert_eq!(body["message"], format!("Message #{id} remis en file d'attente"));
+    assert_eq!(
+        body["message"],
+        format!("Message #{id} remis en file d'attente")
+    );
 
     // /api/migrations : liste 090+ triée (parité routes/core.py:240-264).
     let (status, body) = serve(router.clone(), get_req("/api/migrations", Some(&admin))).await;
@@ -605,7 +672,10 @@ async fn test_cors_and_catch_panic_layers() {
         .get("access-control-allow-origin")
         .and_then(|v| v.to_str().ok())
         .unwrap_or_default();
-    assert_eq!(allow_origin, "http://localhost:4250", "origine FRONTEND_PORT autorisée");
+    assert_eq!(
+        allow_origin, "http://localhost:4250",
+        "origine FRONTEND_PORT autorisée"
+    );
 
     // Origin non autorisée → pas d'Allow-Origin échoé.
     let preflight = Request::builder()
@@ -617,7 +687,10 @@ async fn test_cors_and_catch_panic_layers() {
         .expect("preflight evil");
     let response = router.clone().oneshot(preflight).await.expect("réponse");
     assert!(
-        response.headers().get("access-control-allow-origin").is_none(),
+        response
+            .headers()
+            .get("access-control-allow-origin")
+            .is_none(),
         "origine inconnue rejetée"
     );
 

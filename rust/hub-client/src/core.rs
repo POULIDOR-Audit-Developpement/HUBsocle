@@ -163,8 +163,7 @@ async fn health_detailed(State(state): State<Arc<AppState>>) -> Json<Value> {
             .map(|s| json!({"slug": s.slug, "status": s.status, "is_healthy": s.is_healthy}))
             .collect();
         if discovered_count == 0 {
-            discovered_count =
-                state.discovered_services_count.load(Ordering::Relaxed) as usize;
+            discovered_count = state.discovered_services_count.load(Ordering::Relaxed) as usize;
         }
     }
     let services_cache_age = state
@@ -205,10 +204,7 @@ async fn health_jwks(State(state): State<Arc<AppState>>) -> Json<Value> {
     Json(state.auth.jwks_cache_status())
 }
 
-async fn health_jwks_refresh(
-    State(state): State<Arc<AppState>>,
-    _guard: RoleGuard,
-) -> Json<Value> {
+async fn health_jwks_refresh(State(state): State<Arc<AppState>>, _guard: RoleGuard) -> Json<Value> {
     Json(state.auth.refresh_jwks_cache().await)
 }
 
@@ -266,11 +262,7 @@ async fn me(State(state): State<Arc<AppState>>, user: HubUser) -> Json<Value> {
 
 /// Shape commune des endpoints rôles (viewer/user/manager/admin) :
 /// `{"message", "user", "role"}`.
-async fn role_endpoint(
-    state: &AppState,
-    guard: &RoleGuard,
-    message: &str,
-) -> Json<Value> {
+async fn role_endpoint(state: &AppState, guard: &RoleGuard, message: &str) -> Json<Value> {
     let user = guard.payload();
     Json(json!({
         "message": message,
@@ -317,10 +309,7 @@ struct DiscoverQuery {
     force_refresh: Option<bool>,
 }
 
-async fn m2m_status(
-    State(state): State<Arc<AppState>>,
-    _guard: RoleGuard,
-) -> Json<Value> {
+async fn m2m_status(State(state): State<Arc<AppState>>, _guard: RoleGuard) -> Json<Value> {
     // Parité hub_client.is_registered : l'état de register effectif
     // (credentials présentes).
     let registered = state.registry.credentials().is_some();
@@ -522,10 +511,7 @@ struct MigrationRow {
     applied_at: chrono::NaiveDateTime,
 }
 
-async fn migrations(
-    State(state): State<Arc<AppState>>,
-    _guard: RoleGuard,
-) -> Response {
+async fn migrations(State(state): State<Arc<AppState>>, _guard: RoleGuard) -> Response {
     match sqlx::query_as::<_, MigrationRow>(
         "SELECT version, filename, applied_at FROM schema_migrations ORDER BY version",
     )
