@@ -13,15 +13,6 @@ Matrice de compatibilité (socle Python ↔ hub-client Rust) :
 ## [0.1.0] - 2026-11-15
 
 ### Fixed
-- **Dialecte items = app générée (fix « s.map is not a function »)** :
-  `app-skeleton` réaligné sur le template INITIALISE v2 (BACKEND_ROUTES_ITEMS /
-  BACKEND_MIGRATION) — table `app_items` (id uuid4, name, owner, created_at),
-  require_role(USER) sur 4 handlers, liste = tableau nu cloisonné owner
-  (created_at DESC), 422 « Nom trop long : n caractères (maximum m) » +
-  string_too_short sur name vide, messages byte-exact (« Item introuvable »,
-  « Action réservée au propriétaire », « Item supprimé »), PAS de PUT ; le
-  frontend généré (App.jsx : items.map, POST {name}, DELETE {id}) consomme
-  exactement ce contrat.
 - `init_logging` : whitelist des niveaux valides (`error|warn|info|debug|trace|off`,
   casse-insensible) avant construction du `EnvFilter` — un niveau invalide
   (ex. `LOG_LEVEL=INF0`) retombe sur `INFO` au lieu de produire un filtre
@@ -29,16 +20,25 @@ Matrice de compatibilité (socle Python ↔ hub-client Rust) :
 
 ### Added
 - Workspace Cargo `HUBsocle/rust/` (membres `hub-client` + `app-skeleton`).
-- `app-skeleton` : squelette d'app fine (miroir canari `canary-socle`) —
-  CRUD `/api/items` démo sur table `items` (miroir `models_core.Item`) :
-  list paginé (`page>=1`, `per_page` 1..=100, défaut 20) avec visibilité
-  anon=publics / auth=publics+siens / admin=tout, POST 201 gated
-  `require_role(USER)` avec garde `ITEMS_MAX_NAME_LENGTH` (Config, défaut
-  120) → 422, GET `{id}` 404 propre, PUT/DELETE owner|admin (DELETE → 200
-  `{message}` puis 404) ; `main.rs` usage piné ruling G4 (register en fond,
-  serve immédiat, SIGTERM → `send(true)` + `stop_lifespan`, workers
-  `APP_WORKERS`) ; 7 tests miroir canari (`test_items.rs`, dont le
-  2-sessions sur deux Pools indépendants).
+- `app-skeleton` : squelette d'app fine — miroir EXACT de la dialecte de
+  l'app générée par INITIALISE v2 (template BACKEND_ROUTES_ITEMS /
+  BACKEND_MIGRATION / App.jsx ; frontend généré : `items.map`, POST
+  `{name}`, DELETE `{id}`) : CRUD `/api/items` sur table `app_items`
+  (id VARCHAR(36) uuid4, `name`, owner, created_at), 4 endpoints
+  owner-cloisonnés (POST / GET liste / GET {id} / DELETE),
+  `require_role(USER)` partout — 401 « Token d'authentification requis »,
+  403 « Rôle insuffisant. Requis: user, Actuel: <rôle> » — liste =
+  tableau nu `WHERE owner = sub ORDER BY created_at DESC`, garde
+  `ITEMS_MAX_NAME_LENGTH` (Config, défaut 120) → 422 « Nom trop long :
+  n caractères (maximum m) » + string_too_short sur `name` vide,
+  messages byte-exact (« Item introuvable », « Action réservée au
+  propriétaire », « Item supprimé »), commit explicite avant réponse
+  (test 2-sessions sur deux Pools indépendants), PAS de PUT ; `main.rs`
+  usage piné ruling G4 (register en fond, serve immédiat, SIGTERM →
+  `send(true)` + `stop_lifespan`, workers `APP_WORKERS`) ; tests miroir
+  canari (`test_items.rs`) + suite de contrat backend-agnostique
+  (`HUBsocle/tests/contract`, exécutable sur les deux canaris) — non
+  embarqués dans l'app générée.
 - `hub-client::config` : parité stricte avec `hub_socle.config` — mêmes variables
   d'environnement, mêmes valeurs par défaut, mêmes validators (chaîne vide → `None`,
   ports Hub vides → défauts) ; `app_version()` (chaîne `/app/VERSION` → `./VERSION` →
