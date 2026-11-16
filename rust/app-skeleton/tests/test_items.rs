@@ -368,10 +368,11 @@ async fn test_create_item_via_api_201() {
     assert!(body["created_at"].is_string());
     assert!(body["updated_at"].is_string());
 
-    // Visible en liste du même owner (publics + siens).
+    // Visible en liste du même owner (publics + siens) — shape
+    // PaginatedResponse (miroir hub_socle.routes.items, ruling fix round 1).
     let (status, list) = serve(router, request("GET", "/api/items", Some(&token), None)).await;
     assert_eq!(status, StatusCode::OK);
-    let items = list.as_array().expect("liste d'items");
+    let items = list["items"].as_array().expect("liste d'items");
     assert!(
         items.iter().any(|i| i["title"] == "Via API"),
         "item créé visible en liste : {list}"
@@ -431,7 +432,7 @@ async fn test_list_items_filtered_by_owner() {
         request("GET", "/api/items", Some(&alice), None),
     )
     .await;
-    let titles: Vec<&str> = list
+    let titles: Vec<&str> = list["items"]
         .as_array()
         .expect("liste")
         .iter()
@@ -446,7 +447,7 @@ async fn test_list_items_filtered_by_owner() {
 
     // Anonyme : publics uniquement.
     let (_, list) = serve(router.clone(), request("GET", "/api/items", None, None)).await;
-    let titles: Vec<&str> = list
+    let titles: Vec<&str> = list["items"]
         .as_array()
         .expect("liste")
         .iter()
@@ -457,7 +458,7 @@ async fn test_list_items_filtered_by_owner() {
     // Admin : tout.
     let admin = token_for(&key, "boss", "admin");
     let (_, list) = serve(router, request("GET", "/api/items", Some(&admin), None)).await;
-    let titles: Vec<&str> = list
+    let titles: Vec<&str> = list["items"]
         .as_array()
         .expect("liste")
         .iter()
@@ -471,6 +472,195 @@ async fn test_list_items_filtered_by_owner() {
         titles.contains(&"bob privé"),
         "admin voit tout : {titles:?}"
     );
+
+    state.pool.close().await;
+    db.teardown().await;
+}
+
+// ---------------------------------------------------------------------------
+// Fix round 1 I-3 — shape PaginatedResponse (miroir hub_socle.routes.items)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn test_list_shape_paginated_response() {
+    let Some(db) = setup_test_db().await else {
+        return;
+    };
+    let server = MockServer::start().await;
+    let key = generate_key();
+    let pool = db.fresh_pool().await;
+    apply_app_migrations(&pool).await;
+    let state = state_with_jwks(&server, pool, &key, test_config(&server)).await;
+    let router = skeleton_router(state.clone());
+
+    let alice = token_for(&key, "alice", "user");
+    for n in 1..=3 {
+        let (status, _) = serve(
+            router.clone(),
+            request(
+                "POST",
+                "/api/items",
+                Some(&alice),
+                Some(json!({"title": format!("item {n}"), "is_public": true})),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+    }
+
+    // Shape EXACTE PaginatedResponse (schemas_core.py:96-102) : 5 champs.
+    let (status, body) = serve(
+        router.clone(),
+        request("GET", "/api/items?page=1&per_page=2", None, None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let obj = body.as_object().expect("objet paginé");
+    assert_eq!(
+        obj.keys().collect::<Vec<_>>(),
+        vec!["items", "total", "page", "per_page", "pages"],
+        "shape PaginatedResponse exacte : {obj:?}"
+    );
+    assert_eq!(body["total"], 3);
+    assert_eq!(body["page"], 1);
+    assert_eq!(body["per_page"], 2);
+    // pages = ceil(total/per_page) = (3+2-1)/2 = 2 (parité (total+per_page-1)//per_page).
+    assert_eq!(body["pages"], 2);
+    assert_eq!(body["items"].as_array().unwrap().len(), 2);
+
+    // Dernière page : 1 item restant, total/pages invariants.
+    let (status, body) = serve(
+        router.clone(),
+        request("GET", "/api/items?page=2&per_page=2", None, None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["total"], 3);
+    assert_eq!(body["page"], 2);
+    assert_eq!(body["pages"], 2);
+    assert_eq!(body["items"].as_array().unwrap().len(), 1);
+
+    // Sans paramètres : défauts 1/20 (Query(1, ge=1) / Query(20, ge=1, le=100)).
+    let (status, body) = serve(router, request("GET", "/api/items", None, None)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["page"], 1);
+    assert_eq!(body["per_page"], 20);
+    assert_eq!(body["pages"], 1, "ceil(3/20) = 1");
+
+    state.pool.close().await;
+    db.teardown().await;
+}
+
+// ---------------------------------------------------------------------------
+// Fix round 1 I-2 — Query hors bornes → 422 shape FastAPI (jamais de clamp)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn test_list_query_validation_422() {
+    let Some(db) = setup_test_db().await else {
+        return;
+    };
+    let server = MockServer::start().await;
+    let key = generate_key();
+    let pool = db.fresh_pool().await;
+    apply_app_migrations(&pool).await;
+    let state = state_with_jwks(&server, pool, &key, test_config(&server)).await;
+    let router = skeleton_router(state.clone());
+
+    // page=0 (Query ge=1) : 422, shape pydantic v2 exacte (ground truth
+    // FastAPI : input string brut, ctx inclus, loc ["query", <champ>]).
+    let (status, body) = serve(
+        router.clone(),
+        request("GET", "/api/items?page=0", None, None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(
+        body,
+        json!({"detail": [{
+            "type": "greater_than_equal",
+            "loc": ["query", "page"],
+            "msg": "Input should be greater than or equal to 1",
+            "input": "0",
+            "ctx": {"ge": 1},
+        }]}),
+        "page=0 → 422 FastAPI exact : {body}"
+    );
+
+    // per_page=500 (Query le=100).
+    let (status, body) = serve(
+        router.clone(),
+        request("GET", "/api/items?per_page=500", None, None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(
+        body,
+        json!({"detail": [{
+            "type": "less_than_equal",
+            "loc": ["query", "per_page"],
+            "msg": "Input should be less than or equal to 100",
+            "input": "500",
+            "ctx": {"le": 100},
+        }]}),
+    );
+
+    // per_page=0 (ge=1).
+    let (status, body) = serve(
+        router.clone(),
+        request("GET", "/api/items?per_page=0", None, None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(
+        body["detail"][0],
+        json!({
+            "type": "greater_than_equal",
+            "loc": ["query", "per_page"],
+            "msg": "Input should be greater than or equal to 1",
+            "input": "0",
+            "ctx": {"ge": 1},
+        }),
+    );
+
+    // page non entière : int_parsing (miroir FastAPI, input string, sans ctx).
+    let (status, body) = serve(
+        router.clone(),
+        request("GET", "/api/items?page=abc", None, None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(
+        body["detail"][0],
+        json!({
+            "type": "int_parsing",
+            "loc": ["query", "page"],
+            "msg": "Input should be a valid integer, unable to parse string as an integer",
+            "input": "abc",
+        }),
+    );
+
+    // Erreurs multiples : les DEUX champs (ordre pydantic : page puis per_page).
+    let (status, body) = serve(
+        router.clone(),
+        request("GET", "/api/items?page=0&per_page=500", None, None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    let errors = body["detail"].as_array().expect("detail array");
+    assert_eq!(errors.len(), 2, "erreurs cumulées : {body}");
+    assert_eq!(errors[0]["loc"][1], "page");
+    assert_eq!(errors[1]["loc"][1], "per_page");
+
+    // Valeurs valides en bord : page=1, per_page=1 et per_page=100 → 200.
+    for query in ["page=1", "per_page=1", "per_page=100"] {
+        let (status, _) = serve(
+            router.clone(),
+            request("GET", &format!("/api/items?{query}"), None, None),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{query}");
+    }
 
     state.pool.close().await;
     db.teardown().await;

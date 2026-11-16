@@ -253,30 +253,120 @@ async fn fetch_visible(
 // Handlers
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Deserialize)]
-struct ListQuery {
-    #[serde(default)]
-    page: Option<i64>,
-    #[serde(default)]
-    per_page: Option<i64>,
+// Fix round 1 (I-2) — validation Query shape FastAPI/pydantic v2, jamais de
+// clamp silencieux. Ground truth : FastAPI + pydantic 2.x sur les
+// déclarations socle `Query(1, ge=1)` / `Query(20, ge=1, le=100)` — input =
+// chaîne BRUTE de la query, ctx présent pour les contraintes, loc
+// ["query", <champ>], erreurs cumulées (ordre pydantic : page puis per_page).
+
+/// Erreurs de validation Query cumulées → 422 `{"detail": [...]}`.
+fn query_validation_error(errors: Vec<Value>) -> Response {
+    (
+        StatusCode::UNPROCESSABLE_ENTITY,
+        Json(json!({ "detail": errors })),
+    )
+        .into_response()
+}
+
+/// Parse un paramètre Query entier : erreur int_parsing (shape pydantic) si
+/// non parsable, sinon contraintes ge/le. `None` si absent ou en erreur
+/// (l'erreur est poussée dans `errors`).
+fn validate_query_int(
+    raw: Option<&String>,
+    name: &str,
+    bounds: Option<(i64, i64)>,
+    errors: &mut Vec<Value>,
+) -> Option<i64> {
+    let Some(raw) = raw else {
+        return None;
+    };
+    let parsed = match raw.trim().parse::<i64>() {
+        Ok(value) => value,
+        Err(_) => {
+            errors.push(json!({
+                "type": "int_parsing",
+                "loc": ["query", name],
+                "msg": "Input should be a valid integer, unable to parse string as an integer",
+                "input": raw,
+            }));
+            return None;
+        }
+    };
+    if let Some((ge, le)) = bounds {
+        if parsed < ge {
+            errors.push(json!({
+                "type": "greater_than_equal",
+                "loc": ["query", name],
+                "msg": format!("Input should be greater than or equal to {ge}"),
+                "input": raw,
+                "ctx": { "ge": ge },
+            }));
+            return None;
+        }
+        if parsed > le {
+            errors.push(json!({
+                "type": "less_than_equal",
+                "loc": ["query", name],
+                "msg": format!("Input should be less than or equal to {le}"),
+                "input": raw,
+                "ctx": { "le": le },
+            }));
+            return None;
+        }
+    }
+    Some(parsed)
 }
 
 async fn list_items(
     State(state): State<Arc<AppState>>,
-    Query(query): Query<ListQuery>,
+    Query(params): Query<std::collections::HashMap<String, String>>,
     user: OptionalUser,
 ) -> Response {
-    // Pagination bornée : page >= 1, per_page 1..=100 (défaut 20).
-    let page = query.page.filter(|p| *p >= 1).unwrap_or(1);
-    let per_page = query
-        .per_page
-        .filter(|p| (1..=100).contains(p))
-        .unwrap_or(20);
-    let offset = (page - 1).saturating_mul(per_page);
+    // Parité Query(1, ge=1) / Query(20, ge=1, le=100) : tout écart → 422.
+    let mut errors: Vec<Value> = Vec::new();
+    let page = validate_query_int(params.get("page"), "page", Some((1, i64::MAX)), &mut errors)
+        .unwrap_or(1);
+    let per_page = validate_query_int(
+        params.get("per_page"),
+        "per_page",
+        Some((1, 100)),
+        &mut errors,
+    )
+    .unwrap_or(20);
+    if !errors.is_empty() {
+        return query_validation_error(errors);
+    }
+    match list_page(&state, user.0.as_ref(), page, per_page).await {
+        Ok(body) => body.into_response(),
+        Err(response) => response,
+    }
+}
 
-    let selection = match user.0.as_ref() {
-        Some(user) if is_admin(&state, user) => {
-            sqlx::query_as::<_, Item>(&format!(
+fn list_db_error(err: sqlx::Error) -> Response {
+    error!("❌ Liste items: {err}");
+    detail_response(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        format!("Liste des items impossible : {err}"),
+    )
+}
+
+/// Une page de liste : total (COUNT après filtre visibilité, AVANT
+/// pagination — miroir count_query sur subquery, routes/items.py:57-58) +
+/// items + shape PaginatedResponse (ruling fix round 1, I-3).
+async fn list_page(
+    state: &AppState,
+    user: Option<&TokenPayload>,
+    page: i64,
+    per_page: i64,
+) -> Result<Json<Value>, Response> {
+    let offset = (page - 1).saturating_mul(per_page);
+    let (total, items) = match user {
+        Some(user) if is_admin(state, user) => {
+            let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM items")
+                .fetch_one(&state.pool)
+                .await
+                .map_err(list_db_error)?;
+            let items = sqlx::query_as::<_, Item>(&format!(
                 "SELECT {ITEM_COLUMNS} FROM items \
                  ORDER BY created_at DESC, id DESC LIMIT $1 OFFSET $2"
             ))
@@ -284,9 +374,18 @@ async fn list_items(
             .bind(offset)
             .fetch_all(&state.pool)
             .await
+            .map_err(list_db_error)?;
+            (total, items)
         }
         Some(user) => {
-            sqlx::query_as::<_, Item>(&format!(
+            let total: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM items WHERE is_public = TRUE OR owner = $1",
+            )
+            .bind(&user.sub)
+            .fetch_one(&state.pool)
+            .await
+            .map_err(list_db_error)?;
+            let items = sqlx::query_as::<_, Item>(&format!(
                 "SELECT {ITEM_COLUMNS} FROM items \
                  WHERE is_public = TRUE OR owner = $1 \
                  ORDER BY created_at DESC, id DESC LIMIT $2 OFFSET $3"
@@ -296,9 +395,16 @@ async fn list_items(
             .bind(offset)
             .fetch_all(&state.pool)
             .await
+            .map_err(list_db_error)?;
+            (total, items)
         }
         None => {
-            sqlx::query_as::<_, Item>(&format!(
+            let total: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM items WHERE is_public = TRUE")
+                    .fetch_one(&state.pool)
+                    .await
+                    .map_err(list_db_error)?;
+            let items = sqlx::query_as::<_, Item>(&format!(
                 "SELECT {ITEM_COLUMNS} FROM items WHERE is_public = TRUE \
                  ORDER BY created_at DESC, id DESC LIMIT $1 OFFSET $2"
             ))
@@ -306,18 +412,20 @@ async fn list_items(
             .bind(offset)
             .fetch_all(&state.pool)
             .await
+            .map_err(list_db_error)?;
+            (total, items)
         }
     };
-    match selection {
-        Ok(items) => Json(Value::Array(items.iter().map(item_json).collect())).into_response(),
-        Err(err) => {
-            error!("❌ Liste items: {err}");
-            detail_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("Liste des items impossible : {err}"),
-            )
-        }
-    }
+    // Shape PaginatedResponse (schemas_core.py:96-102) — parité exacte :
+    // pages = (total + per_page - 1) // per_page (total 0 → 0).
+    let pages = (total + per_page - 1) / per_page;
+    Ok(Json(json!({
+        "items": items.iter().map(item_json).collect::<Vec<_>>(),
+        "total": total,
+        "page": page,
+        "per_page": per_page,
+        "pages": pages,
+    })))
 }
 
 #[derive(Debug, Deserialize)]
