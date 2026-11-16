@@ -222,6 +222,12 @@ def test_rust_mode_generates_expected_tree(tmp_path, template_root):
     assert "rust:1-slim-bookworm" in dockerfile
     assert "debian:bookworm-slim" in dockerfile
     assert "EXPOSE 8000" in dockerfile
+    # Fix round 1 C-1/I-1 : WORKDIR /app AVANT l'écriture de VERSION
+    # (sinon RUN echo > /app/VERSION sans dossier = build cassé) et cache
+    # JWKS relatif « storage/hub_jwks_cache.json » résoluble sous /app.
+    workdir_pos = dockerfile.index("WORKDIR /app")
+    version_pos = dockerfile.index('RUN echo "${APP_VERSION}" > VERSION')
+    assert workdir_pos < version_pos, "WORKDIR /app doit précéder l'écriture de VERSION"
 
     # Compose : api construite depuis ./backend, healthcheck /api/health,
     # durcissement inchangé.

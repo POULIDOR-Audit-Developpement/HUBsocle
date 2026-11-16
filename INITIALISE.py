@@ -813,6 +813,12 @@ RUN touch src/main.rs src/lib.rs && cargo build --release
 # ─── Stage 2 : runtime ───
 FROM debian:bookworm-slim
 
+# cwd = /app (fix C-1/I-1) : WORKDIR crée le dossier AVANT tout RUN/COPY —
+# /app/VERSION écrit relatif, et le cache JWKS RELATIF du hub-client
+# (auth.rs : « storage/hub_jwks_cache.json ») résout en /app/storage/
+# (scriptible par appuser) au lieu de /storage (root, non scriptible).
+WORKDIR /app
+
 # curl : healthcheck compose (/api/health). ca-certificates : stock
 # d'autorités pour le TLS sortant vers le Hub (register / M2M / JWKS).
 RUN apt-get update \\
@@ -823,7 +829,7 @@ RUN apt-get update \\
 # /app/VERSION). APP_VERSION vient de docker-compose : le contexte de
 # build est ./backend, le VERSION de l'app vit à la racine.
 ARG APP_VERSION=0.0.0
-RUN echo "${APP_VERSION}" > /app/VERSION
+RUN echo "${APP_VERSION}" > VERSION
 
 # Migrations : crate hub-client (090+ outbox) localisée au runtime via
 # HUB_CLIENT_MIGRATIONS_DIR — CARGO_MANIFEST_DIR est un chemin de BUILD,
