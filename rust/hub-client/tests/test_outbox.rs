@@ -638,3 +638,69 @@ async fn test_worker_start_stop_mechanics() {
 
     db.teardown().await;
 }
+
+// ---------------------------------------------------------------------------
+// I1 — observabilité : échecs DB LOGGÉS (warn) dans stats/retry/cleanup.
+// Panne simulée = pool fermé (toute requête → Err immédiat) ; les warns sont
+// capturés via un dispatcher tracing thread-local (runtime current_thread).
+// ---------------------------------------------------------------------------
+
+#[derive(Clone)]
+struct CaptureWriter(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for CaptureWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn test_admin_queries_log_db_failure() {
+    let Some((db, pool)) = TestDb::with_migrations().await else {
+        return;
+    };
+    pool.close().await; // panne DB simulée : toute requête échoue instantanément
+    let svc = std::sync::Arc::new(service(
+        pool.clone(),
+        StubProvider::with_token("tok"),
+    ));
+
+    let buffer = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+    let writer_buf = buffer.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(move || CaptureWriter(writer_buf.clone()))
+        .with_ansi(false)
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+
+    // stats() : shape inchangée (zéros, mode dégradé) MAIS chaque requête en
+    // échec émet un warn — les zéros silencieux ne masquent plus la panne.
+    let stats = svc.stats().await;
+    assert_eq!(stats["total"], 0, "shape préservée en panne DB");
+    assert_eq!(stats["delivered"], 0);
+    assert_eq!(stats["last_message_at"], Value::Null);
+    assert_eq!(svc.cleanup_old().await, 0, "cleanup : 0 supprimé, pas de panic");
+    assert!(!svc.retry_failed(1).await, "retry : false, pas de panic");
+
+    let text = String::from_utf8_lossy(&buffer.lock().unwrap()).to_string();
+    let stats_warns = text.matches("Outbox stats:").count();
+    assert!(
+        stats_warns >= 3,
+        "les 3 requêtes de stats() en échec doivent chacune émettre un warn \
+         (trouvé {stats_warns}) : {text}"
+    );
+    assert!(
+        text.contains("purge impossible"),
+        "cleanup_old doit logger son échec DB : {text}"
+    );
+    assert!(
+        text.contains("lecture statut impossible"),
+        "retry_failed doit logger son échec DB : {text}"
+    );
+
+    db.teardown().await;
+}

@@ -403,24 +403,46 @@ impl OutboxService {
 
     /// Statistiques de la file — parité `get_stats` : shape exacte
     /// `{total, pending, in_progress, delivered, failed, last_message_at}`.
+    /// Les requêtes sont tolérantes aux pannes (shape zéros, mode dégradé)
+    /// mais CHAQUE échec est journalisé `warn` : des zéros silencieux ne
+    /// doivent pas masquer une panne DB sur un endpoint d'observabilité.
     pub async fn stats(&self) -> Value {
-        let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM outbox")
-            .fetch_one(&self.pool)
-            .await
-            .unwrap_or(0);
+        let total: i64 =
+            match sqlx::query_scalar("SELECT COUNT(*) FROM outbox")
+                .fetch_one(&self.pool)
+                .await
+            {
+                Ok(total) => total,
+                Err(err) => {
+                    warn!("⚠️ Outbox stats: total impossible: {err}");
+                    0
+                }
+            };
         let counts: std::collections::HashMap<String, i64> =
-            sqlx::query_as("SELECT status, COUNT(*) FROM outbox GROUP BY status")
+            match sqlx::query_as("SELECT status, COUNT(*) FROM outbox GROUP BY status")
                 .fetch_all(&self.pool)
                 .await
-                .unwrap_or_default()
-                .into_iter()
-                .collect();
+            {
+                Ok(rows) => rows.into_iter().collect(),
+                Err(err) => {
+                    warn!("⚠️ Outbox stats: comptages par statut impossibles: {err}");
+                    Default::default()
+                }
+            };
         let count = |status: &str| counts.get(status).copied().unwrap_or(0);
         let last: Option<DateTime<Utc>> =
-            sqlx::query_scalar("SELECT created_at FROM outbox ORDER BY created_at DESC LIMIT 1")
-                .fetch_optional(&self.pool)
-                .await
-                .unwrap_or_default();
+            match sqlx::query_scalar(
+                "SELECT created_at FROM outbox ORDER BY created_at DESC LIMIT 1",
+            )
+            .fetch_optional(&self.pool)
+            .await
+            {
+                Ok(last) => last,
+                Err(err) => {
+                    warn!("⚠️ Outbox stats: last_message_at impossible: {err}");
+                    None
+                }
+            };
         json!({
             "total": total,
             "pending": count("pending"),
@@ -436,11 +458,17 @@ impl OutboxService {
     /// `false` si le message est absent ou pas en échec.
     pub async fn retry_failed(&self, id: i64) -> bool {
         let status: Option<String> =
-            sqlx::query_scalar("SELECT status FROM outbox WHERE id = $1")
+            match sqlx::query_scalar("SELECT status FROM outbox WHERE id = $1")
                 .bind(id)
                 .fetch_optional(&self.pool)
                 .await
-                .unwrap_or_default();
+            {
+                Ok(status) => status,
+                Err(err) => {
+                    warn!("⚠️ Outbox #{id}: lecture statut impossible (retry refusé): {err}");
+                    return false;
+                }
+            };
         if status.as_deref() != Some("failed") {
             return false;
         }
@@ -479,7 +507,13 @@ impl OutboxService {
         .bind(now - ChronoDuration::days(FAILED_RETENTION_DAYS))
         .execute(&self.pool)
         .await;
-        let count = result.map(|r| r.rows_affected()).unwrap_or(0);
+        let count = match result {
+            Ok(result) => result.rows_affected(),
+            Err(err) => {
+                warn!("⚠️ Outbox: purge impossible: {err}");
+                0
+            }
+        };
         if count > 0 {
             info!("🧹 Purged {count} old outbox messages");
         }

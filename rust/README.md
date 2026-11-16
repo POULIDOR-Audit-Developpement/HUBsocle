@@ -24,8 +24,9 @@ docker run -d --rm --name hub-rust-test-pg \
   -e POSTGRES_PASSWORD=testpw -e POSTGRES_USER=test \
   -p 127.0.0.1:15433:5432 postgres:16-alpine
 
-export DATABASE_URL="postgresql://test:test@127.0.0.1:15433/postgres"
-cargo test --offline -p hub-client --test test_database
+# NB : le mot de passe de l'URL doit matcher POSTGRES_PASSWORD (testpw).
+export DATABASE_URL="postgresql://test:testpw@127.0.0.1:15433/postgres"
+cargo test -p hub-client --test test_database
 
 docker stop hub-rust-test-pg   # à la fin
 ```
