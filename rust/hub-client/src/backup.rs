@@ -493,10 +493,16 @@ pub(crate) enum CellValue {
 }
 
 /// Bind une cellule dans une requête sqlx — l'OID du paramètre suit la
-/// variante (Postgres applique les casts d'affectation vers le type de la
-/// colonne : int8→int4/int2/numeric, float8→numeric, timestamptz↔timestamp…).
+/// variante ET la colonne cible (Postgres applique les casts d'affectation
+/// vers le type de la colonne : int8→int4/int2/numeric, float8→numeric…).
 /// NULL : bindé dans le type de la colonne cible (un NULL texte vers une
 /// colonne entière échouerait à la résolution de type).
+///
+/// fix I1 : `Timestamp` bindé **naïf** (`naive_utc()`) vers
+/// `timestamp without time zone` — un paramètre timestamptz serait casté
+/// par PG via le GUC `TimeZone` de la session (décalage silencieux d'un
+/// timestamp naïf si la session n'est pas UTC) ; asyncpg/Python préserve
+/// le littéral naïf (review fix round 1).
 pub(crate) fn bind_cell<'q>(
     query: sqlx::query::Query<'q, sqlx::Postgres, sqlx::postgres::PgArguments>,
     cell: &CellValue,
@@ -508,9 +514,8 @@ pub(crate) fn bind_cell<'q>(
             "smallint" | "integer" | "bigint" => query.bind(None::<i64>),
             "real" | "double precision" => query.bind(None::<f64>),
             "numeric" | "decimal" => query.bind(None::<rust_decimal::Decimal>),
-            "timestamp without time zone" | "timestamp with time zone" => {
-                query.bind(None::<chrono::DateTime<chrono::Utc>>)
-            }
+            "timestamp without time zone" => query.bind(None::<chrono::NaiveDateTime>),
+            "timestamp with time zone" => query.bind(None::<chrono::DateTime<chrono::Utc>>),
             "date" => query.bind(None::<chrono::NaiveDate>),
             "bytea" => query.bind(None::<Vec<u8>>),
             "uuid" => query.bind(None::<sqlx::types::Uuid>),
@@ -522,7 +527,11 @@ pub(crate) fn bind_cell<'q>(
         CellValue::Float(value) => query.bind(*value),
         CellValue::Str(value) => query.bind(value.clone()),
         CellValue::Decimal(value) => query.bind(*value),
-        CellValue::Timestamp(value) => query.bind(*value),
+        CellValue::Timestamp(value) => match target.data_type.as_str() {
+            // fix I1 : OID timestamp naïf — aucun GUC TimeZone en jeu.
+            "timestamp without time zone" => query.bind(value.naive_utc()),
+            _ => query.bind(*value),
+        },
         CellValue::Date(value) => query.bind(*value),
         CellValue::Bytes(value) => query.bind(value.clone()),
         CellValue::Uuid(value) => query.bind(*value),

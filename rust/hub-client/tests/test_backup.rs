@@ -326,6 +326,16 @@ CREATE TABLE comments (
 );
 "#;
 
+/// Tables du fix round 1 (migration séparée — n'affecte que les nouveaux
+/// tests, les anciennes assertions de comptage restent inchangées).
+const FIX1_TABLES_SQL: &str = r#"
+CREATE TABLE ts_events (
+    id SERIAL PRIMARY KEY,
+    happened_at TIMESTAMP,
+    seen_at TIMESTAMPTZ
+);
+"#;
+
 impl TestDb {
     /// Applique la migration temporaire (tables parent/enfant FK) dans la
     /// base jetable — ordre FK testé par les restores.
@@ -340,8 +350,20 @@ impl TestDb {
         (self, pool)
     }
 
-    async fn teardown(self) {
-        self.pool.close().await;
+    /// Migration fix round 1 (table ts_events), appliquée EN PLUS de 001 —
+    /// uniquement pour les tests I1/I2.
+    async fn with_tables_fix1(mut self) -> (Self, PgPool) {
+        let (this, pool) = self.with_tables().await;
+        let dir = tempfile::tempdir().expect("tmpdir migrations fix1");
+        std::fs::write(dir.path().join("002_fix1_tables.sql"), FIX1_TABLES_SQL)
+            .expect("écriture migration fix1");
+        apply_migrations(&pool, vec![dir.path().to_path_buf()])
+            .await
+            .expect("migration tables fix1");
+        (this, pool)
+    }
+
+    async fn teardown(self) {        self.pool.close().await;
         let _ = sqlx::query(&format!(
             "DROP DATABASE IF EXISTS {} WITH (FORCE)",
             self.name
@@ -1272,6 +1294,131 @@ async fn test_list_and_delete() {
     )
     .await;
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
+    db.teardown().await;
+}
+
+// ---------------------------------------------------------------------------
+// Tests — fix round 1 : I1 (GUC TimeZone vs timestamp naïf au restore)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn test_restore_naive_timestamp_no_tz_shift() {
+    let Some(db) = setup_test_db().await else {
+        return;
+    };
+    let (db, pool) = db.with_tables_fix1().await;
+    let server = MockServer::start().await;
+    let key = generate_key();
+    let uploads = tempfile::tempdir().expect("tmpdir uploads").keep();
+    let registry = tempfile::tempdir().expect("tmpdir registry").keep();
+    let state = state_with_dirs(&server, pool.clone(), &key, &uploads, &registry).await;
+
+    sqlx::query("INSERT INTO ts_events (happened_at, seen_at) VALUES ($1, $2)")
+        .bind(
+            chrono::NaiveDate::from_ymd_opt(2024, 1, 15)
+                .unwrap()
+                .and_hms_opt(10, 30, 0)
+                .unwrap(),
+        )
+        .bind(chrono::DateTime::parse_from_rfc3339("2024-01-15T10:30:00Z").unwrap())
+        .execute(&pool)
+        .await
+        .expect("seed ts_events");
+
+    let router = create_router(state.clone(), axum::Router::new());
+    let admin_token = admin(&key);
+    let (_, body) = create_backup(router.clone(), &admin_token).await;
+    let backup_id = body["metadata"]["backup_id"].as_str().unwrap().to_string();
+    let zip_bytes = download_zip(router.clone(), &admin_token, &backup_id).await;
+
+    // Marker exporté : datetime naïf sans offset (forme socle).
+    let data_json = backup::zip_data_json(&zip_bytes).expect("data.json");
+    assert_eq!(
+        data_json["data"]["ts_events"][0]["happened_at"],
+        json!({"__type__": "datetime", "value": "2024-01-15T10:30:00"}),
+    );
+
+    // Corruption de la ligne (scénario upsert).
+    sqlx::query("UPDATE ts_events SET happened_at = '1999-01-01 00:00:00'")
+        .execute(&pool)
+        .await
+        .expect("corruption");
+
+    // I1 : timezone de session non-UTC (Kiritimati = +14, pas de DST).
+    // NB : sqlx force `TimeZone=UTC` dans le startup packet (establish.rs) et
+    // l'option startup `options` ne prend pas dessus — le scénario du finding
+    // est une session DONT LA TZ A ÉTÉ CHANGÉE après connexion (code
+    // applicatif / middleware) : on la reproduit via after_connect.
+    let base_url = std::env::var("DATABASE_URL")
+        .or_else(|_| std::env::var("HUB_TEST_DATABASE_URL"))
+        .expect("DATABASE_URL (garanti par setup_test_db)");
+    let opts: sqlx::postgres::PgConnectOptions =
+        swap_dbname(&base_url, &db.name).parse().expect("options pg");
+    let pool2 = sqlx::pool::PoolOptions::<sqlx::Postgres>::new()
+        .after_connect(|conn, _| {
+            Box::pin(async move {
+                sqlx::query("SET timezone TO 'Pacific/Kiritimati'")
+                    .execute(&mut *conn)
+                    .await?;
+                Ok(())
+            })
+        })
+        .connect_with(opts)
+        .await
+        .expect("pool2");
+    {
+        // Garde-fou du scénario : la session du restore est bien +14.
+        let mut probe = pool2.acquire().await.expect("probe conn");
+        let tz: String =
+            sqlx::query_scalar("SHOW timezone").fetch_one(&mut *probe).await.expect("show tz");
+        assert_eq!(
+            tz, "Pacific/Kiritimati",
+            "session restore décalée (+14) — précondition du scénario I1"
+        );
+    }
+    let state2 = state_with_dirs(&server, pool2.clone(), &key, &uploads, &registry).await;
+    let router2 = create_router(state2.clone(), axum::Router::new());
+    let (status, restore_body) = json_body(
+        serve(
+            router2,
+            multipart_req(
+                "/api/admin/restore",
+                &admin_token,
+                "tzboundary",
+                &[("clear_existing", "false")],
+                "file",
+                "backup.zip",
+                &zip_bytes,
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "restore 200 : {restore_body}");
+    assert_eq!(restore_body["tables_restored"]["ts_events"]["imported"], 1);
+
+    // Lecture sur connexion dédiée en UTC (le rendu ::text d'un timestamptz
+    // dépend du TimeZone de session ; le naïf est TZ-indépendant).
+    let mut reader = pool2.acquire().await.expect("connexion lecture");
+    sqlx::query("SET TimeZone = 'UTC'").execute(&mut *reader).await.expect("SET tz");
+
+    // fix I1 : le naïf est restitué EXACTEMENT (bind NaiveDateTime, aucun
+    // cast via GUC) ; l'ancien code donnait '2024-01-16 00:30:00' (+14 h).
+    let (happened_text, seen_text): (String, String) = sqlx::query_as(
+        "SELECT happened_at::text, seen_at::text FROM ts_events WHERE id = 1",
+    )
+    .fetch_one(&mut *reader)
+    .await
+    .expect("ligne après restore");
+    assert_eq!(
+        happened_text, "2024-01-15 10:30:00",
+        "timestamp naïf restauré sans décalage GUC (fix I1)"
+    );
+    assert_eq!(
+        seen_text, "2024-01-15 10:30:00+00",
+        "timestamptz restauré à l'instant identique"
+    );
 
     db.teardown().await;
 }
