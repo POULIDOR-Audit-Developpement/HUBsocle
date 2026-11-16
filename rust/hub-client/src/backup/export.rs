@@ -19,7 +19,7 @@ use zip::{CompressionMethod, ZipWriter};
 
 use super::{
     backup_zip_path, backups_dir, compute_checksum_file, get_all_tables, isoformat_utc,
-    serialize_row, storage_root, EXPORT_BATCH_SIZE, FORMAT_VERSION,
+    storage_root, EXPORT_BATCH_SIZE, FORMAT_VERSION,
 };
 use crate::state::AppState;
 
@@ -215,9 +215,36 @@ async fn build_backup(
         let key = Value::String(table.clone()).to_string();
         write!(writer, "{prefix}    {key}: [").map_err(|err| err.to_string())?;
 
+        // fix I2 : les colonnes NUMERIC sont CASTées en text dans le SELECT
+        // (fidélité exacte — PG text ≡ str(Decimal) asyncpg, y compris NaN/
+        // Infinity/précision > 96-bit mantisse que rust_decimal rejette en
+        // binaire) ; serialize_row les remappe en marker decimal.
+        let columns = super::get_table_columns(&mut *conn, table)
+            .await
+            .map_err(|err| err.to_string())?;
+        let numeric_text: std::collections::HashSet<String> = columns
+            .iter()
+            .filter(|c| c.data_type == "numeric" || c.data_type == "decimal")
+            .map(|c| c.name.clone())
+            .collect();
+        let select = if numeric_text.is_empty() {
+            format!("SELECT * FROM \"{table}\"")
+        } else {
+            let exprs: Vec<String> = columns
+                .iter()
+                .map(|c| {
+                    if numeric_text.contains(&c.name) {
+                        format!("CAST(\"{}\" AS text) AS \"{}\"", c.name, c.name)
+                    } else {
+                        format!("\"{}\"", c.name)
+                    }
+                })
+                .collect();
+            format!("SELECT {} FROM \"{table}\"", exprs.join(", "))
+        };
+
         // Streaming côté driver : batchs de EXPORT_BATCH_SIZE lignes, la
         // table n'est jamais fetchallée en RAM (parité yield_per).
-        let select = format!("SELECT * FROM \"{table}\"");
         let mut stream = sqlx::query(&select).fetch(&mut *conn);
         let mut first_row = true;
         let mut batch = 0usize;
@@ -230,7 +257,7 @@ async fn build_backup(
             let row = row.map_err(|err| err.to_string())?;
             let separator = if first_row { "\n      " } else { ",\n      " };
             first_row = false;
-            let line = serialize_row(&row).to_string();
+            let line = super::serialize_row(&row, &numeric_text).to_string();
             write!(writer, "{separator}{line}").map_err(|err| err.to_string())?;
             batch += 1;
             if batch >= EXPORT_BATCH_SIZE {

@@ -24,8 +24,8 @@ use tracing::{error, info, warn};
 
 use super::{
     get_all_tables, get_fk_dependencies, get_primary_key_columns, get_table_columns,
-    is_safe_identifier, storage_root, topological_table_order, value_to_cell, RestoreError,
-    SavepointCounter,
+    is_safe_identifier, placeholder_expr, storage_root, topological_table_order, value_to_cell,
+    CellValue, RestoreError, SavepointCounter,
 };
 use crate::backup::ColumnInfo;
 use crate::state::AppState;
@@ -36,7 +36,6 @@ fn fallback_column() -> ColumnInfo {
     ColumnInfo {
         name: String::new(),
         data_type: "text".to_string(),
-        udt_name: "text".to_string(),
     }
 }
 
@@ -658,8 +657,28 @@ async fn import_table_data(
         }
 
         // Construire le INSERT (upsert ON CONFLICT si PK et pas de clear).
+        // Les cellules sont résolues AVANT les placeholders : l'expression SQL
+        // du paramètre dépend du couple (cellule, type cible) — fix I2, texte
+        // NUMERIC non-Decimal (NaN/Infinity) → CAST($n AS numeric).
         let columns: Vec<String> = filtered.iter().map(|(c, _)| c.clone()).collect();
-        let placeholders: Vec<String> = (1..=columns.len()).map(|i| format!("${i}")).collect();
+        let cells: Vec<CellValue> = filtered
+            .iter()
+            .map(|(column, value)| {
+                let target = by_name.get(column).cloned().unwrap_or_else(fallback_column);
+                value_to_cell(value, &target)
+            })
+            .collect();
+        let placeholders: Vec<String> = cells
+            .iter()
+            .enumerate()
+            .map(|(i, cell)| {
+                let target = by_name
+                    .get(&columns[i])
+                    .cloned()
+                    .unwrap_or_else(fallback_column);
+                placeholder_expr(i + 1, cell, &target)
+            })
+            .collect();
         let mut query = format!(
             "INSERT INTO \"{table}\" ({}) VALUES ({})",
             columns
@@ -700,9 +719,13 @@ async fn import_table_data(
             return Err("SAVEPOINT impossible".to_string());
         }
         let mut statement = sqlx::query(&query);
-        for (column, value) in &filtered {
-            let target = by_name.get(column).cloned().unwrap_or_else(fallback_column);
-            statement = super::bind_cell(statement, &value_to_cell(value, &target), &target);
+        for (i, cell) in cells.iter().enumerate() {
+            let target = by_name
+                .get(&columns[i])
+                .cloned()
+                .unwrap_or_else(fallback_column);
+            // Bind réutilisé tel quel — l'ordre cells[] suit les placeholders.
+            statement = super::bind_cell(statement, cell, &target);
         }
         match statement.execute(&mut *tx).await {
             Ok(_) => {

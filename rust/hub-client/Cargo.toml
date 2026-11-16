@@ -36,10 +36,12 @@ sqlx = { version = "0.8", default-features = false, features = [
     "chrono",
     "macros",
     # NUMERIC (markers decimal backup), UUID (colonnes id métier),
-    # JSON/JSONB (bind dynamique restore).
+    # JSON/JSONB (bind dynamique restore), NUMERIC précision arbitraire
+    # (fallback fidèle rust_decimal → bigdecimal, fix I2).
     "rust_decimal",
     "uuid",
     "json",
+    "bigdecimal",
 ] }
 axum = { version = "0.8", features = ["multipart"] }
 # Layers socle : catch-panic (parité CatchExceptionsMiddleware, 500 JSON
@@ -52,6 +54,9 @@ sha2 = "0.10"
 hex = "0.4"
 base64 = "0.22"
 rust_decimal = "1"
+# NUMERIC hors périmètre rust_decimal (NaN impossible, précision > 28-29
+# chiffres) — fallback fidèle export/restore (fix I2 ; version alignée sqlx).
+bigdecimal = "0.4"
 # backup_id uuid4 + streaming lignes export data.json (fetch()).
 uuid = { version = "1", features = ["v4"] }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }

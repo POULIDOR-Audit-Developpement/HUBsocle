@@ -205,15 +205,13 @@ pub(crate) async fn get_all_tables(conn: &mut PgConnection) -> Result<Vec<String
         .collect())
 }
 
-/// Colonne existante : nom + type information_schema + type natif catalog
-/// (udt_name — pour les casts dynamiques du restore).
+/// Colonne existante : nom + type information_schema (data_type pilote le
+/// bind dynamique du restore et les casts d'export).
 #[derive(Debug, Clone)]
 pub(crate) struct ColumnInfo {
     pub name: String,
     /// information_schema.columns.data_type ("integer", "jsonb", …)
     pub data_type: String,
-    /// information_schema.columns.udt_name ("int4", "text", "mon_enum"…)
-    pub udt_name: String,
 }
 
 /// Colonnes d'une table (ordre physique) — parité `_get_table_columns`.
@@ -222,7 +220,7 @@ pub(crate) async fn get_table_columns(
     table: &str,
 ) -> Result<Vec<ColumnInfo>, sqlx::Error> {
     let rows = sqlx::query(
-        "SELECT column_name, data_type, udt_name FROM information_schema.columns \
+        "SELECT column_name, data_type FROM information_schema.columns \
          WHERE table_schema = 'public' AND table_name = $1 ORDER BY ordinal_position",
     )
     .bind(table)
@@ -233,7 +231,6 @@ pub(crate) async fn get_table_columns(
         .map(|row| ColumnInfo {
             name: row.get(0),
             data_type: row.get(1),
-            udt_name: row.get(2),
         })
         .collect())
 }
@@ -372,8 +369,33 @@ pub(crate) fn isoformat_utc(dt: chrono::DateTime<chrono::Utc>) -> String {
 /// Sérialise une valeur PG en JSON avec markers `__type__` — parité
 /// `_serialize_value` : datetime/date/Decimal/bytes marqués, le reste
 /// passe tel quel (JSON natif).
-pub(crate) fn serialize_value(row: &PgRow, index: usize) -> Value {
+///
+/// `numeric_text` : la colonne a été CASTée en text par le SELECT d'export
+/// (fix I2 — NUMERIC indécodable par rust_decimal : NaN, précision > 96-bit
+/// mantisse ; le texte PostgreSQL est fidèle à `str(Decimal)` Python) →
+/// marker decimal direct depuis la chaîne.
+pub(crate) fn serialize_value(row: &PgRow, index: usize, numeric_text: bool) -> Value {
     let type_name = row.columns()[index].type_info().name().to_string();
+    if numeric_text {
+        // Colonne NUMERIC exportée en texte (fix I2) — marker decimal
+        // fidèle, identique à `{"__type__": "decimal", "value": str(Decimal)}`
+        // du socle (backup.py:144-146) : PG text ≡ str(Decimal(asyncpg)).
+        return match row.try_get_unchecked::<String, _>(index) {
+            Ok(text) => {
+                // Visibilité (parité du warn! des tableaux) : valeur hors
+                // périmètre Decimal standard (NaN/Infinity/précision élevée).
+                let non_standard = text.len() > 31
+                    || text
+                        .chars()
+                        .any(|c| !(c.is_ascii_digit() || c == '.' || c == '-' || c == '+'));
+                if non_standard {
+                    warn!("⚠️ NUMERIC hors Decimal standard — exporté texte fidèle: {text}");
+                }
+                type_marker("decimal", Value::String(text))
+            }
+            Err(_) => Value::Null,
+        };
+    }
     match type_name.as_str() {
         "BOOL" => row
             .try_get_unchecked::<bool, _>(index)
@@ -387,11 +409,6 @@ pub(crate) fn serialize_value(row: &PgRow, index: usize) -> Value {
             .try_get_unchecked::<f64, _>(index)
             .map(Value::from)
             .unwrap_or(Value::Null),
-        // Parité Python : Decimal → {"__type__": "decimal", "value": str}.
-        "NUMERIC" => match row.try_get_unchecked::<rust_decimal::Decimal, _>(index) {
-            Ok(decimal) => type_marker("decimal", Value::String(decimal.to_string())),
-            Err(_) => Value::Null,
-        },
         // Parité Python : bytes → {"__type__": "bytes", "value": b64 std}.
         "BYTEA" => match row.try_get_unchecked::<Vec<u8>, _>(index) {
             Ok(bytes) => type_marker("bytes", Value::String(B64_STD.encode(bytes))),
@@ -460,10 +477,15 @@ fn serialize_array(row: &PgRow, index: usize) -> Value {
 }
 
 /// Sérialise une ligne entière en objet JSON ordre des colonnes préservé.
-pub(crate) fn serialize_row(row: &PgRow) -> Value {
+/// `numeric_text` : noms des colonnes NUMERIC exportées en texte (fix I2).
+pub(crate) fn serialize_row(row: &PgRow, numeric_text: &HashSet<String>) -> Value {
     let mut map = Map::new();
     for (index, column) in row.columns().iter().enumerate() {
-        map.insert(column.name().to_string(), serialize_value(row, index));
+        let is_numeric_text = numeric_text.contains(column.name());
+        map.insert(
+            column.name().to_string(),
+            serialize_value(row, index, is_numeric_text),
+        );
     }
     Value::Object(map)
 }
@@ -485,6 +507,12 @@ pub(crate) enum CellValue {
     Float(f64),
     Str(String),
     Decimal(rust_decimal::Decimal),
+    /// NUMERIC hors périmètre rust_decimal (précision > 96-bit mantisse) —
+    /// décodage/encodage binaire exact via bigdecimal (fix I2). NB : le
+    /// décodage binaire sqlx aligne l'échelle sur un multiple de 4 → jusqu'à
+    /// 3 zeros de fin possibles sur colonne numeric NON typée (valeur
+    /// numériquement identique) ; les colonnes typées reprennent leur typmod.
+    BigNumeric(bigdecimal::BigDecimal),
     Timestamp(chrono::DateTime<chrono::Utc>),
     Date(chrono::NaiveDate),
     Bytes(Vec<u8>),
@@ -499,10 +527,9 @@ pub(crate) enum CellValue {
 /// colonne entière échouerait à la résolution de type).
 ///
 /// fix I1 : `Timestamp` bindé **naïf** (`naive_utc()`) vers
-/// `timestamp without time zone` — un paramètre timestamptz serait casté
-/// par PG via le GUC `TimeZone` de la session (décalage silencieux d'un
-/// timestamp naïf si la session n'est pas UTC) ; asyncpg/Python préserve
-/// le littéral naïf (review fix round 1).
+/// `timestamp without time zone` — le paramètre timestamptz serait casté
+/// par PG via le GUC `TimeZone` de la session (décalage silencieux si le
+/// serveur n'est pas UTC) ; asyncpg/Python préserve le littéral naïf.
 pub(crate) fn bind_cell<'q>(
     query: sqlx::query::Query<'q, sqlx::Postgres, sqlx::postgres::PgArguments>,
     cell: &CellValue,
@@ -527,6 +554,7 @@ pub(crate) fn bind_cell<'q>(
         CellValue::Float(value) => query.bind(*value),
         CellValue::Str(value) => query.bind(value.clone()),
         CellValue::Decimal(value) => query.bind(*value),
+        CellValue::BigNumeric(value) => query.bind(value.clone()),
         CellValue::Timestamp(value) => match target.data_type.as_str() {
             // fix I1 : OID timestamp naïf — aucun GUC TimeZone en jeu.
             "timestamp without time zone" => query.bind(value.naive_utc()),
@@ -536,6 +564,19 @@ pub(crate) fn bind_cell<'q>(
         CellValue::Bytes(value) => query.bind(value.clone()),
         CellValue::Uuid(value) => query.bind(*value),
         CellValue::Json(value) => query.bind(value.clone()),
+    }
+}
+
+/// Expression SQL du placeholder pour une cellule — parité du reste du
+/// generateur (fix I2) : une valeur texte NUMERIC non représentable par
+/// Decimal (NaN/Infinity — BigDecimal ne les porte pas) passe par un CAST
+/// explicite `$n::numeric` (conversion I/O PG : accepte `'NaN'`, `'Infinity'`,
+/// toute précision), là où un paramètre typé TEXT serait refusé à la
+/// résolution de type.
+pub(crate) fn placeholder_expr(index: usize, cell: &CellValue, target: &ColumnInfo) -> String {
+    match (cell, target.data_type.as_str()) {
+        (CellValue::Str(_), "numeric" | "decimal") => format!("CAST(${index} AS numeric)"),
+        _ => format!("${index}"),
     }
 }
 
@@ -612,9 +653,15 @@ pub(crate) fn value_to_cell(value: &Value, target: &ColumnInfo) -> CellValue {
                     }
                 }
                 (Some("decimal"), Some(raw_str)) => {
+                    // fix I2 : rust_decimal (≤ 96-bit mantisse) → bigdecimal
+                    // (précision arbitraire) → texte brut (NaN/Infinity :
+                    // bindé via CAST($n AS numeric), cf. placeholder_expr).
                     match rust_decimal::Decimal::from_str_exact(raw_str) {
                         Ok(decimal) => CellValue::Decimal(decimal),
-                        Err(_) => CellValue::Str(raw_str.to_string()),
+                        Err(_) => match raw_str.parse::<bigdecimal::BigDecimal>() {
+                            Ok(numeric) => CellValue::BigNumeric(numeric),
+                            Err(_) => CellValue::Str(raw_str.to_string()),
+                        },
                     }
                 }
                 (Some("bytes"), Some(raw_str)) => {

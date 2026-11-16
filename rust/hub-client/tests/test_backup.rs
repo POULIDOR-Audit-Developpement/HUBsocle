@@ -327,8 +327,13 @@ CREATE TABLE comments (
 "#;
 
 /// Tables du fix round 1 (migration séparée — n'affecte que les nouveaux
-/// tests, les anciennes assertions de comptage restent inchangées).
+/// tests, les anciens assertions de comptage restent inchangées).
 const FIX1_TABLES_SQL: &str = r#"
+CREATE TABLE numeric_edges (
+    id SERIAL PRIMARY KEY,
+    big_num NUMERIC,
+    weird_num NUMERIC
+);
 CREATE TABLE ts_events (
     id SERIAL PRIMARY KEY,
     happened_at TIMESTAMP,
@@ -350,8 +355,8 @@ impl TestDb {
         (self, pool)
     }
 
-    /// Migration fix round 1 (table ts_events), appliquée EN PLUS de 001 —
-    /// uniquement pour les tests I1/I2.
+    /// Migration fix round 1 (tables numeric_edges / ts_events), appliquée
+    /// EN PLUS de 001 — uniquement pour les tests I1/I2.
     async fn with_tables_fix1(mut self) -> (Self, PgPool) {
         let (this, pool) = self.with_tables().await;
         let dir = tempfile::tempdir().expect("tmpdir migrations fix1");
@@ -363,7 +368,8 @@ impl TestDb {
         (this, pool)
     }
 
-    async fn teardown(self) {        self.pool.close().await;
+    async fn teardown(self) {
+        self.pool.close().await;
         let _ = sqlx::query(&format!(
             "DROP DATABASE IF EXISTS {} WITH (FORCE)",
             self.name
@@ -1299,8 +1305,93 @@ async fn test_list_and_delete() {
 }
 
 // ---------------------------------------------------------------------------
-// Tests — fix round 1 : I1 (GUC TimeZone vs timestamp naïf au restore)
+// Tests — fix round 1 : I1 (GUC TimeZone vs timestamp naïf) et I2 (NUMERIC
+// indécodable : NaN / précision > 96-bit mantisse rust_decimal)
 // ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn test_numeric_nan_and_high_precision_roundtrip() {
+    let Some(db) = setup_test_db().await else {
+        return;
+    };
+    let (db, pool) = db.with_tables_fix1().await;
+    let server = MockServer::start().await;
+    let key = generate_key();
+    let state = state_with_db(&server, pool.clone(), &key).await;
+
+    // Valeurs hors périmètre rust_decimal : NaN (wire binaire spécial
+    // 0xC000) et précision 44 chiffres (> 96-bit mantisse) + échelle 2.
+    let weird = "12345678901234567890123456789012345678901234.78";
+    sqlx::query(
+        "INSERT INTO numeric_edges (big_num, weird_num) VALUES ('NaN'::numeric, $1::numeric)",
+    )
+    .bind(weird)
+    .execute(&pool)
+    .await
+    .expect("seed numeric_edges");
+
+    let router = create_router(state.clone(), axum::Router::new());
+    let admin_token = admin(&key);
+    let (_, body) = create_backup(router.clone(), &admin_token).await;
+    let backup_id = body["metadata"]["backup_id"].as_str().unwrap().to_string();
+    let zip_bytes = download_zip(router.clone(), &admin_token, &backup_id).await;
+
+    // EXPORT fidèle (pas de Null silencieux) : marker decimal exactement
+    // sous la forme Python {"__type__": "decimal", "value": str(Decimal)}.
+    let data_json = backup::zip_data_json(&zip_bytes).expect("data.json");
+    let row = &data_json["data"]["numeric_edges"][0];
+    assert_eq!(
+        row["big_num"],
+        json!({"__type__": "decimal", "value": "NaN"}),
+        "NaN exporté texte fidèle (Pas de Value::Null)"
+    );
+    assert_eq!(
+        row["weird_num"],
+        json!({"__type__": "decimal", "value": weird}),
+        "précision 44 chiffres + échelle 2 exportée exactement"
+    );
+
+    // Scénario exact du finding : upsert du restore ÉCRASE la vraie valeur
+    // par NULL si l'export avait perdu l'information. On corrompt les lignes
+    // puis restore en upsert (clear_existing=false).
+    sqlx::query("UPDATE numeric_edges SET big_num = NULL, weird_num = 0")
+        .execute(&pool)
+        .await
+        .expect("corruption");
+    let (status, restore_body) = json_body(
+        serve(
+            router,
+            multipart_req(
+                "/api/admin/restore",
+                &admin_token,
+                "numericboundary",
+                &[("clear_existing", "false")],
+                "file",
+                "backup.zip",
+                &zip_bytes,
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "restore 200 : {restore_body}");
+    assert_eq!(
+        restore_body["tables_restored"]["numeric_edges"]["imported"], 1,
+        "ligne NaN+précision importée sans erreur"
+    );
+
+    // RESTORE fidèle : les vraies valeurs sont rétablies (pas de Null, pas
+    // d'altération de texte).
+    let (big_text, weird_text): (String, String) =
+        sqlx::query_as("SELECT big_num::text, weird_num::text FROM numeric_edges WHERE id = 1")
+            .fetch_one(&pool)
+            .await
+            .expect("ligne après restore");
+    assert_eq!(big_text, "NaN", "NaN restitué (pas de NULL)");
+    assert_eq!(weird_text, weird, "précision restituée exactement");
+
+    db.teardown().await;
+}
 
 #[tokio::test]
 async fn test_restore_naive_timestamp_no_tz_shift() {
@@ -1353,8 +1444,9 @@ async fn test_restore_naive_timestamp_no_tz_shift() {
     let base_url = std::env::var("DATABASE_URL")
         .or_else(|_| std::env::var("HUB_TEST_DATABASE_URL"))
         .expect("DATABASE_URL (garanti par setup_test_db)");
-    let opts: sqlx::postgres::PgConnectOptions =
-        swap_dbname(&base_url, &db.name).parse().expect("options pg");
+    let opts: sqlx::postgres::PgConnectOptions = swap_dbname(&base_url, &db.name)
+        .parse()
+        .expect("options pg");
     let pool2 = sqlx::pool::PoolOptions::<sqlx::Postgres>::new()
         .after_connect(|conn, _| {
             Box::pin(async move {
@@ -1370,8 +1462,10 @@ async fn test_restore_naive_timestamp_no_tz_shift() {
     {
         // Garde-fou du scénario : la session du restore est bien +14.
         let mut probe = pool2.acquire().await.expect("probe conn");
-        let tz: String =
-            sqlx::query_scalar("SHOW timezone").fetch_one(&mut *probe).await.expect("show tz");
+        let tz: String = sqlx::query_scalar("SHOW timezone")
+            .fetch_one(&mut *probe)
+            .await
+            .expect("show tz");
         assert_eq!(
             tz, "Pacific/Kiritimati",
             "session restore décalée (+14) — précondition du scénario I1"
@@ -1401,16 +1495,18 @@ async fn test_restore_naive_timestamp_no_tz_shift() {
     // Lecture sur connexion dédiée en UTC (le rendu ::text d'un timestamptz
     // dépend du TimeZone de session ; le naïf est TZ-indépendant).
     let mut reader = pool2.acquire().await.expect("connexion lecture");
-    sqlx::query("SET TimeZone = 'UTC'").execute(&mut *reader).await.expect("SET tz");
+    sqlx::query("SET TimeZone = 'UTC'")
+        .execute(&mut *reader)
+        .await
+        .expect("SET tz");
 
     // fix I1 : le naïf est restitué EXACTEMENT (bind NaiveDateTime, aucun
     // cast via GUC) ; l'ancien code donnait '2024-01-16 00:30:00' (+14 h).
-    let (happened_text, seen_text): (String, String) = sqlx::query_as(
-        "SELECT happened_at::text, seen_at::text FROM ts_events WHERE id = 1",
-    )
-    .fetch_one(&mut *reader)
-    .await
-    .expect("ligne après restore");
+    let (happened_text, seen_text): (String, String) =
+        sqlx::query_as("SELECT happened_at::text, seen_at::text FROM ts_events WHERE id = 1")
+            .fetch_one(&mut *reader)
+            .await
+            .expect("ligne après restore");
     assert_eq!(
         happened_text, "2024-01-15 10:30:00",
         "timestamp naïf restauré sans décalage GUC (fix I1)"
