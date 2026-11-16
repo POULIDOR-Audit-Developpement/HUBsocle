@@ -511,11 +511,11 @@ async fn test_estimate_requires_auth() {
     let pool = hub_client::database::connect_lazy(&cfg);
     let state = state_with_db(&server, pool, &key).await;
     let router = create_router(state, axum::Router::new());
-    // Sans token → 401 shape FastAPI ; viewer → 403 (gate ADMIN).
+    // Sans token → 401 parité auth.py:779 ; viewer → 403 (gate ADMIN).
     let (status, body) =
         json_body(serve(router.clone(), get_req("/api/admin/backup/estimate", None)).await).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
-    assert_eq!(body["detail"], "Not authenticated");
+    assert_eq!(body["detail"], "Token d'authentification requis");
     let (status, body) = json_body(
         serve(
             router,
@@ -528,7 +528,10 @@ async fn test_estimate_requires_auth() {
     )
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN, "viewer < admin");
-    assert_eq!(body["detail"], "Insufficient permissions");
+    assert_eq!(
+        body["detail"],
+        "Rôle insuffisant. Requis: admin, Actuel: viewer"
+    );
 }
 
 // ---------------------------------------------------------------------------

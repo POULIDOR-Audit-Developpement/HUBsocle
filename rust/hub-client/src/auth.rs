@@ -46,9 +46,12 @@
 //! async fn admin_handler(guard: RoleGuard) -> String { guard.payload().sub }
 //! ```
 //!
-//! - bearer absent/invalide/expiré → 401 `{"detail":"Not authenticated"}`
-//!   + `WWW-Authenticate: Bearer` (shape FastAPI `HTTPBearer`) ;
-//! - rôle insuffisant → 403 `{"detail":"Insufficient permissions"}` ;
+//! - bearer absent → 401 `{"detail":"Token d'authentification requis"}`
+//!   (+ `WWW-Authenticate: Bearer`) ;
+//! - bearer invalide/expiré → 401 avec le détail Python (`Token expiré`,
+//!   `Token invalide : …`, `Clé de signature inconnue…`) ;
+//! - rôle insuffisant → 403
+//!   `{"detail":"Rôle insuffisant. Requis: <min>, Actuel: <rôle>"}` ;
 //! - fail-closed : une route gate doit poser `Extension(require_role(min))`
 //!   (sinon 500) ; un niveau de rôle invalide est structurellement impossible
 //!   en Rust ([`RoleLevel`] typé — l'équivalent du `ValueError` Python).
@@ -157,6 +160,21 @@ impl RoleLevel {
             "admin" => Some(Self::ADMIN),
             "service" => Some(Self::SERVICE),
             _ => None,
+        }
+    }
+
+    /// Nom du rôle exigé pour les messages d'erreur — parité Python où
+    /// `require_role(min_role)` capture le NOM (`auth.py:852` :
+    /// « Rôle insuffisant. Requis: {min_role}, Actuel: {role_name} »).
+    /// MANAGER et SERVICE partagent le niveau 3 : côté socle,
+    /// `require_role("service")` n'existe pas (les routes service passent
+    /// par `require_service_account`) → « manager » par défaut au niveau 3.
+    pub fn gate_name(self) -> &'static str {
+        match self.level() {
+            1 => "viewer",
+            2 => "user",
+            4 => "admin",
+            _ => "manager",
         }
     }
 }
@@ -921,9 +939,12 @@ fn auth_rejection(status: StatusCode, detail: &str) -> Response {
 
 fn auth_rejection_for(err: AuthError) -> Response {
     match err {
-        // Bearer absent/invalide/expiré/kid inconnu → shape FastAPI HTTPBearer.
+        // Parité auth.py:559-567 : expiré → « Token expiré », invalide →
+        // « Token invalide : … », kid inconnu → « Clé de signature
+        // inconnue… » — le détail EST le message de l'erreur (401 +
+        // WWW-Authenticate: Bearer), pas un message générique.
         AuthError::Expired | AuthError::Invalid(_) | AuthError::UnknownKey(_) => {
-            auth_rejection(StatusCode::UNAUTHORIZED, "Not authenticated")
+            auth_rejection(StatusCode::UNAUTHORIZED, &err.to_string())
         }
         AuthError::Unavailable | AuthError::PemUnavailable => {
             auth_rejection(StatusCode::SERVICE_UNAVAILABLE, &err.to_string())
@@ -950,8 +971,10 @@ fn bearer_token(parts: &Parts) -> Option<String> {
 
 /// Utilisateur courant : extracteur axum miroir de la dépendance FastAPI
 /// `get_current_user`. Exige `Extension(Arc<HubAuth>)` sur le routeur.
-/// Bearer absent/invalide → 401 `{"detail":"Not authenticated"}`
-/// + `WWW-Authenticate: Bearer`.
+/// Bearer absent → 401 `{"detail":"Token d'authentification requis"}`
+/// (parité auth.py:777-781, HTTPBearer `auto_error=False`) ;
+/// bearer invalide → 401 avec le message de l'erreur de validation,
+/// tous deux + `WWW-Authenticate: Bearer`.
 pub struct HubUser {
     pub user: TokenPayload,
 }
@@ -973,8 +996,9 @@ where
                 )
             })
             .map_err(|err| auth_rejection_for(err))?;
-        let token = bearer_token(parts)
-            .ok_or_else(|| auth_rejection(StatusCode::UNAUTHORIZED, "Not authenticated"))?;
+        let token = bearer_token(parts).ok_or_else(|| {
+            auth_rejection(StatusCode::UNAUTHORIZED, "Token d'authentification requis")
+        })?;
         let user = auth.validate(&token).await.map_err(auth_rejection_for)?;
         Ok(HubUser { user })
     }
@@ -1012,8 +1036,9 @@ pub fn require_role(min: RoleLevel) -> RoleRequirement {
 }
 
 /// Garde de route gated : valide le token (comme [`HubUser`]) puis le rôle
-/// de l'app courante (`get_app_role_level(APP_SLUG) >= min`), sinon
-/// 403 `{"detail":"Insufficient permissions"}`. Porte le payload décodé
+/// de l'app courante (`get_app_role_level(APP_SLUG) >= min`), sinon 403
+/// `{"detail":"Rôle insuffisant. Requis: <nom>, Actuel: <rôle>"}`
+/// (parité auth.py:848-853). Porte le payload décodé
 /// ([`RoleGuard::payload`]) — une seule validation par requête.
 pub struct RoleGuard {
     min: RoleLevel,
@@ -1063,7 +1088,10 @@ where
             );
             return Err(auth_rejection(
                 StatusCode::FORBIDDEN,
-                "Insufficient permissions",
+                &format!(
+                    "Rôle insuffisant. Requis: {}, Actuel: {role_name}",
+                    requirement.min.gate_name()
+                ),
             ));
         }
         Ok(RoleGuard {

@@ -413,15 +413,21 @@ async fn test_me_requires_auth() {
     let state = state_with_jwks(&server, &key, "kid-test").await;
     let router = create_router(state.clone(), Router::new());
 
-    // Sans bearer → 401 shape FastAPI HTTPBearer.
+    // Sans bearer → 401 parité auth.py:779 (HTTPBearer auto_error=False).
     let (status, body) = serve(router.clone(), get_req("/api/me", None)).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
-    assert_eq!(body, json!({"detail": "Not authenticated"}));
+    assert_eq!(body, json!({"detail": "Token d'authentification requis"}));
 
-    // Token illisible → 401.
+    // Token illisible → 401, détail = message de validation Python
+    // (kid lookup avant signature → « Clé de signature inconnue… »).
     let (status, body) = serve(router.clone(), get_req("/api/me", Some("garbage"))).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
-    assert_eq!(body, json!({"detail": "Not authenticated"}));
+    assert!(
+        body["detail"]
+            .as_str()
+            .is_some_and(|d| d.starts_with("Clé de signature inconnue")),
+        "détail parité Python attendu : {body}"
+    );
 
     // Token valide (rôle admin sur mon-app) → shape UserInfo.
     let bearer = token(&key, "admin", "user");
@@ -466,7 +472,10 @@ async fn test_role_endpoints_and_shapes() {
     );
     let (status, body) = serve(router.clone(), get_req("/api/admin-only", Some(&viewer))).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
-    assert_eq!(body, json!({"detail": "Insufficient permissions"}));
+    assert_eq!(
+        body,
+        json!({"detail": "Rôle insuffisant. Requis: admin, Actuel: viewer"})
+    );
 
     // Chemin nominal admin + manager + user.
     let admin = token(&key, "admin", "user");
@@ -541,10 +550,13 @@ async fn test_outbox_admin_routes_and_migrations() {
     );
     assert_eq!(body["total"], 0);
 
-    // Non-admin → 403.
+    // Non-admin → 403 parité auth.py:852.
     let (status, body) = serve(router.clone(), get_req("/api/outbox/stats", Some(&viewer))).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
-    assert_eq!(body, json!({"detail": "Insufficient permissions"}));
+    assert_eq!(
+        body,
+        json!({"detail": "Rôle insuffisant. Requis: admin, Actuel: viewer"})
+    );
 
     // retry sur un id absent → 404 parité (detail exact).
     let (status, body) = serve(

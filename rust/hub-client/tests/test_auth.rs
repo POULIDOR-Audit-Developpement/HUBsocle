@@ -566,16 +566,23 @@ async fn test_missing_bearer_401_shape() {
     assert_eq!(status, StatusCode::UNAUTHORIZED);
     assert_eq!(
         detail_of(&body),
-        json!({ "detail": "Not authenticated" }),
-        "shape FastAPI"
+        json!({ "detail": "Token d'authentification requis" }),
+        "parité auth.py:779 (HTTPBearer auto_error=False)"
     );
     assert!(www, "WWW-Authenticate: Bearer présent");
 
-    // Bearer invalide (token illisible) → même shape 401.
+    // Bearer invalide (token illisible, sans kid) → 401 « Clé de signature
+    // inconnue après rafraîchissement JWKS… » — MÊME chemin que Python
+    // (kid lookup AVANT la vérification de signature, message identique).
     let (app, _) = router_with_valid_token().await;
     let (status, body, www) = send_request(app, "/me", Some("pas-un-jwt")).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
-    assert_eq!(detail_of(&body), json!({ "detail": "Not authenticated" }));
+    assert!(
+        detail_of(&body)["detail"]
+            .as_str()
+            .is_some_and(|d| d.starts_with("Clé de signature inconnue")),
+        "détail parité Python attendu : {body}"
+    );
     assert!(www);
 }
 
@@ -594,7 +601,7 @@ async fn test_expired_token_through_extractor() {
     let app = test_router(auth);
     let (status, body, _) = send_request(app, "/me", Some(&expired)).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED, "expiré → 401 : {body}");
-    assert_eq!(detail_of(&body), json!({ "detail": "Not authenticated" }));
+    assert_eq!(detail_of(&body), json!({ "detail": "Token expiré" }));
 }
 
 #[tokio::test]
@@ -629,11 +636,11 @@ async fn test_require_role_403_shape() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body, "visiteur");
 
-    // viewer < ADMIN requis → 403 shape FastAPI.
+    // viewer < ADMIN requis → 403 parité auth.py:852.
     let (status, body, _) = send_request(app, "/admin", Some(&viewer_token)).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
     assert_eq!(
         detail_of(&body),
-        json!({ "detail": "Insufficient permissions" })
+        json!({ "detail": "Rôle insuffisant. Requis: admin, Actuel: viewer" })
     );
 }
