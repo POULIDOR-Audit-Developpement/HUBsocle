@@ -42,6 +42,7 @@ use tower_http::catch_panic::CatchPanicLayer;
 use tower_http::cors::CorsLayer;
 use tracing::{debug, error, info, warn};
 
+use crate::backup;
 use crate::config::Config;
 use crate::core::core_router;
 use crate::database;
@@ -55,11 +56,12 @@ use crate::state::AppState;
 /// globaux (Extension auth, CatchPanicLayer, CORS) sont posés ICI — jamais
 /// dans l'app consommatrice.
 pub fn create_router(state: Arc<AppState>, extra: Router) -> Router {
-    // Ordre (parité create_app:244-255) : core → [Task 9 : backup::router(state)
-    // s'insèrera ICI, avant le extra] → extra applicatif (le routeur
-    // applicatif ordonne : items démo d'abord, extras métier EN DERNIER).
+    // Ordre (parité create_app:244-255) : core → backup (format coffre 3.0,
+    // Task 9) → extra applicatif (le routeur applicatif ordonne : items démo
+    // d'abord, extras métier EN DERNIER).
     let router = Router::new()
         .merge(core_router(state.clone()))
+        .merge(backup::router(state.clone()))
         .merge(extra)
         // Plus interne → plus externe : Extension auth (extracteurs),
         // CatchPanic (500 contenu par CORS), CORS (extérieur).
@@ -75,7 +77,12 @@ pub fn create_router(state: Arc<AppState>, extra: Router) -> Router {
 /// (tests — pas de course sur l'environnement du process).
 pub fn cors_origins(cfg: &Config, cors_env: Option<&str>) -> Vec<String> {
     match cors_env.map(str::trim).filter(|v| !v.is_empty()) {
-        Some(list) => list.split(',').map(str::trim).filter(|o| !o.is_empty()).map(str::to_string).collect(),
+        Some(list) => list
+            .split(',')
+            .map(str::trim)
+            .filter(|o| !o.is_empty())
+            .map(str::to_string)
+            .collect(),
         None => {
             let frontend_port = cfg.frontend_port;
             let https_port = frontend_port.saturating_add(1);
@@ -161,12 +168,12 @@ pub async fn run_lifespan(
     //    CARGO_MANIFEST_DIR est un chemin de BUILD, absent au runtime).
     let crate_migrations = std::env::var("HUB_CLIENT_MIGRATIONS_DIR")
         .map(PathBuf::from)
-        .unwrap_or_else(|_| {
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("migrations")
-        });
+        .unwrap_or_else(|_| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("migrations"));
     let dirs = vec![crate_migrations, PathBuf::from("/app/migrations")];
     match database::apply_migrations(&state.pool, dirs).await {
-        Ok(applied) => info!("✅ Base de données initialisée ({applied} migration(s) appliquée(s))"),
+        Ok(applied) => {
+            info!("✅ Base de données initialisée ({applied} migration(s) appliquée(s))")
+        }
         Err(err) => error!("❌ Erreur init DB: {err}"),
     }
 
@@ -241,10 +248,7 @@ pub async fn stop_lifespan(state: &AppState, handles: Vec<tokio::task::JoinHandl
 
 /// Boucle time-sync — parité `hub_time_sync_loop` : intervalle
 /// `max(30, HUB_TIME_SYNC_INTERVAL)`, no-op tant que non enregistré.
-async fn time_sync_loop(
-    state: Arc<AppState>,
-    mut shutdown: tokio::sync::watch::Receiver<bool>,
-) {
+async fn time_sync_loop(state: Arc<AppState>, mut shutdown: tokio::sync::watch::Receiver<bool>) {
     let interval = std::cmp::max(30, state.cfg.hub_time_sync_interval) as u64;
     loop {
         tokio::select! {
@@ -305,7 +309,12 @@ pub async fn sync_hub_time(state: &AppState) -> bool {
         Ok(client) => client,
         Err(_) => return false,
     };
-    let response = match client.get(&url).timeout(Duration::from_secs(5)).send().await {
+    let response = match client
+        .get(&url)
+        .timeout(Duration::from_secs(5))
+        .send()
+        .await
+    {
         Ok(response) => response,
         Err(err) => {
             warn!("⚠️ Sync heure Hub: {err}");
@@ -359,10 +368,7 @@ mod tests {
     fn test_cors_default_origins_parity() {
         // Parité create_app:222-229 : 6 origines (http sur FRONTEND_PORT,
         // https sur FRONTEND_PORT+1 ; localhost, 127.0.0.1, app_host).
-        let cfg = cfg_from(&[
-            ("APP_HOST", "10.0.0.42"),
-            ("FRONTEND_PORT", "4250"),
-        ]);
+        let cfg = cfg_from(&[("APP_HOST", "10.0.0.42"), ("FRONTEND_PORT", "4250")]);
         assert_eq!(
             cors_origins(&cfg, None),
             vec![

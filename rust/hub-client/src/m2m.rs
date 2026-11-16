@@ -21,8 +21,8 @@
 //!
 //! Le token n'est JAMAIS loggé (convention parc).
 
-use std::collections::HashMap;
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
@@ -140,8 +140,7 @@ enum TokenScope {
 }
 
 fn task_tokens() -> &'static Mutex<HashMap<tokio::task::Id, Option<String>>> {
-    static TASK_TOKENS: OnceLock<Mutex<HashMap<tokio::task::Id, Option<String>>>> =
-        OnceLock::new();
+    static TASK_TOKENS: OnceLock<Mutex<HashMap<tokio::task::Id, Option<String>>>> = OnceLock::new();
     TASK_TOKENS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -313,16 +312,7 @@ pub mod registry_discovery {
                 .get("status")
                 .and_then(Value::as_str)
                 .map(|v| v.to_string())
-                .or_else(|| {
-                    Some(
-                        if is_healthy {
-                            "online"
-                        } else {
-                            "offline"
-                        }
-                        .to_string(),
-                    )
-                }),
+                .or_else(|| Some(if is_healthy { "online" } else { "offline" }.to_string())),
         })
     }
 
@@ -356,6 +346,27 @@ pub struct Response {
     pub json: Option<Value>,
     /// Corps brut (format `Bytes`).
     pub bytes: Option<Vec<u8>>,
+}
+
+// ---------------------------------------------------------------------------
+// Multipart sortant — sync-to-hub
+// ---------------------------------------------------------------------------
+
+/// Upload multipart vers le Hub (backup sync-to-hub) : fichier ZIP + champs
+/// form de métadonnées. Parité du couple `files=`/`data=` de
+/// `hub_client.call_hub_endpoint` (routes/backup.py:1240-1254).
+#[derive(Debug, Clone)]
+pub struct MultipartUpload {
+    /// Nom du champ fichier (`"file"`).
+    pub file_field: String,
+    /// Nom de fichier transporté (`backup_<id>.zip`).
+    pub file_name: String,
+    /// Type MIME du fichier (`application/zip`).
+    pub file_content_type: String,
+    /// Contenu binaire du fichier.
+    pub file_bytes: Vec<u8>,
+    /// Champs form simples (backup_id, app_version, checksum, …).
+    pub fields: Vec<(String, String)>,
 }
 
 // ---------------------------------------------------------------------------
@@ -653,6 +664,135 @@ impl M2M {
             .await
     }
 
+    /// Requête multipart sortante (backup sync-to-hub : fichier ZIP + champs
+    /// de métadonnées vers `POST /api/apps/{slug}/backup`) — même résolution
+    /// d'authentification et 401-resync que [`M2M::call_hub_endpoint`].
+    /// NB : pas de garantie outbox ici — le payload multipart n'est pas
+    /// rejouable en JSON (garantie JSON-only de l'outbox, convention m2m) ;
+    /// les erreurs réseau/5xx sont journalisées et remontées à l'appelant.
+    pub async fn call_hub_endpoint_multipart(
+        &self,
+        endpoint: &str,
+        method: &str,
+        timeout: Duration,
+        auth_token: Option<&str>,
+        upload: &MultipartUpload,
+    ) -> Option<Value> {
+        self.call_hub_endpoint_multipart_inner(endpoint, method, timeout, auth_token, upload, true)
+            .await
+    }
+
+    async fn call_hub_endpoint_multipart_inner(
+        &self,
+        endpoint: &str,
+        method: &str,
+        timeout: Duration,
+        auth_token: Option<&str>,
+        upload: &MultipartUpload,
+        allow_401_retry: bool,
+    ) -> Option<Value> {
+        let token = self.resolve_call_token(auth_token).await?;
+        let url = format!(
+            "{}{}",
+            self.config.hub_api_internal_url().trim_end_matches('/'),
+            endpoint
+        );
+        let Ok(verb) = reqwest::Method::from_bytes(method.as_bytes()) else {
+            error!("❌ Méthode HTTP invalide : {method}");
+            return None;
+        };
+        debug!("📡 Appel Hub (multipart): {method} {url}");
+
+        let mut form = reqwest::multipart::Form::new();
+        for (name, value) in &upload.fields {
+            form = form.text(name.clone(), value.clone());
+        }
+        form = form.part(
+            upload.file_field.clone(),
+            reqwest::multipart::Part::bytes(upload.file_bytes.clone())
+                .file_name(upload.file_name.clone())
+                .mime_str(&upload.file_content_type)
+                .ok()?,
+        );
+
+        let response = match self
+            .http
+            .request(verb, &url)
+            .header("Authorization", format!("Bearer {token}"))
+            .header("X-Slug", self.config.app_slug.clone())
+            .timeout(timeout)
+            .multipart(form)
+            .send()
+            .await
+        {
+            Ok(response) => response,
+            Err(err) => {
+                error!("❌ Erreur réseau appel Hub (multipart): {err}");
+                // Pas d'outbox : le ZIP ne passe pas en JSON (JSON-only).
+                warn!(
+                    "⚠️ Multipart {method} {endpoint} non rejouable en outbox \
+                     (JSON-only) — retry applicatif requis"
+                );
+                return None;
+            }
+        };
+        let status = response.status().as_u16();
+
+        if status == 200 {
+            let bytes = match response.bytes().await {
+                Ok(bytes) => bytes,
+                Err(err) => {
+                    warn!("⚠️ Corps de réponse illisible : {err}");
+                    return Some(json!({"success": true, "content": ""}));
+                }
+            };
+            return match serde_json::from_slice::<Value>(&bytes) {
+                Ok(value) => Some(value),
+                Err(_) => {
+                    let text = String::from_utf8_lossy(&bytes);
+                    Some(json!({"success": true, "content": truncate(&text, 500)}))
+                }
+            };
+        }
+
+        if status == 401 && allow_401_retry {
+            warn!("⚠️ 401 sur {method} {url} (multipart), tentative de resync…");
+            if self.registry.auto_resync().await {
+                self.invalidate_token_cache();
+                return Box::pin(self.call_hub_endpoint_multipart_inner(
+                    endpoint, method, timeout, None, upload, false,
+                ))
+                .await;
+            }
+            error!("❌ Resync échoué, abandon de l'appel Hub (multipart)");
+            return None;
+        }
+
+        let text = response.text().await.unwrap_or_default();
+        let error_text = truncate(&text, 200);
+        error!("❌ Erreur appel Hub (multipart): {status} - {error_text}");
+        Some(json!({"error": error_text, "status_code": status}))
+    }
+
+    /// Résolution du token d'appel : explicite > ContextVar (piggyback) >
+    /// M2M. Factorisation des deux variants d'appel (JSON et multipart) —
+    /// comportement et logs identiques à l'extraction inline d'origine.
+    async fn resolve_call_token(&self, auth_token: Option<&str>) -> Option<String> {
+        match auth_token.filter(|t| !t.is_empty()) {
+            Some(token) => Some(token.to_string()),
+            None => match current_user_token().filter(|t| !t.is_empty()) {
+                Some(piggyback) => Some(piggyback),
+                None => match self.get_token().await {
+                    Ok(token) => Some(token),
+                    Err(err) => {
+                        error!("❌ Impossible d'obtenir un token M2M pour appeler le Hub ({err})");
+                        None
+                    }
+                },
+            },
+        }
+    }
+
     async fn call_hub_endpoint_inner(
         &self,
         endpoint: &str,
@@ -663,19 +803,7 @@ impl M2M {
         allow_401_retry: bool,
     ) -> Option<Value> {
         // Résolution du token : explicite > ContextVar (piggyback) > M2M.
-        let token = match auth_token.filter(|t| !t.is_empty()) {
-            Some(token) => token.to_string(),
-            None => match current_user_token().filter(|t| !t.is_empty()) {
-                Some(piggyback) => piggyback,
-                None => match self.get_token().await {
-                    Ok(token) => token,
-                    Err(err) => {
-                        error!("❌ Impossible d'obtenir un token M2M pour appeler le Hub ({err})");
-                        return None;
-                    }
-                },
-            },
-        };
+        let token = self.resolve_call_token(auth_token).await?;
 
         let url = format!(
             "{}{}",
@@ -830,10 +958,7 @@ impl M2M {
             }
         };
 
-        let url = format!(
-            "{}/api/apps/discover",
-            self.config.hub_api_internal_url()
-        );
+        let url = format!("{}/api/apps/discover", self.config.hub_api_internal_url());
         let response = match self
             .http
             .get(&url)
@@ -873,11 +998,7 @@ impl M2M {
         } else {
             ["shared_services", "services", "apps"]
                 .iter()
-                .find_map(|key| {
-                    data.get(*key)
-                        .and_then(Value::as_array)
-                        .cloned()
-                })
+                .find_map(|key| data.get(*key).and_then(Value::as_array).cloned())
                 .unwrap_or_default()
         };
         let services: Vec<Service> = entries
@@ -1016,7 +1137,10 @@ impl M2M {
 
         if status == 200 {
             debug!("✅ Réponse OK de {service_slug}");
-            let bytes = response.bytes().await.map_err(|err| M2mError::Network(err.to_string()))?;
+            let bytes = response
+                .bytes()
+                .await
+                .map_err(|err| M2mError::Network(err.to_string()))?;
             return Ok(match response_format {
                 ResponseFormat::Bytes => Response {
                     status,
@@ -1109,9 +1233,7 @@ impl M2M {
         error: M2mError,
     ) -> Result<Response> {
         if response_format != ResponseFormat::Json {
-            error!(
-                "❌ Erreur binaire service {service_slug} — pas d'outbox (JSON-only)"
-            );
+            error!("❌ Erreur binaire service {service_slug} — pas d'outbox (JSON-only)");
             return Err(error);
         }
         if method.eq_ignore_ascii_case("GET") {
@@ -1230,9 +1352,17 @@ mod tests {
         assert_eq!(cooldown_seconds(3), 240);
         assert_eq!(cooldown_seconds(4), 480);
         assert_eq!(cooldown_seconds(5), 960);
-        assert_eq!(cooldown_seconds(6), M2M_403_COOLDOWN_MAX_S, "plafond 1800 s");
+        assert_eq!(
+            cooldown_seconds(6),
+            M2M_403_COOLDOWN_MAX_S,
+            "plafond 1800 s"
+        );
         assert_eq!(cooldown_seconds(7), M2M_403_COOLDOWN_MAX_S);
-        assert_eq!(cooldown_seconds(50), M2M_403_COOLDOWN_MAX_S, "pas d'overflow");
+        assert_eq!(
+            cooldown_seconds(50),
+            M2M_403_COOLDOWN_MAX_S,
+            "pas d'overflow"
+        );
     }
 
     #[test]
@@ -1279,7 +1409,11 @@ mod tests {
             );
 
             drop(outer);
-            assert_eq!(current_user_token(), None, "drop externe : plus aucun token");
+            assert_eq!(
+                current_user_token(),
+                None,
+                "drop externe : plus aucun token"
+            );
         })
         .await
         .expect("tâche de nesting sans panic");
