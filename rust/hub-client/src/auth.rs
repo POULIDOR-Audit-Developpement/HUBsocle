@@ -49,7 +49,7 @@
 //! - bearer absent → 401 `{"detail":"Token d'authentification requis"}`
 //!   (+ `WWW-Authenticate: Bearer`) ;
 //! - bearer invalide/expiré → 401 avec le détail Python (`Token expiré`,
-//!   `Token invalide : …`, `Clé de signature inconnue…`) ;
+//!   `Token invalide: …`, `Clé de signature inconnue…`) ;
 //! - rôle insuffisant → 403
 //!   `{"detail":"Rôle insuffisant. Requis: <min>, Actuel: <rôle>"}` ;
 //! - fail-closed : une route gate doit poser `Extension(require_role(min))`
@@ -108,11 +108,11 @@ pub const RECONNECT_BACKOFF_SECONDS: i64 = 60;
 pub enum AuthError {
     #[error("Token expiré")]
     Expired,
-    #[error("Token invalide : {0}")]
+    #[error("Token invalide: {0}")]
     Invalid(String),
     /// Kid absent du cache après refresh + retry (parité
     /// `JWKSKeyUnknownError` intercepté par `_decode_token_resilient`).
-    #[error("Clé de signature inconnue après rafraîchissement JWKS : {0}")]
+    #[error("Clé de signature inconnue après rafraîchissement JWKS: {0}")]
     UnknownKey(String),
     #[error("Service d'authentification non disponible (aucun cache JWKS ni clé PEM)")]
     Unavailable,
@@ -940,7 +940,7 @@ fn auth_rejection(status: StatusCode, detail: &str) -> Response {
 fn auth_rejection_for(err: AuthError) -> Response {
     match err {
         // Parité auth.py:559-567 : expiré → « Token expiré », invalide →
-        // « Token invalide : … », kid inconnu → « Clé de signature
+        // « Token invalide: … », kid inconnu → « Clé de signature
         // inconnue… » — le détail EST le message de l'erreur (401 +
         // WWW-Authenticate: Bearer), pas un message générique.
         AuthError::Expired | AuthError::Invalid(_) | AuthError::UnknownKey(_) => {
