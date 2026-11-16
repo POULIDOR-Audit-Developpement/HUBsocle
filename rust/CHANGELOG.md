@@ -13,6 +13,15 @@ Matrice de compatibilité (socle Python ↔ hub-client Rust) :
 ## [0.1.0] - 2026-11-15
 
 ### Fixed
+- **Dialecte items = app générée (fix « s.map is not a function »)** :
+  `app-skeleton` réaligné sur le template INITIALISE v2 (BACKEND_ROUTES_ITEMS /
+  BACKEND_MIGRATION) — table `app_items` (id uuid4, name, owner, created_at),
+  require_role(USER) sur 4 handlers, liste = tableau nu cloisonné owner
+  (created_at DESC), 422 « Nom trop long : n caractères (maximum m) » +
+  string_too_short sur name vide, messages byte-exact (« Item introuvable »,
+  « Action réservée au propriétaire », « Item supprimé »), PAS de PUT ; le
+  frontend généré (App.jsx : items.map, POST {name}, DELETE {id}) consomme
+  exactement ce contrat.
 - `init_logging` : whitelist des niveaux valides (`error|warn|info|debug|trace|off`,
   casse-insensible) avant construction du `EnvFilter` — un niveau invalide
   (ex. `LOG_LEVEL=INF0`) retombe sur `INFO` au lieu de produire un filtre

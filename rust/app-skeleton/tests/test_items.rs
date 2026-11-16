@@ -1,25 +1,28 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 POULIDOR Audit & Développement (Valérian Poulidor)
 
-//! Tests du squelette `app-skeleton` — miroir EXACT des 7 tests canari
-//! (`docs/REFERENCE-APP-FINE.md` §7, canari `canary-socle`) :
+//! Tests du squelette `app-skeleton` — miroir EXACT du jeu canari
+//! (7 tests, REFERENCE-APP-FINE.md §7) + gates auth réalignés G7.
 //!
-//! 1. `test_health_exposes_socle_version` — health 200, `socle_version`.
-//! 2. `test_create_item_visible_by_independent_session` — **2-sessions** :
-//!    le POST passe par un Pool A, la lecture immédiate par un Pool B
-//!    indépendant sur la MÊME base → écriture visible (preuve du commit
-//!    sans transaction pendante — miroir du test 2-sessions canari ; la
-//!    règle « jamais `:memory:` » SQLite devient « deux pools distincts »,
-//!    un pool sqlx peut garder une transaction ouverte invisible de l'autre).
-//! 3. `test_create_item_via_api_201` — POST 201 + visible en liste.
-//! 4. `test_list_items_filtered_by_owner` — cloisonnement owner.
-//! 5. `test_create_item_name_too_long_422` — garde `ITEMS_MAX_NAME_LENGTH`
-//!    lue via Config → 422, message contenant la limite.
-//! 6. `test_get_unknown_item_404` — 404 propre.
-//! 7. `test_delete_item_then_404` — DELETE 200 puis GET 404.
+//! DIALECTE DE L'APP GÉNÉRÉE (vérité terrain INITIALISE v2 :
+//! BACKEND_ROUTES_ITEMS / BACKEND_MIGRATION / App.jsx) — PAS le modèle démo
+//! du socle :
+//! - table `app_items` (id VARCHAR(36) uuid4, name, owner, created_at) ;
+//! - require_role(USER) sur les 4 handlers (401 sans token = message auth
+//!   hub-client réaligné G7 « Token d'authentification requis » ; 403
+//!   rôle insuffisant = « Rôle insuffisant. Requis: user, Actuel: viewer ») ;
+//! - liste = TABLEAU NU, cloisonnement owner total, ORDER created_at DESC ;
+//! - garde ITEMS_MAX_NAME_LENGTH (Config, défaut 120) → 422 string ;
+//!   name vide → 422 pydantic string_too_short (Field min_length 1) ;
+//! - PAS de PUT ; messages byte-exact (« Item introuvable », « Action
+//!   réservée au propriétaire », « Item supprimé »).
 //!
 //! Harness : RSA fixtures + wiremock (JWKS) + PostgreSQL réel jetable
-//! (patterns des tests hub-client ; skip gracieux sans `DATABASE_URL`).
+//! (patterns hub-client ; skip gracieux sans `DATABASE_URL`). Le test
+//! 2-sessions (deux Pools indépendants sur la même base) prouve le commit
+//! explicite — chaque écriture est un statement sqlx unique auto-commité
+//! AVANT la réponse (visible immédiatement par une session indépendante,
+//! miroir « commit en dernière instruction du handler » Python).
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -59,7 +62,7 @@ fn map(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
 }
 
 /// Config déterministe : Hub simulé (wiremock), POSTGRES_HOST non résolvable
-/// (build() → pool paresseux), APP_SOCLE_TARGET déclarée (test 1).
+/// (pool paresseux), APP_SOCLE_TARGET déclarée (test 1).
 fn test_config(server: &MockServer) -> BTreeMap<String, String> {
     let uri = server.uri();
     let rest = uri.strip_prefix("http://").expect("uri http://");
@@ -169,7 +172,7 @@ async fn state_with_jwks(
     state
 }
 
-/// Router complet du squelette (core + backup socle + items démo) — même
+/// Router complet du squelette (core + backup socle + items) — même
 /// assemblage que main.rs.
 fn skeleton_router(state: Arc<AppState>) -> Router {
     create_router(state.clone(), items_router(state))
@@ -180,7 +183,6 @@ fn skeleton_router(state: Arc<AppState>) -> Router {
 // ---------------------------------------------------------------------------
 
 struct TestDb {
-    admin: PgPool,
     url: String,
     name: String,
 }
@@ -197,11 +199,18 @@ fn swap_dbname(url: &str, dbname: &str) -> String {
     }
 }
 
-async fn setup_test_db() -> Option<TestDb> {
-    let base = std::env::var("DATABASE_URL")
+fn base_url() -> String {
+    std::env::var("DATABASE_URL")
         .or_else(|_| std::env::var("HUB_TEST_DATABASE_URL"))
-        .ok()
-        .filter(|u| !u.is_empty())?;
+        .unwrap_or_default()
+}
+
+async fn setup_test_db() -> Option<TestDb> {
+    let base = base_url();
+    if base.is_empty() {
+        eprintln!("⏭️ SKIP test items : DATABASE_URL absent");
+        return None;
+    }
     let admin = match PgPool::connect(&base).await {
         Ok(pool) => pool,
         Err(err) => {
@@ -218,13 +227,24 @@ async fn setup_test_db() -> Option<TestDb> {
         .await
     {
         eprintln!("⏭️ SKIP test items : CREATE DATABASE impossible ({err})");
+        admin.close().await;
         return None;
     }
-    let url = swap_dbname(&base, &name);
-    Some(TestDb { admin, url, name })
+    admin.close().await;
+    Some(TestDb {
+        url: swap_dbname(&base, &name),
+        name,
+    })
 }
 
-/// Migrations de l'app (001 items) + crate socle (090+ outbox) — même
+/// Pool indépendant sur la MÊME base (test 2-sessions : un pool peut garder
+/// une transaction ouverte invisible d'un pool distinct — l'écriture ne doit
+/// être visible que si elle est COMMITée).
+async fn fresh_pool(url: &str) -> PgPool {
+    PgPool::connect(url).await.expect("pool indépendant")
+}
+
+/// Migrations de l'app (001 app_items) + crate socle (090+ outbox) — même
 /// fusion de dossiers que run_lifespan.
 async fn apply_app_migrations(pool: &PgPool) {
     let crate_migrations =
@@ -235,34 +255,14 @@ async fn apply_app_migrations(pool: &PgPool) {
         .expect("migrations app + crate");
 }
 
-impl TestDb {
-    /// Pool indépendant sur la MÊME base (test 2-sessions : un pool peut
-    /// garder une transaction ouverte invisible d'un pool distinct —
-    /// l'écriture ne doit être visible que si elle est COMMITée).
-    async fn fresh_pool(&self) -> PgPool {
-        PgPool::connect(&self.url).await.expect("pool indépendant")
-    }
-
-    async fn teardown(self) {
-        self.admin.close().await;
-        // Les pools de test sont fermés par leurs tests (close() du pool
-        // injecté à stop_lifespan-equivalent) ; le DROP reste FORCÉ.
-        let admin = PgPool::connect(&swap_dbname(
-            &std::env::var("DATABASE_URL")
-                .or_else(|_| std::env::var("HUB_TEST_DATABASE_URL"))
-                .unwrap_or_default(),
-            "postgres",
-        ))
+async fn teardown_db(name: &str) {
+    let admin = PgPool::connect(&swap_dbname(&base_url(), "postgres"))
         .await
         .expect("admin reconnect");
-        let _ = sqlx::query(&format!(
-            "DROP DATABASE IF EXISTS {} WITH (FORCE)",
-            self.name
-        ))
+    let _ = sqlx::query(&format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)"))
         .execute(&admin)
         .await;
-        admin.close().await;
-    }
+    admin.close().await;
 }
 
 // ---------------------------------------------------------------------------
@@ -286,7 +286,7 @@ async fn test_health_exposes_socle_version() {
 }
 
 // ---------------------------------------------------------------------------
-// Test 2 — le 2-sessions : écriture du Pool A visible par le Pool B
+// Test 2 — le 2-sessions : écriture COMMITée visible par un Pool indépendant
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
@@ -298,7 +298,7 @@ async fn test_create_item_visible_by_independent_session() {
     let key = generate_key();
 
     // Pool A : sert le routeur (handlers). Pool B : lecture INDÉPENDANTE.
-    let pool_a = db.fresh_pool().await;
+    let pool_a = fresh_pool(&db.url).await;
     apply_app_migrations(&pool_a).await;
     let state = state_with_jwks(&server, pool_a, &key, test_config(&server)).await;
     let router = skeleton_router(state.clone());
@@ -310,16 +310,17 @@ async fn test_create_item_visible_by_independent_session() {
             "POST",
             "/api/items",
             Some(&token),
-            Some(json!({"title": "item 2-sessions", "is_public": false})),
+            Some(json!({"name": "item 2-sessions"})),
         ),
     )
     .await;
     assert_eq!(status, StatusCode::CREATED, "POST 201 : {body}");
 
-    // Pool B indépendant, lecture IMMÉDIATE : l'écriture est déjà COMMITée
-    // (aucune transaction pendante après la réponse — cœur du test canari).
-    let pool_b = db.fresh_pool().await;
-    let row: (String, String) = sqlx::query_as("SELECT title, owner FROM items WHERE title = $1")
+    // Pool B indépendant, lecture IMMÉDIATE sur app_items : l'écriture est
+    // déjà COMMITée (aucune transaction pendante après la réponse — cœur
+    // du test canari, preuve du « commit explicite » du dialecte généré).
+    let pool_b = fresh_pool(&db.url).await;
+    let row: (String, String) = sqlx::query_as("SELECT name, owner FROM app_items WHERE name = $1")
         .bind("item 2-sessions")
         .fetch_one(&pool_b)
         .await
@@ -329,11 +330,11 @@ async fn test_create_item_visible_by_independent_session() {
 
     pool_b.close().await;
     state.pool.close().await;
-    db.teardown().await;
+    teardown_db(&db.name).await;
 }
 
 // ---------------------------------------------------------------------------
-// Test 3 — POST via l'API : 201 + visible en liste
+// Test 3 — POST via l'API : 201 shape ItemResponse + visible en liste
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
@@ -343,7 +344,7 @@ async fn test_create_item_via_api_201() {
     };
     let server = MockServer::start().await;
     let key = generate_key();
-    let pool = db.fresh_pool().await;
+    let pool = fresh_pool(&db.url).await;
     apply_app_migrations(&pool).await;
     let state = state_with_jwks(&server, pool, &key, test_config(&server)).await;
     let router = skeleton_router(state.clone());
@@ -355,35 +356,41 @@ async fn test_create_item_via_api_201() {
             "POST",
             "/api/items",
             Some(&token),
-            Some(json!({"title": "Via API", "description": "desc", "is_public": true})),
+            Some(json!({"name": "Via API"})),
         ),
     )
     .await;
     assert_eq!(status, StatusCode::CREATED);
-    assert_eq!(body["title"], "Via API");
+    // Shape ItemResponse EXACTE (schemas.py canari) : 4 champs, id uuid4.
+    let obj = body.as_object().expect("objet JSON");
+    assert_eq!(
+        obj.keys().collect::<Vec<_>>(),
+        vec!["id", "name", "owner", "created_at"],
+        "shape ItemResponse exacte : {body}"
+    );
+    assert_eq!(body["name"], "Via API");
     assert_eq!(body["owner"], "alice");
-    assert_eq!(body["is_public"], true);
-    assert_eq!(body["description"], "desc");
-    assert!(body["id"].is_i64(), "id entier (miroir socle)");
-    assert!(body["created_at"].is_string());
-    assert!(body["updated_at"].is_string());
+    assert_eq!(
+        body["id"].as_str().unwrap().len(),
+        36,
+        "id VARCHAR(36) uuid4"
+    );
 
-    // Visible en liste du même owner (publics + siens) — shape
-    // PaginatedResponse (miroir hub_socle.routes.items, ruling fix round 1).
+    // Visible en liste (array nue).
     let (status, list) = serve(router, request("GET", "/api/items", Some(&token), None)).await;
     assert_eq!(status, StatusCode::OK);
-    let items = list["items"].as_array().expect("liste d'items");
+    let items = list.as_array().expect("tableau nu");
     assert!(
-        items.iter().any(|i| i["title"] == "Via API"),
+        items.iter().any(|i| i["name"] == "Via API"),
         "item créé visible en liste : {list}"
     );
 
     state.pool.close().await;
-    db.teardown().await;
+    teardown_db(&db.name).await;
 }
 
 // ---------------------------------------------------------------------------
-// Test 4 — cloisonnement owner sur la liste
+// Test 4 — cloisonnement owner sur la liste + ORDER created_at DESC
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
@@ -393,7 +400,7 @@ async fn test_list_items_filtered_by_owner() {
     };
     let server = MockServer::start().await;
     let key = generate_key();
-    let pool = db.fresh_pool().await;
+    let pool = fresh_pool(&db.url).await;
     apply_app_migrations(&pool).await;
     let state = state_with_jwks(&server, pool, &key, test_config(&server)).await;
     let router = skeleton_router(state.clone());
@@ -401,336 +408,74 @@ async fn test_list_items_filtered_by_owner() {
     let alice = token_for(&key, "alice", "user");
     let bob = token_for(&key, "bob", "user");
 
-    // alice : un item privé + un public.
-    for payload in [
-        json!({"title": "alice privé", "is_public": false}),
-        json!({"title": "alice public", "is_public": true}),
-    ] {
+    for (sub, name) in [("alice", "alice 1"), ("alice", "alice 2"), ("bob", "bob 1")] {
+        let token = if sub == "alice" { &alice } else { &bob };
         let (status, body) = serve(
             router.clone(),
-            request("POST", "/api/items", Some(&alice), Some(payload)),
+            request(
+                "POST",
+                "/api/items",
+                Some(token),
+                Some(json!({"name": name})),
+            ),
         )
         .await;
         assert_eq!(status, StatusCode::CREATED, "{body}");
     }
-    // bob : un item privé.
-    let (status, _) = serve(
-        router.clone(),
-        request(
-            "POST",
-            "/api/items",
-            Some(&bob),
-            Some(json!({"title": "bob privé", "is_public": false})),
-        ),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED);
 
-    // Liste alice : publics + SIENS seulement (cloisonnement owner == sub).
+    // Cloisonnement TOTAL : alice ne voit que SES items (pas d'is_public —
+    // dialecte app générée : les items d'autrui n'existent pas pour moi).
     let (_, list) = serve(
         router.clone(),
         request("GET", "/api/items", Some(&alice), None),
     )
     .await;
-    let titles: Vec<&str> = list["items"]
+    let names: Vec<&str> = list
         .as_array()
-        .expect("liste")
+        .expect("tableau nu")
         .iter()
-        .filter_map(|i| i["title"].as_str())
+        .filter_map(|i| i["name"].as_str())
         .collect();
-    assert!(titles.contains(&"alice privé"), "{titles:?}");
-    assert!(titles.contains(&"alice public"), "{titles:?}");
-    assert!(
-        !titles.contains(&"bob privé"),
-        "l'item privé d'autrui ne fuit jamais : {titles:?}"
-    );
+    assert_eq!(names.len(), 2, "cloisonnement owner total : {list:?}");
+    assert!(names.contains(&"alice 1") && names.contains(&"alice 2"));
+    assert!(!names.contains(&"bob 1"), "l'item d'autrui ne fuit jamais");
 
-    // Anonyme : publics uniquement.
-    let (_, list) = serve(router.clone(), request("GET", "/api/items", None, None)).await;
-    let titles: Vec<&str> = list["items"]
+    // Anonyme : 401 (require_role('user') sur TOUT le router — dialecte
+    // canari), message auth hub-client réaligné G7.
+    let (status, body) = serve(router.clone(), request("GET", "/api/items", None, None)).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(body["detail"], "Token d'authentification requis");
+
+    // ORDER created_at DESC : « alice 1 » reculée d'une heure → « alice 2 »
+    // en tête (le lien created_at identique au même instant rend l'ordre
+    // ambigu — on force l'écart par SQL pour pinner la clause ORDER BY).
+    let pool_check = fresh_pool(&db.url).await;
+    sqlx::query(
+        "UPDATE app_items SET created_at = NOW() - INTERVAL '1 hour' WHERE name = 'alice 1'",
+    )
+    .execute(&pool_check)
+    .await
+    .expect("update created_at");
+    pool_check.close().await;
+    let (_, list) = serve(
+        router.clone(),
+        request("GET", "/api/items", Some(&alice), None),
+    )
+    .await;
+    let names: Vec<&str> = list
         .as_array()
-        .expect("liste")
+        .expect("tableau nu")
         .iter()
-        .filter_map(|i| i["title"].as_str())
+        .filter_map(|i| i["name"].as_str())
         .collect();
-    assert_eq!(titles, vec!["alice public"], "anon = publics seuls");
-
-    // Admin : tout.
-    let admin = token_for(&key, "boss", "admin");
-    let (_, list) = serve(router, request("GET", "/api/items", Some(&admin), None)).await;
-    let titles: Vec<&str> = list["items"]
-        .as_array()
-        .expect("liste")
-        .iter()
-        .filter_map(|i| i["title"].as_str())
-        .collect();
-    assert!(
-        titles.contains(&"alice privé"),
-        "admin voit tout : {titles:?}"
-    );
-    assert!(
-        titles.contains(&"bob privé"),
-        "admin voit tout : {titles:?}"
-    );
+    assert_eq!(names, vec!["alice 2", "alice 1"], "ORDER created_at DESC");
 
     state.pool.close().await;
-    db.teardown().await;
+    teardown_db(&db.name).await;
 }
 
 // ---------------------------------------------------------------------------
-// Fix round 1 I-3 — shape PaginatedResponse (miroir hub_socle.routes.items)
-// ---------------------------------------------------------------------------
-
-#[tokio::test]
-async fn test_list_shape_paginated_response() {
-    let Some(db) = setup_test_db().await else {
-        return;
-    };
-    let server = MockServer::start().await;
-    let key = generate_key();
-    let pool = db.fresh_pool().await;
-    apply_app_migrations(&pool).await;
-    let state = state_with_jwks(&server, pool, &key, test_config(&server)).await;
-    let router = skeleton_router(state.clone());
-
-    let alice = token_for(&key, "alice", "user");
-    for n in 1..=3 {
-        let (status, _) = serve(
-            router.clone(),
-            request(
-                "POST",
-                "/api/items",
-                Some(&alice),
-                Some(json!({"title": format!("item {n}"), "is_public": true})),
-            ),
-        )
-        .await;
-        assert_eq!(status, StatusCode::CREATED);
-    }
-
-    // Shape EXACTE PaginatedResponse (schemas_core.py:96-102) : 5 champs.
-    let (status, body) = serve(
-        router.clone(),
-        request("GET", "/api/items?page=1&per_page=2", None, None),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    let obj = body.as_object().expect("objet paginé");
-    assert_eq!(
-        obj.keys().collect::<Vec<_>>(),
-        vec!["items", "total", "page", "per_page", "pages"],
-        "shape PaginatedResponse exacte : {obj:?}"
-    );
-    assert_eq!(body["total"], 3);
-    assert_eq!(body["page"], 1);
-    assert_eq!(body["per_page"], 2);
-    // pages = ceil(total/per_page) = (3+2-1)/2 = 2 (parité (total+per_page-1)//per_page).
-    assert_eq!(body["pages"], 2);
-    assert_eq!(body["items"].as_array().unwrap().len(), 2);
-
-    // Dernière page : 1 item restant, total/pages invariants.
-    let (status, body) = serve(
-        router.clone(),
-        request("GET", "/api/items?page=2&per_page=2", None, None),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(body["total"], 3);
-    assert_eq!(body["page"], 2);
-    assert_eq!(body["pages"], 2);
-    assert_eq!(body["items"].as_array().unwrap().len(), 1);
-
-    // Sans paramètres : défauts 1/20 (Query(1, ge=1) / Query(20, ge=1, le=100)).
-    let (status, body) = serve(router, request("GET", "/api/items", None, None)).await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(body["page"], 1);
-    assert_eq!(body["per_page"], 20);
-    assert_eq!(body["pages"], 1, "ceil(3/20) = 1");
-
-    state.pool.close().await;
-    db.teardown().await;
-}
-
-// ---------------------------------------------------------------------------
-// Fix round 1 I-2 — Query hors bornes → 422 shape FastAPI (jamais de clamp)
-// ---------------------------------------------------------------------------
-
-#[tokio::test]
-async fn test_list_query_validation_422() {
-    let Some(db) = setup_test_db().await else {
-        return;
-    };
-    let server = MockServer::start().await;
-    let key = generate_key();
-    let pool = db.fresh_pool().await;
-    apply_app_migrations(&pool).await;
-    let state = state_with_jwks(&server, pool, &key, test_config(&server)).await;
-    let router = skeleton_router(state.clone());
-
-    // page=0 (Query ge=1) : 422, shape pydantic v2 exacte (ground truth
-    // FastAPI : input string brut, ctx inclus, loc ["query", <champ>]).
-    let (status, body) = serve(
-        router.clone(),
-        request("GET", "/api/items?page=0", None, None),
-    )
-    .await;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
-    assert_eq!(
-        body,
-        json!({"detail": [{
-            "type": "greater_than_equal",
-            "loc": ["query", "page"],
-            "msg": "Input should be greater than or equal to 1",
-            "input": "0",
-            "ctx": {"ge": 1},
-        }]}),
-        "page=0 → 422 FastAPI exact : {body}"
-    );
-
-    // per_page=500 (Query le=100).
-    let (status, body) = serve(
-        router.clone(),
-        request("GET", "/api/items?per_page=500", None, None),
-    )
-    .await;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
-    assert_eq!(
-        body,
-        json!({"detail": [{
-            "type": "less_than_equal",
-            "loc": ["query", "per_page"],
-            "msg": "Input should be less than or equal to 100",
-            "input": "500",
-            "ctx": {"le": 100},
-        }]}),
-    );
-
-    // per_page=0 (ge=1).
-    let (status, body) = serve(
-        router.clone(),
-        request("GET", "/api/items?per_page=0", None, None),
-    )
-    .await;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
-    assert_eq!(
-        body["detail"][0],
-        json!({
-            "type": "greater_than_equal",
-            "loc": ["query", "per_page"],
-            "msg": "Input should be greater than or equal to 1",
-            "input": "0",
-            "ctx": {"ge": 1},
-        }),
-    );
-
-    // page non entière : int_parsing (miroir FastAPI, input string, sans ctx).
-    let (status, body) = serve(
-        router.clone(),
-        request("GET", "/api/items?page=abc", None, None),
-    )
-    .await;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
-    assert_eq!(
-        body["detail"][0],
-        json!({
-            "type": "int_parsing",
-            "loc": ["query", "page"],
-            "msg": "Input should be a valid integer, unable to parse string as an integer",
-            "input": "abc",
-        }),
-    );
-
-    // Erreurs multiples : les DEUX champs (ordre pydantic : page puis per_page).
-    let (status, body) = serve(
-        router.clone(),
-        request("GET", "/api/items?page=0&per_page=500", None, None),
-    )
-    .await;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
-    let errors = body["detail"].as_array().expect("detail array");
-    assert_eq!(errors.len(), 2, "erreurs cumulées : {body}");
-    assert_eq!(errors[0]["loc"][1], "page");
-    assert_eq!(errors[1]["loc"][1], "per_page");
-
-    // Valeurs valides en bord : page=1, per_page=1 et per_page=100 → 200.
-    for query in ["page=1", "per_page=1", "per_page=100"] {
-        let (status, _) = serve(
-            router.clone(),
-            request("GET", &format!("/api/items?{query}"), None, None),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK, "{query}");
-    }
-
-    state.pool.close().await;
-    db.teardown().await;
-}
-
-// ---------------------------------------------------------------------------
-// T13 — id de path non numérique → 422 shape pydantic (parité FastAPI
-// `item_id: int`), JAMAIS un 404 (divergence arbitrée G7)
-// ---------------------------------------------------------------------------
-
-#[tokio::test]
-async fn test_get_item_non_numeric_id_422() {
-    let Some(db) = setup_test_db().await else {
-        return;
-    };
-    let server = MockServer::start().await;
-    let key = generate_key();
-    let pool = db.fresh_pool().await;
-    apply_app_migrations(&pool).await;
-    let state = state_with_jwks(&server, pool, &key, test_config(&server)).await;
-    let router = skeleton_router(state.clone());
-
-    // GET / PUT (body valide — sinon le rejet Json axum masque le parse
-    // path) / DELETE : la shape 422 pydantic est servie à chaque fois.
-    let (status, body) = serve(router.clone(), request("GET", "/api/items/abc", None, None)).await;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
-    assert_eq!(
-        body["detail"][0],
-        json!({
-            "type": "int_parsing",
-            "loc": ["path", "item_id"],
-            "msg": "Input should be a valid integer, unable to parse string as an integer",
-            "input": "abc",
-        }),
-        "shape pydantic path exacte (GET)"
-    );
-
-    let put_body = Some(json!({"title": "x"}));
-    let (status, body) = serve(
-        router.clone(),
-        request(
-            "PUT",
-            "/api/items/abc",
-            Some(&token_for(&key, "alice", "user")),
-            put_body,
-        ),
-    )
-    .await;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
-    assert_eq!(body["detail"][0]["loc"], json!(["path", "item_id"]));
-
-    let (status, body) = serve(
-        router,
-        request(
-            "DELETE",
-            "/api/items/abc",
-            Some(&token_for(&key, "alice", "user")),
-            None,
-        ),
-    )
-    .await;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
-    assert_eq!(body["detail"][0]["type"], "int_parsing");
-
-    state.pool.close().await;
-    db.teardown().await;
-}
-
-// ---------------------------------------------------------------------------
-// Test 5 — garde ITEMS_MAX_NAME_LENGTH (Config) → 422 avec la limite
+// Test 5 — garde ITEMS_MAX_NAME_LENGTH (Config) → 422 string avec la limite
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
@@ -741,17 +486,12 @@ async fn test_create_item_name_too_long_422() {
     let server = MockServer::start().await;
     let key = generate_key();
 
-    // Config test : limite abaissée (5) — prouve la lecture via Config
-    // (le message 422 doit contenir CETTE valeur).
+    // Config test : limite abaissée (5) — le message 422 doit contenir
+    // CETTE valeur (lecture via Config extra).
     let mut cfg_map = test_config(&server);
     cfg_map.insert("ITEMS_MAX_NAME_LENGTH".to_string(), "5".to_string());
-    assert_eq!(
-        Config::from_map(&cfg_map).items_max_name_length,
-        5,
-        "Config extra lue"
-    );
 
-    let pool = db.fresh_pool().await;
+    let pool = fresh_pool(&db.url).await;
     apply_app_migrations(&pool).await;
     let state = state_with_jwks(&server, pool, &key, cfg_map).await;
     let router = skeleton_router(state.clone());
@@ -763,40 +503,60 @@ async fn test_create_item_name_too_long_422() {
             "POST",
             "/api/items",
             Some(&token),
-            Some(json!({"title": "bien trop long"})),
+            Some(json!({"name": "bien trop long"})),
         ),
     )
     .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
-    let detail = body["detail"].as_str().expect("detail texte");
-    assert!(
-        detail.contains('5'),
-        "le message contient la limite Config : {detail}"
-    );
-    assert!(
-        detail.contains("trop long"),
-        "miroir canari « Nom trop long » : {detail}"
+    assert_eq!(
+        body,
+        json!({"detail": "Nom trop long : 14 caractères (maximum 5)"}),
+        "message byte-exact du template (f-string Python) : {body}"
     );
 
     // Dans la limite → 201 (la garde ne rejette que l'excès).
     let (status, _) = serve(
-        router,
+        router.clone(),
         request(
             "POST",
             "/api/items",
             Some(&token),
-            Some(json!({"title": "court"})),
+            Some(json!({"name": "court"})),
         ),
     )
     .await;
     assert_eq!(status, StatusCode::CREATED);
 
+    // name VIDE → 422 shape pydantic (Field min_length=1, miroir canari).
+    let (status, body) = serve(
+        router,
+        request(
+            "POST",
+            "/api/items",
+            Some(&token),
+            Some(json!({"name": ""})),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(
+        body,
+        json!({"detail": [{
+            "type": "string_too_short",
+            "loc": ["body", "name"],
+            "msg": "String should have at least 1 character",
+            "input": "",
+            "ctx": {"min_length": 1},
+        }]}),
+        "Field(name, min_length=1) → shape pydantic v2 : {body}"
+    );
+
     state.pool.close().await;
-    db.teardown().await;
+    teardown_db(&db.name).await;
 }
 
 // ---------------------------------------------------------------------------
-// Test 6 — GET {id} inconnu : 404 propre
+// Test 6 — GET {id} : 404 « Item introuvable » + 403 « Action réservée »
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
@@ -806,29 +566,51 @@ async fn test_get_unknown_item_404() {
     };
     let server = MockServer::start().await;
     let key = generate_key();
-    let pool = db.fresh_pool().await;
+    let pool = fresh_pool(&db.url).await;
     apply_app_migrations(&pool).await;
     let state = state_with_jwks(&server, pool, &key, test_config(&server)).await;
     let router = skeleton_router(state.clone());
 
-    let token = token_for(&key, "alice", "user");
-    let (status, body) = serve(
-        router,
-        request("GET", "/api/items/999999", Some(&token), None),
+    let alice = token_for(&key, "alice", "user");
+    let bob = token_for(&key, "bob", "user");
+
+    // Item absent : 404 « Item introuvable » (byte-exact canari) — un id
+    // non-uuid répond pareil (item_id: str côté Python, pas de parse).
+    for id in ["00000000-0000-0000-0000-000000000000", "pas-un-uuid"] {
+        let uri = format!("/api/items/{id}");
+        let (status, body) = serve(router.clone(), request("GET", &uri, Some(&alice), None)).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{id}");
+        assert_eq!(body, json!({"detail": "Item introuvable"}), "{id}");
+    }
+
+    // Item d'autrui : 403 « Action réservée au propriétaire » (byte-exact
+    // _get_owned_item — le détail d'autrui ne fuit pas son contenu).
+    let (status, created) = serve(
+        router.clone(),
+        request(
+            "POST",
+            "/api/items",
+            Some(&alice),
+            Some(json!({"name": "secret alice"})),
+        ),
     )
     .await;
-    assert_eq!(status, StatusCode::NOT_FOUND);
-    assert_eq!(
-        body["detail"], "Item non trouvé",
-        "message socle exact (M-2)"
-    );
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let uri = format!("/api/items/{}", created["id"].as_str().unwrap());
+    let (status, body) = serve(router.clone(), request("GET", &uri, Some(&bob), None)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body, json!({"detail": "Action réservée au propriétaire"}));
+
+    // Owner → 200.
+    let (status, _) = serve(router, request("GET", &uri, Some(&alice), None)).await;
+    assert_eq!(status, StatusCode::OK);
 
     state.pool.close().await;
-    db.teardown().await;
+    teardown_db(&db.name).await;
 }
 
 // ---------------------------------------------------------------------------
-// Test 7 — DELETE 200 {message} puis GET 404
+// Test 7 — DELETE 200 {message} puis 404 (+ 403 autrui, _get_owned_item)
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
@@ -838,408 +620,136 @@ async fn test_delete_item_then_404() {
     };
     let server = MockServer::start().await;
     let key = generate_key();
-    let pool = db.fresh_pool().await;
+    let pool = fresh_pool(&db.url).await;
     apply_app_migrations(&pool).await;
     let state = state_with_jwks(&server, pool, &key, test_config(&server)).await;
     let router = skeleton_router(state.clone());
 
     let alice = token_for(&key, "alice", "user");
+    let bob = token_for(&key, "bob", "user");
+
     let (status, body) = serve(
         router.clone(),
         request(
             "POST",
             "/api/items",
             Some(&alice),
-            Some(json!({"title": "à supprimer"})),
+            Some(json!({"name": "à supprimer"})),
         ),
     )
     .await;
     assert_eq!(status, StatusCode::CREATED, "{body}");
-    let id = body["id"].as_i64().expect("id");
-
-    // DELETE par le propriétaire → 200 {message, detail} (shape
-    // MessageResponse socle, routes/items.py:188 — fix round 1).
+    let id = body["id"].as_str().expect("id").to_string();
     let uri = format!("/api/items/{id}");
+
+    // DELETE par autrui → 403 (même helper _get_owned_item).
+    let (status, body) = serve(router.clone(), request("DELETE", &uri, Some(&bob), None)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body, json!({"detail": "Action réservée au propriétaire"}));
+
+    // DELETE par le propriétaire → 200 {message} EXACT (MessageResponse
+    // canari : message seul, PAS de champ detail).
     let (status, body) = serve(router.clone(), request("DELETE", &uri, Some(&alice), None)).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(
         body,
-        json!({
-            "message": "Item supprimé",
-            "detail": format!("Item #{id} supprimé avec succès"),
-        }),
-        "shape MessageResponse socle exacte : {body}"
+        json!({"message": "Item supprimé"}),
+        "body exact : {body}"
     );
 
-    // GET ensuite → 404 (message socle).
+    // GET ensuite → 404 « Item introuvable ».
     let (status, body) = serve(router, request("GET", &uri, Some(&alice), None)).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
-    assert_eq!(body["detail"], "Item non trouvé");
+    assert_eq!(body["detail"], "Item introuvable");
 
     state.pool.close().await;
-    db.teardown().await;
+    teardown_db(&db.name).await;
 }
 
 // ---------------------------------------------------------------------------
-// Fix round 1 M-2 — GET {id} : 404 manquant, 401 anon / 403 autrui (privé)
+// Gates auth réalignés G7 — 401 sans token sur les 4 endpoints + 403 viewer
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn test_get_item_access_parity() {
-    let Some(db) = setup_test_db().await else {
-        return;
-    };
+async fn test_requires_auth_401_on_all_endpoints() {
     let server = MockServer::start().await;
     let key = generate_key();
-    let pool = db.fresh_pool().await;
-    apply_app_migrations(&pool).await;
+    let pool =
+        hub_client::database::connect_lazy(&Arc::new(Config::from_map(&test_config(&server))));
     let state = state_with_jwks(&server, pool, &key, test_config(&server)).await;
     let router = skeleton_router(state.clone());
 
-    let alice = token_for(&key, "alice", "user");
-    let bob = token_for(&key, "bob", "user");
-    let boss = token_for(&key, "boss", "admin");
-
-    // Item PRIVÉ d'alice.
-    let (status, body) = serve(
-        router.clone(),
-        request(
-            "POST",
-            "/api/items",
-            Some(&alice),
-            Some(json!({"title": "privé alice", "is_public": false})),
-        ),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED, "{body}");
-    let private_id = body["id"].as_i64().expect("id");
-
-    // Anon → 401 « Authentification requise » (parité routes/items.py:117).
-    let uri = format!("/api/items/{private_id}");
-    let (status, body) = serve(router.clone(), request("GET", &uri, None, None)).await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED);
-    assert_eq!(body["detail"], "Authentification requise");
-
-    // Token INVALIDE → traité anonyme (parité get_optional_user) → 401.
-    let (status, body) = serve(
-        router.clone(),
-        request("GET", &uri, Some("token-invalide-signé-nulle-part"), None),
-    )
-    .await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED);
-    assert_eq!(body["detail"], "Authentification requise");
-
-    // Autrui authentifié → 403 « Accès non autorisé » (routes/items.py:119).
-    let (status, body) = serve(router.clone(), request("GET", &uri, Some(&bob), None)).await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
-    assert_eq!(body["detail"], "Accès non autorisé");
-
-    // Owner → 200. Admin → 200.
-    let (status, _) = serve(router.clone(), request("GET", &uri, Some(&alice), None)).await;
-    assert_eq!(status, StatusCode::OK);
-    let (status, _) = serve(router.clone(), request("GET", &uri, Some(&boss), None)).await;
-    assert_eq!(status, StatusCode::OK);
-
-    // Item PUBLIC : anon → 200 (aucun gate sur les publics).
-    let (status, _) = serve(
-        router.clone(),
-        request(
-            "POST",
-            "/api/items",
-            Some(&alice),
-            Some(json!({"title": "public alice", "is_public": true})),
-        ),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED);
-    let (_, list) = serve(router.clone(), request("GET", "/api/items", None, None)).await;
-    let public_items = list["items"].as_array().expect("liste");
-    assert_eq!(public_items.len(), 1, "anon ne voit que le public : {list}");
-    let public_uri = format!("/api/items/{}", public_items[0]["id"]);
-    let (status, _) = serve(router.clone(), request("GET", &public_uri, None, None)).await;
-    assert_eq!(status, StatusCode::OK, "public visible anonymement");
-
-    state.pool.close().await;
-    db.teardown().await;
-}
-
-// ---------------------------------------------------------------------------
-// Fix round 1 M-1 — PUT champ par champ (exclude_unset : null explicite →
-// NULL, absent → conservé) + messages 403 par endpoint
-// ---------------------------------------------------------------------------
-
-#[tokio::test]
-async fn test_put_fields_by_presence() {
-    let Some(db) = setup_test_db().await else {
-        return;
-    };
-    let server = MockServer::start().await;
-    let key = generate_key();
-    let pool = db.fresh_pool().await;
-    apply_app_migrations(&pool).await;
-    let state = state_with_jwks(&server, pool, &key, test_config(&server)).await;
-    let router = skeleton_router(state.clone());
-
-    let alice = token_for(&key, "alice", "user");
-    let bob = token_for(&key, "bob", "user");
-    let boss = token_for(&key, "boss", "admin");
-
-    let (status, body) = serve(
-        router.clone(),
-        request(
-            "POST",
-            "/api/items",
-            Some(&alice),
-            Some(json!({"title": "original", "description": "desc", "is_public": false})),
-        ),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED, "{body}");
-    let id = body["id"].as_i64().expect("id");
-    let uri = format!("/api/items/{id}");
-
-    // Null EXPLICITE sur description → NULL (parité exclude_unset, M-1).
-    let (status, body) = serve(
-        router.clone(),
-        request(
-            "PUT",
-            &uri,
-            Some(&alice),
-            Some(json!({"description": null})),
-        ),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body["description"], Value::Null, "null explicite → NULL");
-    assert_eq!(body["title"], "original", "champ absent → conservé");
-
-    // PUT partiel {"title"} : description conservée (absente du payload).
-    let (status, body) = serve(
-        router.clone(),
-        request("PUT", &uri, Some(&alice), Some(json!({"title": "renommé"}))),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(body["title"], "renommé");
-    assert_eq!(body["description"], Value::Null, "absent → inchangé");
-    assert_eq!(body["is_public"], false, "absent → inchangé");
-
-    // Re-positionner puis remplacer.
-    let (status, body) = serve(
-        router.clone(),
-        request(
-            "PUT",
-            &uri,
-            Some(&alice),
-            Some(json!({"description": "retour"})),
-        ),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(body["description"], "retour");
-    assert_eq!(body["title"], "renommé");
-
-    // PUT vide : aucun champ fourni → item inchangé (200, pas d'erreur).
-    let (status, body) = serve(
-        router.clone(),
-        request("PUT", &uri, Some(&alice), Some(json!({}))),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body["title"], "renommé");
-    assert_eq!(body["description"], "retour");
-
-    // 403 autrui : messages socle PAR endpoint (routes/items.py:144/180).
-    let (status, body) = serve(
-        router.clone(),
-        request("PUT", &uri, Some(&bob), Some(json!({"title": "pirate"}))),
-    )
-    .await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
-    assert_eq!(body["detail"], "Seul le propriétaire peut modifier");
-
-    let (status, body) = serve(router.clone(), request("DELETE", &uri, Some(&bob), None)).await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
-    assert_eq!(body["detail"], "Seul le propriétaire peut supprimer");
-
-    // null explicite sur colonne NOT NULL (title/is_public) → 500 : quirk
-    // socle fidèle (setattr(None) → IntegrityError en Python). L'item
-    // survit (aucune écriture partielle).
-    for payload in [json!({"title": null}), json!({"is_public": null})] {
-        let (status, _) = serve(
-            router.clone(),
-            request("PUT", &uri, Some(&alice), Some(payload.clone())),
-        )
-        .await;
-        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{payload}");
-    }
-    let (status, body) = serve(router.clone(), request("GET", &uri, Some(&alice), None)).await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(body["title"], "renommé");
-
-    // Admin : PUT autorisé (owner|admin).
-    let (status, body) = serve(
-        router.clone(),
-        request(
-            "PUT",
-            &uri,
-            Some(&boss),
-            Some(json!({"title": "admin renomme"})),
-        ),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body["title"], "admin renomme");
-
-    state.pool.close().await;
-    db.teardown().await;
-}
-
-// ---------------------------------------------------------------------------
-// Ledger G7 « PUT no-op updated_at » — des valeurs fournies IDENTIQUES ne
-// déclenchent aucune écriture (parité SQLAlchemy : setattr identique n'est
-// pas dirty) : updated_at intact.
-// ---------------------------------------------------------------------------
-
-#[tokio::test]
-async fn test_put_same_value_noop_updated_at() {
-    let Some(db) = setup_test_db().await else {
-        return;
-    };
-    let server = MockServer::start().await;
-    let key = generate_key();
-    let pool = db.fresh_pool().await;
-    apply_app_migrations(&pool).await;
-    let state = state_with_jwks(&server, pool, &key, test_config(&server)).await;
-    let router = skeleton_router(state.clone());
-
-    let alice = token_for(&key, "alice", "user");
-    let (status, body) = serve(
-        router.clone(),
-        request(
-            "POST",
-            "/api/items",
-            Some(&alice),
-            Some(json!({"title": "stable", "description": Value::Null, "is_public": true})),
-        ),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED, "{body}");
-    let uri = format!("/api/items/{}", body["id"].as_i64().expect("id"));
-    let updated_before = body["updated_at"].as_str().expect("updated_at");
-
-    // Chaque PUT ci-dessous ne CHANGE rien : title identique, description
-    // null sur NULL déjà en base, is_public identique.
-    for payload in [
-        json!({"title": "stable"}),
-        json!({"description": Value::Null}),
-        json!({"is_public": true}),
-        json!({}),
-    ] {
+    // Aucun DB requis : le gate require_role répond AVANT tout accès SQL.
+    let cases = [
+        ("GET", "/api/items"),
+        ("POST", "/api/items"),
+        ("GET", "/api/items/00000000-0000-0000-0000-000000000000"),
+        ("DELETE", "/api/items/00000000-0000-0000-0000-000000000000"),
+    ];
+    for (method, uri) in cases {
         let (status, body) = serve(
             router.clone(),
-            request("PUT", &uri, Some(&alice), Some(payload.clone())),
+            request(
+                method,
+                uri,
+                None,
+                if method == "POST" {
+                    Some(json!({"name": "x"}))
+                } else {
+                    None
+                },
+            ),
         )
         .await;
-        assert_eq!(status, StatusCode::OK, "{payload}: {body}");
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{method} {uri}");
         assert_eq!(
-            body["updated_at"].as_str().expect("updated_at"),
-            updated_before,
-            "PUT no-op {payload} : updated_at NE doit PAS bouger"
+            body["detail"], "Token d'authentification requis",
+            "{method} {uri} — message hub-client réaligné G7"
         );
     }
 
-    // Preuve inverse : un vrai changement bouscule updated_at.
-    let (status, body) = serve(
-        router,
-        request("PUT", &uri, Some(&alice), Some(json!({"title": "changé"}))),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    assert_ne!(
-        body["updated_at"].as_str().expect("updated_at"),
-        updated_before,
-        "un changement réel bump updated_at"
-    );
-
     state.pool.close().await;
-    db.teardown().await;
 }
 
-// ---------------------------------------------------------------------------
-// Ledger G7 « title min_length=1 / max_length=255 » — contraintes pydantic
-// ItemBase servies en 422 array shape v2 (avant la garde ITEMS_MAX).
-// ---------------------------------------------------------------------------
-
 #[tokio::test]
-async fn test_title_pydantic_constraints_422() {
-    let Some(db) = setup_test_db().await else {
-        return;
-    };
+async fn test_viewer_role_403() {
     let server = MockServer::start().await;
     let key = generate_key();
-    let pool = db.fresh_pool().await;
-    apply_app_migrations(&pool).await;
+    let pool =
+        hub_client::database::connect_lazy(&Arc::new(Config::from_map(&test_config(&server))));
     let state = state_with_jwks(&server, pool, &key, test_config(&server)).await;
     let router = skeleton_router(state.clone());
 
-    let alice = token_for(&key, "alice", "user");
-    let long_title = "x".repeat(256);
-
-    // Titre vide → string_too_short (loc body/title, ctx min_length 1).
+    // Rôle viewer < user requis : 403 « Rôle insuffisant. Requis: user,
+    // Actuel: viewer » (format exact auth.py:848-853, réaligné G7).
+    let viewer = token_for(&key, "viewer1", "viewer");
     let (status, body) = serve(
         router.clone(),
-        request(
-            "POST",
-            "/api/items",
-            Some(&alice),
-            Some(json!({"title": ""})),
-        ),
+        request("GET", "/api/items", Some(&viewer), None),
     )
     .await;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(status, StatusCode::FORBIDDEN);
     assert_eq!(
-        body["detail"][0],
-        json!({
-            "type": "string_too_short",
-            "loc": ["body", "title"],
-            "msg": "String should have at least 1 character",
-            "input": "",
-            "ctx": {"min_length": 1},
-        }),
-        "shape pydantic v2 string_too_short"
+        body,
+        json!({"detail": "Rôle insuffisant. Requis: user, Actuel: viewer"}),
     );
 
-    // Titre 256 → string_too_long (ctx max_length 255) — AVANT la garde
-    // ITEMS_MAX (l'ordre Python est validation pydantic puis handler).
+    // POST même gate.
     let (status, body) = serve(
-        router.clone(),
+        router,
         request(
             "POST",
             "/api/items",
-            Some(&alice),
-            Some(json!({"title": long_title})),
+            Some(&viewer),
+            Some(json!({"name": "x"})),
         ),
     )
     .await;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
-    assert_eq!(body["detail"][0]["type"], "string_too_long");
-    assert_eq!(body["detail"][0]["loc"], json!(["body", "title"]));
-    assert_eq!(body["detail"][0]["ctx"], json!({"max_length": 255}));
-
-    // Mêmes contraintes sur le PUT (titre fourni).
-    let (status, _) = serve(
-        router,
-        request(
-            "PUT",
-            "/api/items/1",
-            Some(&alice),
-            Some(json!({"title": ""})),
-        ),
-    )
-    .await;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(
+        body["detail"],
+        "Rôle insuffisant. Requis: user, Actuel: viewer"
+    );
 
     state.pool.close().await;
-    db.teardown().await;
 }
