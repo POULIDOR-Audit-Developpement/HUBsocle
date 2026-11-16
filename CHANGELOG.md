@@ -1,3 +1,14 @@
+## [2.37.1] - 16 novembre 2026
+
+### ⚡ Fix générateur `--backend rust`
+
+- `INITIALISE.py` (`BACKEND_RUST_CARGO_TOML`) : la dépendance `uuid`
+  (features v4) manquait au Cargo.toml des apps rust générées — le squelette
+  items utilise `Uuid::new_v4()` pour les ids `VARCHAR(36)` → E0433
+  (« cannot find module or crate `uuid` ») au premier `docker compose build`.
+  Ajout en miroir de `rust/app-skeleton/Cargo.toml` (régression introduite
+  par 2.37.0 avec la dialecte items uuid4 ; détectée au premier bench du
+  labo perf, contournée sur canary-rust par sync manuelle).
 # CHANGELOG — HUBsocle
 
 Toutes les évolutions du socle applicatif POULIDOR.
