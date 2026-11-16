@@ -1,375 +1,202 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2026 POULIDOR Audit & Développement (Valérian Poulidor)
-"""Contrat items — CRUD, pagination, visibilité, cloisonnement owner.
+"""Contrat items — dialecte de l'APP GÉNÉRÉE (vérité terrain INITIALISE v2 :
+BACKEND_ROUTES_ITEMS / BACKEND_MIGRATION / App.jsx).
 
-Le contrat est à DEUX dialectes détectés par conftest (fixture
-`items_dialect`) :
+UN SEUL dialecte depuis le fix « items dialecte app générée » (la variante
+Rust a été réalignée dessus — avant, elle parlait la dialecte démo socle
+PaginatedResponse/PUT, d'où le bug utilisateur « s.map is not a function »
+sur le frontend canary-rust) :
 
-- **socle** (variante Rust, et toute app ne vidant pas le router démo) :
-  hub_socle/routes/items.py + schemas_core.py — PaginatedResponse,
-  PUT par champ, visibilité is_public, garde ITEMS_MAX après les
-  contraintes pydantic (min 1 / max 255).
-- **canari** (canary-socle) : backend/routes/items.py de l'app —
-  app_items name-based, require_role('user') sur tout, cloisonnement
-  owner strict, garde ITEMS_MAX.
+- table `app_items` name-based (id VARCHAR(36) uuid4) ;
+- require_role('user') sur les 4 handlers — 401 sans token = message auth
+  hub-client réaligné G7 (« Token d'authentification requis »), 403 rôle
+  insuffisant = « Rôle insuffisant. Requis: user, Actuel: <rôle> » ;
+- liste = TABLEAU NU, cloisonnement owner TOTAL (pas d'is_public), sans
+  pagination ni PUT ;
+- garde ITEMS_MAX_NAME_LENGTH (120) → 422 string « Nom trop long : n
+  caractères (maximum 120) » ; name vide → 422 pydantic string_too_short ;
+- messages byte-exact : « Item introuvable », « Action réservée au
+  propriétaire », « Item supprimé ».
 
-Chaque groupe skip avec un message actionnable sur l'autre dialecte —
-divergence STRUCTURELLE du canari (main.py vide le router démo), pas un
-défaut de parité (cf. rapport G7).
+La suite est exécutable sur LES DEUX canaris (canary-socle Python et
+canary-rust) — ZÉRO skip items (les skips historiques venaient de la
+double-dialecte, supprimée).
+
+Tokens requis (cf. conftest.py) : CONTRACT_ADMIN_TOKEN (rôle admin sur
+l'app cible), CONTRACT_USER_TOKEN (SANS rôle — tests 403), CONTRACT_USER2_
+TOKEN (AVEC rôle user — tests cloisonnement inter-owner).
 """
 
 from __future__ import annotations
 
 import uuid
 
-import pytest
-
 
 def _unique(prefix: str) -> str:
     return f"{prefix}-{uuid.uuid4().hex[:10]}"
 
 
-# ===========================================================================
-# Dialecte SOCLE — PaginatedResponse / PUT / visibilité
-# ===========================================================================
-
-
-def _create_item(client, title, description=None, is_public=True):
-    response = client.post(
-        "/api/items",
-        json={"title": title, "description": description, "is_public": is_public},
-    )
+def _create_item(client, name: str) -> dict:
+    response = client.post("/api/items", json={"name": name})
     assert response.status_code == 201, response.text
     return response.json()
 
 
-def test_list_shape_paginated_response(admin_client, socle_items):
-    response = admin_client.get("/api/items", params={"page": 1, "per_page": 5})
-    assert response.status_code == 200
-    body = response.json()
-    assert set(body.keys()) == {"items", "total", "page", "per_page", "pages"}
-    assert body["page"] == 1 and body["per_page"] == 5
-    assert isinstance(body["total"], int) and body["total"] >= 0
-    assert isinstance(body["items"], list)
-    expected_pages = (body["total"] + body["per_page"] - 1) // body["per_page"]
-    assert body["pages"] == expected_pages, "pages = ceil(total/per_page)"
+# ===========================================================================
+# Gates auth (réalignés G7) — 401 sans token, 403 rôle insuffisant
+# ===========================================================================
 
 
-def test_pagination_math_and_content(admin_client, socle_items):
-    marker = _unique("contrat")
-    created = [
-        _create_item(admin_client, f"{marker} {i}", is_public=True) for i in range(3)
+def test_401_sans_token_sur_les_4_endpoints(anon_client):
+    """require_role('user') sur TOUT le router items : 401 sans token,
+    message auth exact (auth.py, réaligné G7)."""
+    nil = "00000000-0000-0000-0000-000000000000"
+    cases = [
+        ("GET", "/api/items", None),
+        ("POST", "/api/items", {"name": "x"}),
+        ("GET", f"/api/items/{nil}", None),
+        ("DELETE", f"/api/items/{nil}", None),
     ]
-    seen = []
-    page = 1
-    while True:
-        response = admin_client.get(
-            "/api/items", params={"page": page, "per_page": 2}
+    for method, uri, payload in cases:
+        kwargs = {"json": payload} if payload is not None else {}
+        response = anon_client.request(method, uri, **kwargs)
+        assert response.status_code == 401, f"{method} {uri} : {response.text}"
+        assert response.json() == {"detail": "Token d'authentification requis"}, (
+            f"{method} {uri}"
         )
-        assert response.status_code == 200
-        body = response.json()
-        assert body["page"] == page and body["per_page"] == 2
-        assert len(body["items"]) <= 2
-        expected_pages = (body["total"] + 1) // 2
-        assert body["pages"] == expected_pages
-        seen.extend(item["title"] for item in body["items"])
-        if page >= body["pages"]:
-            break
-        page += 1
-        assert page <= 50, "boucle de pagination bornée"
-    for i in range(3):
-        assert f"{marker} {i}" in seen, "les 3 items créés vus à travers les pages"
-    # total couvre au moins nos items
-    response = admin_client.get("/api/items", params={"page": 1, "per_page": 100})
-    assert response.json()["total"] >= 3
 
 
-def test_query_validation_422_shapes(admin_client, socle_items):
-    # page=0 → greater_than_equal (ctx ge=1)
-    response = admin_client.get("/api/items", params={"page": 0})
-    assert response.status_code == 422
-    error = response.json()["detail"][0]
-    assert error["type"] == "greater_than_equal"
-    assert error["loc"] == ["query", "page"]
-    assert error["msg"] == "Input should be greater than or equal to 1"
-    assert error["ctx"] == {"ge": 1}
-
-    # per_page=500 → less_than_equal (ctx le=100)
-    response = admin_client.get("/api/items", params={"per_page": 500})
-    assert response.status_code == 422
-    error = response.json()["detail"][0]
-    assert error["type"] == "less_than_equal"
-    assert error["loc"] == ["query", "per_page"]
-    assert error["msg"] == "Input should be less than or equal to 100"
-    assert error["ctx"] == {"le": 100}
-
-    # page=abc → int_parsing (input chaîne brute, sans ctx)
-    response = admin_client.get("/api/items", params={"page": "abc"})
-    assert response.status_code == 422
-    error = response.json()["detail"][0]
-    assert error["type"] == "int_parsing"
-    assert error["loc"] == ["query", "page"]
-    assert error["msg"] == (
-        "Input should be a valid integer, unable to parse string as an integer"
-    )
-    assert error["input"] == "abc"
-
-    # Erreurs cumulées, ordre pydantic : page puis per_page
-    response = admin_client.get(
-        "/api/items", params={"page": 0, "per_page": 500}
-    )
-    assert response.status_code == 422
-    errors = response.json()["detail"]
-    assert len(errors) == 2
-    assert errors[0]["loc"][1] == "page"
-    assert errors[1]["loc"][1] == "per_page"
+def test_403_role_user_requis(user_client):
+    """Rôle insuffisant (< user) → 403 « Rôle insuffisant. Requis: user,
+    Actuel: <rôle> » — le gate répond AVANT tout accès aux données."""
+    nil = "00000000-0000-0000-0000-000000000000"
+    cases = [
+        ("GET", "/api/items", None),
+        ("POST", "/api/items", {"name": "x"}),
+        ("GET", f"/api/items/{nil}", None),
+        ("DELETE", f"/api/items/{nil}", None),
+    ]
+    for method, uri, payload in cases:
+        kwargs = {"json": payload} if payload is not None else {}
+        response = user_client.request(method, uri, **kwargs)
+        assert response.status_code == 403, f"{method} {uri} : {response.text}"
+        detail = response.json()["detail"]
+        assert detail.startswith("Rôle insuffisant. Requis: user"), (
+            f"{method} {uri} : {detail}"
+        )
 
 
-def test_post_201_item_response_shape(admin_client, socle_items):
-    title = _unique("contrat create")
-    body = _create_item(admin_client, title, description="contrat", is_public=True)
-    assert set(body.keys()) == {
-        "id",
-        "title",
-        "description",
-        "is_public",
-        "owner",
-        "created_at",
-        "updated_at",
-    }
-    assert isinstance(body["id"], int)
-    assert body["title"] == title
-    assert body["description"] == "contrat"
-    assert body["is_public"] is True
+# ===========================================================================
+# CRUD — shape ItemResponse, garde ITEMS_MAX, cloisonnement, delete
+# ===========================================================================
+
+
+def test_post_201_shape(admin_client):
+    name = _unique("contrat")
+    body = _create_item(admin_client, name)
+    assert set(body.keys()) == {"id", "name", "owner", "created_at"}, body
+    assert isinstance(body["id"], str) and len(body["id"]) == 36, "id uuid4"
+    assert body["name"] == name
     assert isinstance(body["owner"], str) and body["owner"]
-    # GET ensuite → identique (commit visible immédiatement, §3 REFERENCE)
+    # GET ensuite → identique (commit explicite visible immédiatement, §3
+    # REFERENCE-APP-FINE.md).
     fetched = admin_client.get(f"/api/items/{body['id']}")
     assert fetched.status_code == 200
     assert fetched.json() == body
 
 
-def test_title_pydantic_then_items_max_garde(admin_client, socle_items):
-    """Ordre Python : contraintes pydantic (min 1 / max 255, 422 array
-    shape v2) PUIS garde métier ITEMS_MAX (422 string)."""
-    # "" → string_too_short
-    response = admin_client.post("/api/items", json={"title": ""})
-    assert response.status_code == 422
-    error = response.json()["detail"][0]
-    assert error["type"] == "string_too_short"
-    assert error["loc"] == ["body", "title"]
-    assert error["msg"] == "String should have at least 1 character"
-    assert error["ctx"] == {"min_length": 1}
-
-    # 256 chars → string_too_long (AVANT la garde 120)
-    response = admin_client.post("/api/items", json={"title": "x" * 256})
-    assert response.status_code == 422
-    error = response.json()["detail"][0]
-    assert error["type"] == "string_too_long"
-    assert error["ctx"] == {"max_length": 255}
-
-    # 121..255 chars → garde métier ITEMS_MAX_NAME_LENGTH (422 string)
-    response = admin_client.post("/api/items", json={"title": "x" * 121})
-    assert response.status_code == 422
-    detail = response.json()["detail"]
-    assert isinstance(detail, str) and "Nom trop long" in detail, detail
-    assert "121 caractères" in detail
-
-
-def test_get_unknown_and_non_numeric_id(admin_client, anon_client, socle_items):
-    response = admin_client.get("/api/items/99999999")
-    assert response.status_code == 404
-    assert response.json() == {"detail": "Item non trouvé"}
-
-    # id de path non numérique → 422 pydantic int_parsing (FastAPI
-    # `item_id: int`), JAMAIS un 404 (divergence arbitrée G7).
-    response = anon_client.get("/api/items/abc")
-    assert response.status_code == 422
-    error = response.json()["detail"][0]
-    assert error["type"] == "int_parsing"
-    assert error["loc"] == ["path", "item_id"]
-    assert error["msg"] == (
-        "Input should be a valid integer, unable to parse string as an integer"
-    )
-    assert error["input"] == "abc"
-
-
-def test_visibilite_privee_401_anon_403_autrui(
-    admin_client, anon_client, user_client, socle_items
-):
-    title = _unique("contrat prive")
-    body = _create_item(admin_client, title, description=None, is_public=False)
-    item_id = body["id"]
-
-    # Anonyme : invisible en liste ET 401 au détail (auth.py / items.py:117).
-    listing = anon_client.get("/api/items", params={"page": 1, "per_page": 100})
-    assert listing.status_code == 200
-    titles = [item["title"] for item in listing.json()["items"]]
-    assert title not in titles, "un item privé n'apparaît pas en anonyme"
-    response = anon_client.get(f"/api/items/{item_id}")
-    assert response.status_code == 401
-    assert response.json() == {"detail": "Authentification requise"}
-
-    # Authentifié non-owner : 403 « Accès non autorisé » (items.py:121).
-    response = user_client.get(f"/api/items/{item_id}")
-    assert response.status_code == 403
-    assert response.json() == {"detail": "Accès non autorisé"}
-
-    # Owner : 200.
-    response = admin_client.get(f"/api/items/{item_id}")
-    assert response.status_code == 200
-
-
-def test_put_null_par_champ_et_noop_updated_at(admin_client, socle_items):
-    body = _create_item(
-        admin_client, _unique("contrat put"), description="init", is_public=True
-    )
-    item_id = body["id"]
-    uri = f"/api/items/{item_id}"
-
-    # null explicite → NULL ; champ absent → conservé.
-    response = admin_client.put(uri, json={"description": None})
-    assert response.status_code == 200
-    assert response.json()["description"] is None
-    assert response.json()["title"] == body["title"]
-    # Cet UPDATE légitime a bump updated_at — référence pour la suite.
-    updated_after_null = response.json()["updated_at"]
-    assert updated_after_null != body["updated_at"]
-
-    # PUT valeurs identiques → updated_at INTACT (parité SQLAlchemy :
-    # setattr identique n'est pas dirty — ledger G7 « PUT no-op »).
-    unchanged = admin_client.put(
-        uri,
-        json={"title": body["title"], "is_public": body["is_public"]},
-    )
-    assert unchanged.status_code == 200
-    assert unchanged.json()["updated_at"] == updated_after_null
-
-    # PUT vide → item inchangé.
-    response = admin_client.put(uri, json={})
-    assert response.status_code == 200
-    assert response.json()["updated_at"] == updated_after_null
-
-    # PUT réel → updated_at bouge.
-    response = admin_client.put(uri, json={"title": _unique("contrat put2")})
-    assert response.status_code == 200
-    assert response.json()["updated_at"] != body["updated_at"]
-
-    # is_public par champ.
-    response = admin_client.put(uri, json={"is_public": False})
-    assert response.status_code == 200
-    assert response.json()["is_public"] is False
-
-
-def test_put_403_autrui_message(admin_client, user_client, socle_items):
-    body = _create_item(admin_client, _unique("contrat put own"), is_public=False)
-    response = user_client.put(
-        f"/api/items/{body['id']}", json={"title": "pirate"}
-    )
-    assert response.status_code == 403
-    detail = response.json()["detail"]
-    if "Rôle insuffisant" in detail:
-        # Token CONTRACT_USER_TOKEN sans rôle : le gate require_role('user')
-        # répond AVANT l'ownership (même ordre FastAPI côté Python) — le
-        # message ownership n'est pas exécutable avec ce token.
-        pytest.skip(
-            f"CONTRACT_USER_TOKEN sans rôle sur l'app ({detail}) — le 403 "
-            "ownership (« Seul le propriétaire peut modifier ») requiert un "
-            "token AVEC rôle user, non-propriétaire."
-        )
-    assert detail == "Seul le propriétaire peut modifier"
-
-
-def test_delete_puis_404_shape(admin_client, socle_items):
-    body = _create_item(admin_client, _unique("contrat del"), is_public=True)
-    item_id = body["id"]
-    response = admin_client.delete(f"/api/items/{item_id}")
-    assert response.status_code == 200
-    assert response.json() == {
-        "message": "Item supprimé",
-        "detail": f"Item #{item_id} supprimé avec succès",
-    }
-    response = admin_client.get(f"/api/items/{item_id}")
-    assert response.status_code == 404
-    assert response.json() == {"detail": "Item non trouvé"}
-
-
-# ===========================================================================
-# Dialecte CANARI — app_items name-based (canary-socle)
-# ===========================================================================
-
-
-def test_canari_post_201_shape(admin_client, canari_items):
-    name = _unique("contrat canari")
-    response = admin_client.post("/api/items", json={"name": name})
-    assert response.status_code == 201
-    body = response.json()
-    assert set(body.keys()) == {"id", "name", "owner", "created_at"}
-    assert isinstance(body["id"], str) and body["id"]  # uuid4
-    assert body["name"] == name
-    assert isinstance(body["owner"], str) and body["owner"]
-
-
-def test_canari_garde_items_max(admin_client, canari_items):
-    # 121 chars → garde métier (422 string « Nom trop long »).
+def test_garde_items_max_et_name_vide(admin_client):
+    # 121 chars → garde métier (422 string « Nom trop long », byte-exact).
     response = admin_client.post("/api/items", json={"name": "x" * 121})
     assert response.status_code == 422
     detail = response.json()["detail"]
     assert isinstance(detail, str) and "Nom trop long" in detail, detail
     assert "121 caractères" in detail
-    # "" → pydantic string_too_short (min_length=1, loc body/name).
+    assert "(maximum 120)" in detail, "la limite ITEMS_MAX dans le message"
+
+    # "" → Field(min_length=1) → 422 shape pydantic string_too_short.
     response = admin_client.post("/api/items", json={"name": ""})
     assert response.status_code == 422
     error = response.json()["detail"][0]
     assert error["type"] == "string_too_short"
     assert error["loc"] == ["body", "name"]
+    assert error["msg"] == "String should have at least 1 character"
 
 
-def test_canari_liste_et_cloisonnement_owner(
-    admin_client, anon_client, user_client, canari_items
+def test_liste_tableau_nu_et_cloisonnement_owner(
+    admin_client, user2_client
 ):
-    name = _unique("contrat canari clois")
-    created = admin_client.post("/api/items", json={"name": name}).json()
+    """Liste = tableau nu, cloisonnement owner TOTAL (pas d'is_public) :
+    le 2ᵉ utilisateur (rôle user) ne voit ni ne peut lire les items
+    d'autrui — 403 « Action réservée au propriétaire » au détail."""
+    name_admin = _unique("contrat clois admin")
+    created_admin = _create_item(admin_client, name_admin)
 
-    # Owner : l'item est dans SA liste (array nue, pas de pagination).
+    # Admin : l'item est dans SA liste (array nue, pas de pagination).
     listing = admin_client.get("/api/items")
     assert listing.status_code == 200
-    assert isinstance(listing.json(), list)
-    assert any(item["id"] == created["id"] for item in listing.json())
+    assert isinstance(listing.json(), list), "tableau nu (App.jsx : items.map)"
+    assert any(item["id"] == created_admin["id"] for item in listing.json())
 
-    # Anonyme : 401 (require_role('user') sur tout le canari).
-    response = anon_client.get("/api/items")
-    assert response.status_code == 401
-    assert response.json() == {"detail": "Token d'authentification requis"}
+    # Le 2ᵉ user (rôle user, sub différent) : liste SANS l'item d'autrui.
+    other_listing = user2_client.get("/api/items")
+    assert other_listing.status_code == 200
+    assert isinstance(other_listing.json(), list)
+    assert all(
+        item["id"] != created_admin["id"] for item in other_listing.json()
+    ), "cloisonnement owner total — pas de fuite en liste"
 
-    # Autre utilisateur : liste SANS l'item d'autrui + 403 au détail —
-    # requiert un 2e user AVEC rôle user (le gate rôle répond avant le
-    # cloisonnement, côté Python comme côté Rust).
-    other = user_client.get("/api/items")
-    if other.status_code == 403 and "Rôle insuffisant" in other.json().get("detail", ""):
-        pytest.skip(
-            "CONTRACT_USER_TOKEN sans rôle sur l'app — le cloisonnement "
-            "inter-owner requiert un 2e utilisateur AVEC le rôle user "
-            "(pattern banc : assignation /api/users/{id}/apps)."
-        )
-    assert other.status_code == 200
-    assert all(item["id"] != created["id"] for item in other.json())
-    response = user_client.get(f"/api/items/{created['id']}")
+    # Détail d'autrui : 403 byte-exact (_get_owned_item).
+    response = user2_client.get(f"/api/items/{created_admin['id']}")
     assert response.status_code == 403
     assert response.json() == {"detail": "Action réservée au propriétaire"}
 
-
-def test_canari_unknown_404(admin_client, canari_items):
-    response = admin_client.get("/api/items/00000000-0000-0000-0000-000000000000")
-    assert response.status_code == 404
-    assert response.json() == {"detail": "Item introuvable"}
-
-
-def test_canari_delete_puis_404(admin_client, canari_items):
-    name = _unique("contrat canari del")
-    created = admin_client.post("/api/items", json={"name": name}).json()
-    response = admin_client.delete(f"/api/items/{created['id']}")
+    # Isolation réciproque : l'item du 2ᵉ user est invisible de l'admin…
+    name_owner2 = _unique("contrat clois owner2")
+    created_owner2 = _create_item(user2_client, name_owner2)
+    admin_names = [
+        item["id"] for item in admin_client.get("/api/items").json()
+    ]
+    assert created_owner2["id"] not in admin_names
+    # …mais visible de son propriétaire.
+    response = user2_client.get(f"/api/items/{created_owner2['id']}")
     assert response.status_code == 200
-    assert response.json() == {"message": "Item supprimé"}
-    response = admin_client.get(f"/api/items/{created['id']}")
+    assert response.json()["name"] == name_owner2
+
+
+def test_unknown_404(admin_client):
+    # uuid inexistant ET id non-uuid : item_id est un str côté app — pas de
+    # parse, même 404 byte-exact.
+    for item_id in [
+        "00000000-0000-0000-0000-000000000000",
+        "pas-un-uuid",
+    ]:
+        response = admin_client.get(f"/api/items/{item_id}")
+        assert response.status_code == 404, item_id
+        assert response.json() == {"detail": "Item introuvable"}
+
+
+def test_delete_puis_404(admin_client):
+    created = _create_item(admin_client, _unique("contrat del"))
+    item_id = created["id"]
+
+    # DELETE autrui : 403 (le cloisonnement couvre détail ET delete —
+    # même helper _get_owned_item) ; ici l'owner EST l'admin → 200.
+    response = admin_client.delete(f"/api/items/{item_id}")
+    assert response.status_code == 200
+    assert response.json() == {"message": "Item supprimé"}, "message SEUL"
+
+    response = admin_client.get(f"/api/items/{item_id}")
     assert response.status_code == 404
     assert response.json() == {"detail": "Item introuvable"}
+
+
+def test_delete_autrui_403(admin_client, user2_client):
+    created = _create_item(admin_client, _unique("contrat del own"))
+    response = user2_client.delete(f"/api/items/{created['id']}")
+    assert response.status_code == 403
+    assert response.json() == {"detail": "Action réservée au propriétaire"}
+    # L'item a survécu.
+    response = admin_client.get(f"/api/items/{created['id']}")
+    assert response.status_code == 200

@@ -12,6 +12,11 @@ Variables d'environnement :
 - CONTRACT_USER_TOKEN (optionnel) : jeton Hub SANS rôle sur l'app
   ciblée — alimente les tests 403 « Rôle insuffisant ». Absent → ces
   tests sont skippés avec un message actionnable.
+- CONTRACT_USER2_TOKEN (optionnel) : jeton Hub AVEC le rôle **user** sur
+  l'app ciblée, sub DIFFÉRENT de l'admin — alimente les tests de
+  cloisonnement inter-owner items (403 « Action réservée au
+  propriétaire »). Absent → ces tests sont skippés avec un message
+  actionnable.
 
 Le client HTTP est httpx (déjà dépendance du socle côté Python).
 """
@@ -99,51 +104,35 @@ def user_client(base_url: str, user_token: str) -> httpx.Client:
 
 
 # ---------------------------------------------------------------------------
-# Capacités — dialecte du router /api/items
-#
-# Le canari Python REMPLACE le router démo items du socle par son router
-# métier (table app_items, name-based, sans PUT ni pagination — cf.
-# APPS/canary-socle/backend/main.py) tandis que la variante Rust expose le
-# contrat démo socle (PaginatedResponse, PUT, visibilité is_public). La
-# suite détecte le dialecte et applique le contrat correspondant — un
-# dialecte inconnu est un skip bruyant, jamais un faux vert.
+# Clients authentifiés complémentaires
 # ---------------------------------------------------------------------------
 
 
 @pytest.fixture(scope="session")
-def items_dialect(admin_client: httpx.Client) -> str:
-    response = admin_client.get("/api/items", params={"page": 1, "per_page": 5})
-    if response.status_code != 200:
-        pytest.skip(
-            f"/api/items indisponible ({response.status_code}) — dialecte "
-            "indéterminable, groupe items skippé."
-        )
-    payload = response.json()
-    if isinstance(payload, dict) and "items" in payload:
-        return "socle"
-    if isinstance(payload, list):
-        return "canari"
-    pytest.skip(f"dialecte items inconnu : {str(payload)[:120]} — groupe items skippé.")
+def user2_client(base_url: str, user2_token: str) -> httpx.Client:
+    """2ᵉ utilisateur AVEC rôle user (sub différent de l'admin) — tests de
+    cloisonnement inter-owner items (403 « Action réservée au
+    propriétaire », isolation de liste)."""
+    with httpx.Client(
+        base_url=base_url,
+        headers={"Authorization": f"Bearer {user2_token}"},
+        timeout=TIMEOUT,
+    ) as client:
+        yield client
 
 
 @pytest.fixture(scope="session")
-def socle_items(items_dialect: str) -> str:
-    if items_dialect != "socle":
+def user2_token() -> str:
+    """Jeton AVEC rôle user (2ᵉ utilisateur) — tests cloisonnement items.
+    Optionnel : skip actionnable."""
+    token = _env("CONTRACT_USER2_TOKEN")
+    if not token:
         pytest.skip(
-            f"router items de dialecte « {items_dialect} » — le contrat "
-            "items socle (PaginatedResponse / PUT / is_public) ne "
-            "s'applique pas ici (canari Python : router métier app_items, "
-            "divergence structurelle documentée rapport G7 — pas un défaut "
-            "de parité)."
+            "CONTRACT_USER2_TOKEN absent — tests de cloisonnement "
+            "inter-owner items skippés. Créez un 2ᵉ utilisateur Hub AVEC "
+            "le rôle user sur l'app cible (POST /api/users/{id}/apps "
+            '{"assignments": [{"app_id": <id>, "role": "user"}]}) puis '
+            "exportez son jeton (POST /api/auth/token, "
+            "grant_type=password)."
         )
-    return items_dialect
-
-
-@pytest.fixture(scope="session")
-def canari_items(items_dialect: str) -> str:
-    if items_dialect != "canari":
-        pytest.skip(
-            f"router items de dialecte « {items_dialect} » — le contrat "
-            "items canari (app_items name-based) ne s'applique pas ici."
-        )
-    return items_dialect
+    return token
