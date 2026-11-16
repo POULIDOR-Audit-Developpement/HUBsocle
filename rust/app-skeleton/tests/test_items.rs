@@ -667,6 +667,69 @@ async fn test_list_query_validation_422() {
 }
 
 // ---------------------------------------------------------------------------
+// T13 — id de path non numérique → 422 shape pydantic (parité FastAPI
+// `item_id: int`), JAMAIS un 404 (divergence arbitrée G7)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn test_get_item_non_numeric_id_422() {
+    let Some(db) = setup_test_db().await else {
+        return;
+    };
+    let server = MockServer::start().await;
+    let key = generate_key();
+    let pool = db.fresh_pool().await;
+    apply_app_migrations(&pool).await;
+    let state = state_with_jwks(&server, pool, &key, test_config(&server)).await;
+    let router = skeleton_router(state.clone());
+
+    // GET / PUT (body valide — sinon le rejet Json axum masque le parse
+    // path) / DELETE : la shape 422 pydantic est servie à chaque fois.
+    let (status, body) = serve(router.clone(), request("GET", "/api/items/abc", None, None)).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(
+        body["detail"][0],
+        json!({
+            "type": "int_parsing",
+            "loc": ["path", "item_id"],
+            "msg": "Input should be a valid integer, unable to parse string as an integer",
+            "input": "abc",
+        }),
+        "shape pydantic path exacte (GET)"
+    );
+
+    let put_body = Some(json!({"title": "x"}));
+    let (status, body) = serve(
+        router.clone(),
+        request(
+            "PUT",
+            "/api/items/abc",
+            Some(&token_for(&key, "alice", "user")),
+            put_body,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["detail"][0]["loc"], json!(["path", "item_id"]));
+
+    let (status, body) = serve(
+        router,
+        request(
+            "DELETE",
+            "/api/items/abc",
+            Some(&token_for(&key, "alice", "user")),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["detail"][0]["type"], "int_parsing");
+
+    state.pool.close().await;
+    db.teardown().await;
+}
+
+// ---------------------------------------------------------------------------
 // Test 5 — garde ITEMS_MAX_NAME_LENGTH (Config) → 422 avec la limite
 // ---------------------------------------------------------------------------
 
@@ -1027,6 +1090,155 @@ async fn test_put_fields_by_presence() {
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["title"], "admin renomme");
+
+    state.pool.close().await;
+    db.teardown().await;
+}
+
+// ---------------------------------------------------------------------------
+// Ledger G7 « PUT no-op updated_at » — des valeurs fournies IDENTIQUES ne
+// déclenchent aucune écriture (parité SQLAlchemy : setattr identique n'est
+// pas dirty) : updated_at intact.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn test_put_same_value_noop_updated_at() {
+    let Some(db) = setup_test_db().await else {
+        return;
+    };
+    let server = MockServer::start().await;
+    let key = generate_key();
+    let pool = db.fresh_pool().await;
+    apply_app_migrations(&pool).await;
+    let state = state_with_jwks(&server, pool, &key, test_config(&server)).await;
+    let router = skeleton_router(state.clone());
+
+    let alice = token_for(&key, "alice", "user");
+    let (status, body) = serve(
+        router.clone(),
+        request(
+            "POST",
+            "/api/items",
+            Some(&alice),
+            Some(json!({"title": "stable", "description": Value::Null, "is_public": true})),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let uri = format!("/api/items/{}", body["id"].as_i64().expect("id"));
+    let updated_before = body["updated_at"].as_str().expect("updated_at");
+
+    // Chaque PUT ci-dessous ne CHANGE rien : title identique, description
+    // null sur NULL déjà en base, is_public identique.
+    for payload in [
+        json!({"title": "stable"}),
+        json!({"description": Value::Null}),
+        json!({"is_public": true}),
+        json!({}),
+    ] {
+        let (status, body) = serve(
+            router.clone(),
+            request("PUT", &uri, Some(&alice), Some(payload.clone())),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{payload}: {body}");
+        assert_eq!(
+            body["updated_at"].as_str().expect("updated_at"),
+            updated_before,
+            "PUT no-op {payload} : updated_at NE doit PAS bouger"
+        );
+    }
+
+    // Preuve inverse : un vrai changement bouscule updated_at.
+    let (status, body) = serve(
+        router,
+        request("PUT", &uri, Some(&alice), Some(json!({"title": "changé"}))),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_ne!(
+        body["updated_at"].as_str().expect("updated_at"),
+        updated_before,
+        "un changement réel bump updated_at"
+    );
+
+    state.pool.close().await;
+    db.teardown().await;
+}
+
+// ---------------------------------------------------------------------------
+// Ledger G7 « title min_length=1 / max_length=255 » — contraintes pydantic
+// ItemBase servies en 422 array shape v2 (avant la garde ITEMS_MAX).
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn test_title_pydantic_constraints_422() {
+    let Some(db) = setup_test_db().await else {
+        return;
+    };
+    let server = MockServer::start().await;
+    let key = generate_key();
+    let pool = db.fresh_pool().await;
+    apply_app_migrations(&pool).await;
+    let state = state_with_jwks(&server, pool, &key, test_config(&server)).await;
+    let router = skeleton_router(state.clone());
+
+    let alice = token_for(&key, "alice", "user");
+    let long_title = "x".repeat(256);
+
+    // Titre vide → string_too_short (loc body/title, ctx min_length 1).
+    let (status, body) = serve(
+        router.clone(),
+        request(
+            "POST",
+            "/api/items",
+            Some(&alice),
+            Some(json!({"title": ""})),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(
+        body["detail"][0],
+        json!({
+            "type": "string_too_short",
+            "loc": ["body", "title"],
+            "msg": "String should have at least 1 character",
+            "input": "",
+            "ctx": {"min_length": 1},
+        }),
+        "shape pydantic v2 string_too_short"
+    );
+
+    // Titre 256 → string_too_long (ctx max_length 255) — AVANT la garde
+    // ITEMS_MAX (l'ordre Python est validation pydantic puis handler).
+    let (status, body) = serve(
+        router.clone(),
+        request(
+            "POST",
+            "/api/items",
+            Some(&alice),
+            Some(json!({"title": long_title})),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["detail"][0]["type"], "string_too_long");
+    assert_eq!(body["detail"][0]["loc"], json!(["body", "title"]));
+    assert_eq!(body["detail"][0]["ctx"], json!({"max_length": 255}));
+
+    // Mêmes contraintes sur le PUT (titre fourni).
+    let (status, _) = serve(
+        router,
+        request(
+            "PUT",
+            "/api/items/1",
+            Some(&alice),
+            Some(json!({"title": ""})),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
 
     state.pool.close().await;
     db.teardown().await;

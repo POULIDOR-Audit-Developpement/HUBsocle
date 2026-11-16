@@ -138,6 +138,27 @@ fn detail_response(status: StatusCode, detail: String) -> Response {
     (status, Json(json!({ "detail": detail }))).into_response()
 }
 
+/// Parse un id de path — parité FastAPI `item_id: int` (routes/items.py) :
+/// non numérique → 422 shape pydantic v2 (`int_parsing`, loc
+/// `["path","item_id"]`), JAMAIS un 404 (T13, divergence GET {id} arbitré
+/// : le 404 masquait une erreur de requête client).
+fn path_item_id(raw: &str) -> Result<i64, Response> {
+    raw.parse::<i64>().map_err(|_| {
+        (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(json!({
+                "detail": [json!({
+                    "type": "int_parsing",
+                    "loc": ["path", "item_id"],
+                    "msg": "Input should be a valid integer, unable to parse string as an integer",
+                    "input": raw,
+                })],
+            })),
+        )
+            .into_response()
+    })
+}
+
 // Messages EXACTS du socle démo (routes/items.py) — la suite de contrat
 // (T13+) compare les shapes.
 const ITEM_NOT_FOUND: &str = "Item non trouvé";
@@ -405,12 +426,46 @@ struct ItemCreate {
     is_public: bool,
 }
 
-/// Garde métier ITEMS_MAX_NAME_LENGTH (Config extra, défaut 120) → 422 avec
-/// la limite dans le message (parité canari : « Nom trop long : N
-/// caractères (maximum M) »).
+/// Validation du titre fourni — ORDRE Python (FastAPI) :
+/// 1. contraintes pydantic `ItemBase.title` (min_length=1, max_length=255)
+///    → 422 array shape pydantic v2 (`string_too_short` / `string_too_long`,
+///    loc ["body","title"]) ;
+/// 2. garde métier ITEMS_MAX_NAME_LENGTH (Config extra, défaut 120)
+///    → 422 « Nom trop long : N caractères (maximum M) » (canari).
+/// Fix ledger G7 « title min/max 255 non répliqué ».
 fn validate_title(state: &AppState, title: &str) -> Result<(), Response> {
-    let limit = state.cfg.items_max_name_length;
     let len = title.chars().count();
+    if len < 1 {
+        return Err((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(json!({
+                "detail": [json!({
+                    "type": "string_too_short",
+                    "loc": ["body", "title"],
+                    "msg": "String should have at least 1 character",
+                    "input": title,
+                    "ctx": {"min_length": 1},
+                })],
+            })),
+        )
+            .into_response());
+    }
+    if len > 255 {
+        return Err((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(json!({
+                "detail": [json!({
+                    "type": "string_too_long",
+                    "loc": ["body", "title"],
+                    "msg": "String should have at most 255 characters",
+                    "input": title,
+                    "ctx": {"max_length": 255},
+                })],
+            })),
+        )
+            .into_response());
+    }
+    let limit = state.cfg.items_max_name_length;
     if len > limit {
         return Err(detail_response(
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -456,8 +511,9 @@ async fn get_item(
     Path(id): Path<String>,
     user: OptionalUser,
 ) -> Response {
-    let Ok(id) = id.parse::<i64>() else {
-        return detail_response(StatusCode::NOT_FOUND, ITEM_NOT_FOUND.to_string());
+    let id = match path_item_id(&id) {
+        Ok(id) => id,
+        Err(response) => return response,
     };
     // Parité routes/items.py:108-121 (fix round 1 M-2) : l'item est
     // d'abord récupéré SANS filtre (manquant → 404), puis la visibilité
@@ -514,25 +570,59 @@ async fn update_item(
     guard: RoleGuard,
     Json(payload): Json<ItemUpdate>,
 ) -> Response {
-    let Ok(id) = id.parse::<i64>() else {
-        return detail_response(StatusCode::NOT_FOUND, ITEM_NOT_FOUND.to_string());
+    let id = match path_item_id(&id) {
+        Ok(id) => id,
+        Err(response) => return response,
     };
+    let ItemUpdate {
+        title,
+        description,
+        is_public,
+    } = payload;
+    // Contraintes pydantic du titre fourni : Python les applique à la
+    // résolution du body, AVANT le handler (fetch/ownership) — un PUT sur
+    // un item inexistant avec un titre invalide répond 422, pas 404.
+    if let Some(Some(ref new_title)) = title {
+        if let Err(response) = validate_title(&state, new_title) {
+            return response;
+        }
+    }
     let item = match fetch_owned_or_admin(&state, id, guard.payload(), PUT_FORBIDDEN).await {
         Ok(item) => item,
         Err(response) => return response,
     };
 
     // Mise à jour CHAMP PAR CHAMP selon présence (parité exclude_unset :
-    // null fourni → NULL, absent → conservé — fix round 1 M-1). Garde
-    // ITEMS_MAX appliquée seulement quand un nouveau titre est fourni.
-    let ItemUpdate {
-        title,
-        description,
-        is_public,
-    } = payload;
+    // null fourni → NULL, absent → conservé — fix round 1 M-1).
     if title.is_none() && description.is_none() && is_public.is_none() {
         // Parité socle : aucun champ fourni → item inchangé (pas de bump
         // updated_at).
+        return Json(item_json(&item)).into_response();
+    }
+    // Parité SQLAlchemy (setattr sans changement → pas d'UPDATE → pas de
+    // bump updated_at, ledger G7 « PUT no-op ») : une écriture n'a lieu
+    // que si AU MOINS UN champ fourni diffère de la valeur courante.
+    let title_differs = match &title {
+        Some(Some(value)) => *value != item.title,
+        // null explicite sur NOT NULL → UPDATE → 500 (parité
+        // IntegrityError Python, quirk pinné fix round 1 M-1).
+        Some(None) => true,
+        None => false,
+    };
+    let description_differs = match &description {
+        Some(Some(value)) => Some(value.clone()) != item.description,
+        // null fourni : ne change que si la colonne n'est pas déjà NULL.
+        Some(None) => item.description.is_some(),
+        None => false,
+    };
+    let is_public_differs = match &is_public {
+        Some(Some(value)) => *value != item.is_public,
+        Some(None) => true, // null sur NOT NULL → UPDATE → 500 (parité)
+        None => false,
+    };
+    if !title_differs && !description_differs && !is_public_differs {
+        // Aucun changement effectif (PUT vide, valeurs identiques, null
+        // sur NULL déjà en base) → item rendu tel quel, updated_at intact.
         return Json(item_json(&item)).into_response();
     }
     let mut builder = sqlx::QueryBuilder::new("UPDATE items SET updated_at = NOW()");
@@ -542,9 +632,8 @@ async fn update_item(
             builder.push(", title = NULL");
         }
         Some(Some(ref title)) => {
-            if let Err(response) = validate_title(&state, title) {
-                return response;
-            }
+            // Contraintes déjà validées en tête de handler (pydantic +
+            // garde) — bind direct.
             builder.push(", title = ");
             builder.push_bind(title.clone());
         }
@@ -593,8 +682,9 @@ async fn delete_item(
     Path(id): Path<String>,
     guard: RoleGuard,
 ) -> Response {
-    let Ok(id) = id.parse::<i64>() else {
-        return detail_response(StatusCode::NOT_FOUND, ITEM_NOT_FOUND.to_string());
+    let id = match path_item_id(&id) {
+        Ok(id) => id,
+        Err(response) => return response,
     };
     if let Err(response) = fetch_owned_or_admin(&state, id, guard.payload(), DELETE_FORBIDDEN).await
     {
