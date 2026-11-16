@@ -1,0 +1,1215 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 POULIDOR Audit & Développement (Valérian Poulidor)
+
+//! Tests de parité M2M ↔ socle Python (`hub_socle/hub_client.py`) :
+//! mint/cache token, resync 401, cooldown 403 borné, discovery 60 s,
+//! call_discovered_service (X-Slug, outbox écritures), piggyback utilisateur.
+//!
+//! Hub simulé in-process (wiremock), horloge virtuelle (MockClock) pour les
+//! cooldowns — aucun sleep réel > 1 s.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use serde_json::{json, Value};
+use wiremock::matchers::{method, path};
+use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
+
+use hub_client::config::Config;
+use hub_client::m2m::{user_token_context, GuaranteeSink, M2mError, ResponseFormat, M2M};
+use hub_client::registry::{Clock, MockClock, Registry};
+
+fn map(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+    pairs
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect()
+}
+
+fn test_config(server_uri: &str) -> Config {
+    let rest = server_uri.strip_prefix("http://").expect("uri http://");
+    let (host, port) = rest.rsplit_once(':').expect("host:port");
+    Config::from_map(&map(&[
+        ("APP_SLUG", "mon-app"),
+        ("HUB_INTERNAL_HOST", host),
+        ("HUB_API_PORT", port),
+        ("APP_HOST", "10.0.0.42"),
+    ]))
+}
+
+fn fixed_epoch() -> DateTime<Utc> {
+    DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z")
+        .expect("epoch fixe")
+        .with_timezone(&Utc)
+}
+
+fn iso_now_plus(clock: &MockClock, minutes: i64) -> String {
+    (clock.now_utc() + chrono::Duration::minutes(minutes))
+        .format("%Y-%m-%dT%H:%M:%SZ")
+        .to_string()
+}
+
+fn token_ok(clock: &MockClock, token: &str, expires_in_min: i64) -> ResponseTemplate {
+    ResponseTemplate::new(200).set_body_json(json!({
+        "access_token": token,
+        "expires_at": iso_now_plus(clock, expires_in_min),
+    }))
+}
+
+// -- répondeur séquentiel ----------------------------------------------------
+
+struct SeqResponder {
+    counter: AtomicUsize,
+    templates: Vec<ResponseTemplate>,
+    tail: ResponseTemplate,
+}
+
+impl SeqResponder {
+    fn new(templates: Vec<ResponseTemplate>, tail: ResponseTemplate) -> Self {
+        Self {
+            counter: AtomicUsize::new(0),
+            templates,
+            tail,
+        }
+    }
+}
+
+impl Respond for SeqResponder {
+    fn respond(&self, _request: &Request) -> ResponseTemplate {
+        let n = self.counter.fetch_add(1, Ordering::SeqCst);
+        self.templates
+            .get(n)
+            .cloned()
+            .unwrap_or_else(|| self.tail.clone())
+    }
+}
+
+async fn mount_seq(server: &MockServer, verb: &str, route: &str, responder: SeqResponder) {
+    Mock::given(method(verb))
+        .and(path(route))
+        .respond_with(responder)
+        .mount(server)
+        .await;
+}
+
+async fn received_at(server: &MockServer, route: &str) -> Vec<Request> {
+    server
+        .received_requests()
+        .await
+        .expect("requêtes enregistrées")
+        .into_iter()
+        .filter(|r| r.url.path() == route)
+        .collect()
+}
+
+// -- sink outbox de test -------------------------------------------------------
+
+#[derive(Debug, Clone)]
+struct SinkRecord {
+    target_url: String,
+    method: String,
+    #[allow(dead_code)] // champ de parité outbox (l'app ne passe pas de headers)
+    headers: Option<Value>,
+    payload: Option<Value>,
+    target_slug: Option<String>,
+    auth_context: Option<Value>,
+    max_retries: i32,
+}
+
+#[derive(Clone, Default)]
+struct MockSink {
+    records: Arc<Mutex<Vec<SinkRecord>>>,
+}
+
+impl MockSink {
+    fn snapshot(&self) -> Vec<SinkRecord> {
+        self.records
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+}
+
+#[async_trait]
+impl GuaranteeSink for MockSink {
+    async fn enqueue(
+        &self,
+        target_url: String,
+        method: String,
+        headers: Option<Value>,
+        payload: Option<Value>,
+        target_slug: Option<String>,
+        auth_context: Option<Value>,
+        max_retries: i32,
+    ) -> i64 {
+        let mut records = self
+            .records
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        records.push(SinkRecord {
+            target_url,
+            method,
+            headers,
+            payload,
+            target_slug,
+            auth_context,
+            max_retries,
+        });
+        (records.len() as i64) * 10
+    }
+}
+
+// -- setup ---------------------------------------------------------------------
+
+struct Setup {
+    m2m: Arc<M2M>,
+    clock: Arc<MockClock>,
+    sink: MockSink,
+    _dir: tempfile::TempDir,
+}
+
+/// M2M avec credentials pré-chargées (fichier version courante → cache-hit
+/// register : aucun appel réseau avant le mint).
+async fn setup(server: &MockServer) -> Setup {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cfg = test_config(&server.uri());
+    fs::write(
+        dir.path().join(".hub_credentials"),
+        format!("cid-1\nsec-1\n{}", cfg.app_version()),
+    )
+    .expect("credentials préchargées");
+    let clock = Arc::new(MockClock::new(fixed_epoch()));
+    let registry = Arc::new(
+        Registry::new(Arc::new(cfg.clone()))
+            .with_storage_dir(dir.path().to_path_buf())
+            .with_clock(clock.clone()),
+    );
+    let sink = MockSink::default();
+    let m2m = Arc::new(
+        M2M::new(Arc::new(cfg), registry)
+            .with_sink(Arc::new(sink.clone()))
+            .with_clock(clock.clone()),
+    );
+    Setup {
+        m2m,
+        clock,
+        sink,
+        _dir: dir,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Token : cache marge 2 min / fallback 28 min
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn test_token_cached_until_margin() {
+    let server = MockServer::start().await;
+    let s = setup(&server).await;
+    mount_seq(
+        &server,
+        "POST",
+        "/api/auth/token",
+        SeqResponder::new(
+            vec![
+                token_ok(&s.clock, "tok-a", 30),
+                token_ok(&s.clock, "tok-b", 30),
+            ],
+            token_ok(&s.clock, "tok-tail", 30),
+        ),
+    )
+    .await;
+
+    assert_eq!(s.m2m.get_token().await.expect("token 1"), "tok-a");
+    assert_eq!(s.m2m.get_token().await.expect("token caché"), "tok-a");
+    // Marge 2 min : valide jusqu'à expiration - 2 min (T0+28min).
+    s.clock.advance(Duration::from_secs(27 * 60));
+    assert_eq!(
+        s.m2m.get_token().await.expect("token encore caché (marge)"),
+        "tok-a"
+    );
+    assert_eq!(received_at(&server, "/api/auth/token").await.len(), 1);
+
+    // Au-delà de la marge → nouveau mint.
+    s.clock.advance(Duration::from_secs(2 * 60));
+    assert_eq!(
+        s.m2m.get_token().await.expect("re-mint après marge"),
+        "tok-b"
+    );
+    assert_eq!(received_at(&server, "/api/auth/token").await.len(), 2);
+}
+
+#[tokio::test]
+async fn test_token_fallback_28min() {
+    let server = MockServer::start().await;
+    let s = setup(&server).await;
+    // Réponse SANS expires_at → fallback now + 28 min.
+    mount_seq(
+        &server,
+        "POST",
+        "/api/auth/token",
+        SeqResponder::new(
+            vec![ResponseTemplate::new(200).set_body_json(json!({"access_token": "tok-x"}))],
+            token_ok(&s.clock, "tok-y", 30),
+        ),
+    )
+    .await;
+
+    assert_eq!(s.m2m.get_token().await.expect("token 1"), "tok-x");
+    // Fallback 28 min − marge 2 min = cache effectif 26 min (parité Python).
+    s.clock.advance(Duration::from_secs(25 * 60));
+    assert_eq!(
+        s.m2m
+            .get_token()
+            .await
+            .expect("encore dans le fallback 28 min"),
+        "tok-x"
+    );
+    assert_eq!(received_at(&server, "/api/auth/token").await.len(), 1);
+
+    s.clock.advance(Duration::from_secs(2 * 60)); // T0+27min > 26min
+    assert_eq!(
+        s.m2m.get_token().await.expect("re-mint après fallback"),
+        "tok-y"
+    );
+    assert_eq!(received_at(&server, "/api/auth/token").await.len(), 2);
+}
+
+// ---------------------------------------------------------------------------
+// 401 → resync (cooldown 30 s) → retry backoff 2^n
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn test_401_triggers_resync_then_retry() {
+    let server = MockServer::start().await;
+    let s = setup(&server).await;
+
+    // Séquence des mints :
+    // 1. get_token#1 → 200 tok-a (expires T0+1min : jamais caché, marge 2 min)
+    // 2. get_token#2 → 401 → auto_resync
+    // 3.    recover_credentials interne mint → 200 tok-recover (register porté)
+    // 4.    retry get_token(1) après backoff 1 s → tail 401 → auto_resync
+    //       refusée (cooldown 30 s) → Err, SANS nouveau register.
+    mount_seq(
+        &server,
+        "POST",
+        "/api/auth/token",
+        SeqResponder::new(
+            vec![
+                token_ok(&s.clock, "tok-a", 1),
+                ResponseTemplate::new(401),
+                token_ok(&s.clock, "tok-recover", 1),
+            ],
+            ResponseTemplate::new(401),
+        ),
+    )
+    .await;
+    mount_seq(
+        &server,
+        "POST",
+        "/api/apps/register",
+        SeqResponder::new(
+            vec![ResponseTemplate::new(200).set_body_json(json!({
+                "is_new": false,
+                "credentials": {"client_id": "cid-healed", "client_secret": "sec-healed"},
+            }))],
+            ResponseTemplate::new(200).set_body_json(json!({
+                "is_new": false,
+                "credentials": {"client_id": "cid-healed", "client_secret": "sec-healed"},
+            })),
+        ),
+    )
+    .await;
+
+    // 1er mint OK.
+    assert_eq!(s.m2m.get_token().await.expect("token initial"), "tok-a");
+
+    // 2e demande → 401 → resync → retry → 401 → cooldown resync → Err.
+    let err = s.m2m.get_token().await.expect_err("chaîne 401 bornée");
+    assert!(
+        matches!(err, M2mError::ResyncFailed(_)),
+        "erreur attendue ResyncFailed, obtenu {err:?}"
+    );
+
+    let token_hits = received_at(&server, "/api/auth/token").await.len();
+    assert_eq!(
+        token_hits, 4,
+        "mint initial + 401 + mint resync + retry mint"
+    );
+    let registers = received_at(&server, "/api/apps/register").await;
+    assert_eq!(
+        registers.len(),
+        1,
+        "UN SEUL register (2e resync bloquée cooldown 30 s)"
+    );
+    // Parité enforced : le register trusted porte le token minté au passage.
+    let auth = registers[0]
+        .headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .expect("Authorization sur register trusted");
+    assert_eq!(auth, "Bearer tok-recover");
+
+    // Backoff du retry = 1 s (2^0) sur l'horloge virtuelle.
+    assert_eq!(s.clock.recorded_sleeps(), vec![Duration::from_secs(1)]);
+}
+
+// ---------------------------------------------------------------------------
+// 403 → purge + re-register ×3 puis cooldown 60·2^(n-1) cap 1800 s
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn test_m2m_403_cooldown_bounded() {
+    let server = MockServer::start().await;
+    let s = setup(&server).await;
+    mount_seq(
+        &server,
+        "POST",
+        "/api/auth/token",
+        SeqResponder::new(vec![], ResponseTemplate::new(403)),
+    )
+    .await;
+    mount_seq(
+        &server,
+        "POST",
+        "/api/apps/register",
+        SeqResponder::new(
+            vec![],
+            ResponseTemplate::new(200).set_body_json(json!({
+                "is_new": false,
+                "credentials": {"client_id": "cid-re", "client_secret": "sec-re"},
+            })),
+        ),
+    )
+    .await;
+
+    // Série 1 : 3×(purge + register) puis strike 1 → cooldown 60 s.
+    let err = s.m2m.get_token().await.expect_err("403 série 1");
+    assert!(matches!(err, M2mError::CooldownUntil { .. }), "{err:?}");
+    assert_eq!(
+        received_at(&server, "/api/apps/register").await.len(),
+        3,
+        "registre interrogé à chaque tour de la série (purge + re-register)"
+    );
+
+    // Série 2 après cooldown : strike 2 → 120 s.
+    s.clock.advance(Duration::from_secs(61));
+    let err2 = s.m2m.get_token().await.expect_err("403 série 2");
+    assert!(
+        matches!(err2, M2mError::CooldownUntil { until: u2 } if u2 > match err { M2mError::CooldownUntil { until: u1 } => u1, _ => unreachable!() })
+    );
+    assert_eq!(received_at(&server, "/api/apps/register").await.len(), 6);
+
+    // Série 3 : strike 3 → 240 s.
+    s.clock.advance(Duration::from_secs(121));
+    let err3 = s.m2m.get_token().await.expect_err("403 série 3");
+    assert!(matches!(err3, M2mError::CooldownUntil { .. }));
+    assert_eq!(received_at(&server, "/api/apps/register").await.len(), 9);
+
+    // Série 4 : strike 4 → 480 s (< cap 1800 ; plafond vérifié par unit test).
+    s.clock.advance(Duration::from_secs(241));
+    let err4 = s.m2m.get_token().await.expect_err("403 série 4");
+    assert!(matches!(err4, M2mError::CooldownUntil { .. }));
+    assert_eq!(received_at(&server, "/api/apps/register").await.len(), 12);
+
+    // Cooldowns 60/120/240/480 (croissance 2^n plafonnée) — via les sleeps
+    // enregistrés : chaque série avance 1+2+4 = 7 s virtuelles.
+    let sleeps: Vec<u64> = s
+        .clock
+        .recorded_sleeps()
+        .iter()
+        .map(|d| d.as_secs())
+        .collect();
+    assert_eq!(sleeps, vec![1, 2, 4, 1, 2, 4, 1, 2, 4, 1, 2, 4]);
+}
+
+// ---------------------------------------------------------------------------
+// Discovery : clés shared_services|services|apps, cache 60 s, X-Slug
+// ---------------------------------------------------------------------------
+
+fn svc_a(clock: &MockClock) -> Value {
+    json!({
+        "slug": "svc-a",
+        "name": "Service A",
+        "api_url": "http://10.1.1.1:9001",
+        "description": "le service A",
+        "ip": "10.1.1.1",
+        "api_port": 9001,
+        "frontend_port": 9002,
+        "frontend_url": "http://10.1.1.1:9002",
+        "version": "1.4.2",
+        "registered_at": "2026-01-01T00:00:00Z",
+        "last_seen": iso_now_plus(clock, 0),
+        "is_healthy": true,
+        "is_shared": true,
+        "status": "online",
+    })
+}
+
+#[tokio::test]
+async fn test_discovery_parses_shared_services_shape() {
+    let server = MockServer::start().await;
+    let s = setup(&server).await;
+    mount_seq(
+        &server,
+        "POST",
+        "/api/auth/token",
+        SeqResponder::new(vec![], token_ok(&s.clock, "tok-disc", 30)),
+    )
+    .await;
+    mount_seq(
+        &server,
+        "GET",
+        "/api/apps/discover",
+        SeqResponder::new(
+            vec![ResponseTemplate::new(200).set_body_json(json!({
+                "shared_services": [
+                    svc_a(&s.clock),
+                    {"slug": "svc-b", "api_url": ""},
+                    {"slug": "", "api_url": "http://ignored"}, // sans slug → ignoré
+                    {"api_url": "http://ignored2"},            // sans slug → ignoré
+                ],
+            }))],
+            ResponseTemplate::new(500),
+        ),
+    )
+    .await;
+
+    let services = s.m2m.discover().await;
+    assert_eq!(services.len(), 2, "les entrées sans slug sont ignorées");
+    let a = &services[0];
+    assert_eq!(a.slug, "svc-a");
+    assert_eq!(a.name, "Service A");
+    assert_eq!(a.api_url, "http://10.1.1.1:9001");
+    assert_eq!(a.description.as_deref(), Some("le service A"));
+    assert_eq!(a.ip.as_deref(), Some("10.1.1.1"));
+    assert_eq!(a.api_port, Some(9001));
+    assert_eq!(a.frontend_port, Some(9002));
+    assert_eq!(a.frontend_url.as_deref(), Some("http://10.1.1.1:9002"));
+    assert_eq!(a.version.as_deref(), Some("1.4.2"));
+    assert!(a.is_healthy);
+    assert!(a.is_shared);
+    assert_eq!(a.status.as_deref(), Some("online"));
+
+    // Service minimal : défauts parité (healthy/shared true, status online).
+    let b = &services[1];
+    assert_eq!(b.slug, "svc-b");
+    assert_eq!(b.name, "svc-b");
+    assert_eq!(b.api_url, "");
+    assert!(b.is_healthy);
+    assert!(b.is_shared);
+    assert_eq!(b.status.as_deref(), Some("online"));
+
+    // Headers parity : Authorization + X-Slug (app appelante).
+    let discover_reqs = received_at(&server, "/api/apps/discover").await;
+    assert_eq!(discover_reqs.len(), 1);
+    let auth = discover_reqs[0]
+        .headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .expect("Authorization");
+    assert_eq!(auth, "Bearer tok-disc");
+    let slug = discover_reqs[0]
+        .headers
+        .get("x-slug")
+        .and_then(|v| v.to_str().ok())
+        .expect("X-Slug");
+    assert_eq!(slug, "mon-app");
+
+    // Cache 60 s : 2e appel sans nouvelle requête.
+    let cached = s.m2m.discover().await;
+    assert_eq!(cached.len(), 2);
+    assert_eq!(received_at(&server, "/api/apps/discover").await.len(), 1);
+    // Après TTL → refetch (tail 500 → cache conservé retourné).
+    s.clock.advance(Duration::from_secs(61));
+    let stale = s.m2m.discover().await;
+    assert_eq!(stale.len(), 2, "échec discovery → dernier cache conservé");
+    assert_eq!(received_at(&server, "/api/apps/discover").await.len(), 2);
+}
+
+#[tokio::test]
+async fn test_discovery_accepts_services_and_apps_keys() {
+    let shapes = [
+        (
+            "services",
+            json!({"services": [{"slug": "s1", "api_url": "http://s1"}]}),
+        ),
+        (
+            "apps",
+            json!({"apps": [{"slug": "s1", "api_url": "http://s1"}]}),
+        ),
+        ("list", json!([{"slug": "s1", "api_url": "http://s1"}])),
+    ];
+    for (label, shape) in shapes {
+        let server = MockServer::start().await;
+        let s = setup(&server).await;
+        mount_seq(
+            &server,
+            "POST",
+            "/api/auth/token",
+            SeqResponder::new(vec![], token_ok(&s.clock, "tok-d", 30)),
+        )
+        .await;
+        mount_seq(
+            &server,
+            "GET",
+            "/api/apps/discover",
+            SeqResponder::new(
+                vec![ResponseTemplate::new(200).set_body_json(shape)],
+                ResponseTemplate::new(500),
+            ),
+        )
+        .await;
+        let services = s.m2m.discover().await;
+        assert_eq!(services.len(), 1, "clé {label} acceptée");
+        assert_eq!(services[0].slug, "s1");
+        assert_eq!(services[0].api_url, "http://s1");
+    }
+}
+
+#[tokio::test]
+async fn test_discovery_status_default_offline_when_unhealthy() {
+    let server = MockServer::start().await;
+    let s = setup(&server).await;
+    mount_seq(
+        &server,
+        "POST",
+        "/api/auth/token",
+        SeqResponder::new(vec![], token_ok(&s.clock, "tok-d", 30)),
+    )
+    .await;
+    mount_seq(
+        &server,
+        "GET",
+        "/api/apps/discover",
+        SeqResponder::new(
+            vec![ResponseTemplate::new(200).set_body_json(json!({
+                "shared_services": [{"slug": "down", "api_url": "http://d", "is_healthy": false}],
+            }))],
+            ResponseTemplate::new(500),
+        ),
+    )
+    .await;
+    let services = s.m2m.discover().await;
+    let svc = &services[0];
+    assert!(!svc.is_healthy);
+    assert_eq!(
+        svc.status.as_deref(),
+        Some("offline"),
+        "statut dérivé par défaut"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// call_discovered_service : X-Slug, outbox écritures (GET exclu, JSON-only)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn test_call_discovered_service_sets_x_slug() {
+    let server = MockServer::start().await;
+    let s = setup(&server).await;
+    mount_seq(
+        &server,
+        "POST",
+        "/api/auth/token",
+        SeqResponder::new(vec![], token_ok(&s.clock, "tok-cds", 30)),
+    )
+    .await;
+    mount_seq(
+        &server,
+        "GET",
+        "/api/apps/discover",
+        SeqResponder::new(
+            vec![ResponseTemplate::new(200).set_body_json(json!({
+                "shared_services": [
+                    {"slug": "svc-a", "api_url": server.uri()},
+                ],
+            }))],
+            ResponseTemplate::new(500),
+        ),
+    )
+    .await;
+    mount_seq(
+        &server,
+        "GET",
+        "/api/ping",
+        SeqResponder::new(
+            vec![ResponseTemplate::new(200).set_body_json(json!({"pong": true}))],
+            ResponseTemplate::new(500),
+        ),
+    )
+    .await;
+
+    let response = s
+        .m2m
+        .call_discovered_service(
+            "svc-a",
+            "/api/ping",
+            "GET",
+            Duration::from_secs(30),
+            ResponseFormat::Json,
+            None,
+        )
+        .await
+        .expect("appel service ok");
+    assert_eq!(response.status, 200);
+    assert_eq!(response.json, Some(json!({"pong": true})));
+
+    let pings = received_at(&server, "/api/ping").await;
+    assert_eq!(pings.len(), 1);
+    let slug = pings[0]
+        .headers
+        .get("x-slug")
+        .and_then(|v| v.to_str().ok())
+        .expect("X-Slug");
+    assert_eq!(slug, "svc-a", "X-Slug = slug du service cible");
+    let auth = pings[0]
+        .headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .expect("Authorization");
+    assert_eq!(auth, "Bearer tok-cds");
+    assert!(s.sink.snapshot().is_empty(), "aucun outbox sur un succès");
+}
+
+#[tokio::test]
+async fn test_5xx_non_get_enqueues_outbox() {
+    let server = MockServer::start().await;
+    let s = setup(&server).await;
+    mount_seq(
+        &server,
+        "POST",
+        "/api/auth/token",
+        SeqResponder::new(vec![], token_ok(&s.clock, "tok-5xx", 30)),
+    )
+    .await;
+    mount_seq(
+        &server,
+        "GET",
+        "/api/apps/discover",
+        SeqResponder::new(
+            vec![ResponseTemplate::new(200).set_body_json(json!({
+                "shared_services": [
+                    {"slug": "svc-a", "api_url": server.uri()},
+                    {"slug": "svc-dead", "api_url": "http://127.0.0.1:9"},
+                ],
+            }))],
+            ResponseTemplate::new(500),
+        ),
+    )
+    .await;
+    mount_seq(
+        &server,
+        "POST",
+        "/api/orders",
+        SeqResponder::new(vec![], ResponseTemplate::new(500)),
+    )
+    .await;
+    mount_seq(
+        &server,
+        "GET",
+        "/api/orders",
+        SeqResponder::new(vec![], ResponseTemplate::new(503)),
+    )
+    .await;
+
+    let payload = json!({"product_id": 123});
+
+    // 1. POST 5xx + sink → enqueue (garantie outbox sur les écritures).
+    let err = s
+        .m2m
+        .call_discovered_service(
+            "svc-a",
+            "/api/orders",
+            "POST",
+            Duration::from_secs(30),
+            ResponseFormat::Json,
+            Some(payload.clone()),
+        )
+        .await
+        .expect_err("5xx → erreur");
+    assert!(
+        matches!(err, M2mError::ServiceError { status: 500, .. }),
+        "{err:?}"
+    );
+    let records = s.sink.snapshot();
+    assert_eq!(records.len(), 1, "POST 5xx → enqueue outbox");
+    let record = &records[0];
+    assert_eq!(record.target_url, format!("{}/api/orders", server.uri()));
+    assert_eq!(record.method, "POST");
+    assert_eq!(record.payload, Some(payload));
+    assert_eq!(record.target_slug.as_deref(), Some("svc-a"));
+    assert_eq!(
+        record.auth_context,
+        Some(json!({"type": "m2m", "slug": "svc-a"}))
+    );
+    assert_eq!(record.max_retries, 10);
+
+    // 2. GET exclu de l'outbox (lecture : l'appelant refetchera).
+    let err_get = s
+        .m2m
+        .call_discovered_service(
+            "svc-a",
+            "/api/orders",
+            "GET",
+            Duration::from_secs(30),
+            ResponseFormat::Json,
+            None,
+        )
+        .await
+        .expect_err("GET 5xx → erreur");
+    assert!(
+        matches!(err_get, M2mError::ServiceError { status: 503, .. }),
+        "{err_get:?}"
+    );
+    assert_eq!(s.sink.snapshot().len(), 1, "GET jamais en outbox");
+
+    // 3. Format bytes → pas d'outbox (garantie JSON-only).
+    let err_bytes = s
+        .m2m
+        .call_discovered_service(
+            "svc-a",
+            "/api/orders",
+            "POST",
+            Duration::from_secs(30),
+            ResponseFormat::Bytes,
+            None,
+        )
+        .await
+        .expect_err("bytes 5xx → erreur");
+    assert!(matches!(
+        err_bytes,
+        M2mError::ServiceError { status: 500, .. }
+    ));
+    assert_eq!(s.sink.snapshot().len(), 1, "bytes → pas d'outbox");
+
+    // 4. Erreur réseau (connexion refusée) en POST → outbox.
+    let err_net = s
+        .m2m
+        .call_discovered_service(
+            "svc-dead",
+            "/api/orders",
+            "POST",
+            Duration::from_secs(5),
+            ResponseFormat::Json,
+            Some(json!({"x": 1})),
+        )
+        .await
+        .expect_err("réseau mort → erreur");
+    assert!(matches!(err_net, M2mError::Network(_)), "{err_net:?}");
+    let records = s.sink.snapshot();
+    assert_eq!(records.len(), 2, "erreur réseau écriture → enqueue");
+    assert_eq!(records[1].target_slug.as_deref(), Some("svc-dead"));
+
+    // 5. Service inconnu (même après re-découverte) → ServiceNotFound.
+    let err_unknown = s
+        .m2m
+        .call_discovered_service(
+            "inconnu",
+            "/api/x",
+            "POST",
+            Duration::from_secs(5),
+            ResponseFormat::Json,
+            None,
+        )
+        .await
+        .expect_err("service inconnu");
+    assert!(matches!(err_unknown, M2mError::ServiceNotFound(_)));
+}
+
+#[tokio::test]
+async fn test_4xx_does_not_enqueue() {
+    // Gate parité hub_client.py L1285 : seuls les 5xx partent en outbox.
+    // Un 400/409/422 métier en écriture JSON → erreur, sink JAMAIS appelé.
+    let server = MockServer::start().await;
+    let s = setup(&server).await;
+    mount_seq(
+        &server,
+        "POST",
+        "/api/auth/token",
+        SeqResponder::new(vec![], token_ok(&s.clock, "tok-4xx", 30)),
+    )
+    .await;
+    mount_seq(
+        &server,
+        "GET",
+        "/api/apps/discover",
+        SeqResponder::new(
+            vec![ResponseTemplate::new(200).set_body_json(json!({
+                "shared_services": [{"slug": "svc-a", "api_url": server.uri()}],
+            }))],
+            ResponseTemplate::new(500),
+        ),
+    )
+    .await;
+    // 400 puis 409 (métier), tail 400.
+    mount_seq(
+        &server,
+        "POST",
+        "/api/orders",
+        SeqResponder::new(
+            vec![
+                ResponseTemplate::new(400).set_body_string("bad payload"),
+                ResponseTemplate::new(409).set_body_string("conflict"),
+            ],
+            ResponseTemplate::new(400),
+        ),
+    )
+    .await;
+
+    let err_400 = s
+        .m2m
+        .call_discovered_service(
+            "svc-a",
+            "/api/orders",
+            "POST",
+            Duration::from_secs(30),
+            ResponseFormat::Json,
+            Some(json!({"a": 1})),
+        )
+        .await
+        .expect_err("400 → erreur");
+    assert!(
+        matches!(err_400, M2mError::ServiceError { status: 400, .. }),
+        "{err_400:?}"
+    );
+
+    let err_409 = s
+        .m2m
+        .call_discovered_service(
+            "svc-a",
+            "/api/orders",
+            "POST",
+            Duration::from_secs(30),
+            ResponseFormat::Json,
+            Some(json!({"a": 2})),
+        )
+        .await
+        .expect_err("409 → erreur");
+    assert!(
+        matches!(err_409, M2mError::ServiceError { status: 409, .. }),
+        "{err_409:?}"
+    );
+
+    assert!(
+        s.sink.snapshot().is_empty(),
+        "4xx métier jamais en outbox (replay interdit), reçu {:?}",
+        s.sink
+            .snapshot()
+            .iter()
+            .map(|r| r.target_url.clone())
+            .collect::<Vec<_>>()
+    );
+}
+
+#[tokio::test]
+async fn test_bytes_format_returns_raw_body() {
+    let server = MockServer::start().await;
+    let s = setup(&server).await;
+    mount_seq(
+        &server,
+        "POST",
+        "/api/auth/token",
+        SeqResponder::new(vec![], token_ok(&s.clock, "tok-b", 30)),
+    )
+    .await;
+    mount_seq(
+        &server,
+        "GET",
+        "/api/apps/discover",
+        SeqResponder::new(
+            vec![ResponseTemplate::new(200).set_body_json(json!({
+                "shared_services": [{"slug": "svc-a", "api_url": server.uri()}],
+            }))],
+            ResponseTemplate::new(500),
+        ),
+    )
+    .await;
+    mount_seq(
+        &server,
+        "GET",
+        "/api/blob",
+        SeqResponder::new(
+            vec![ResponseTemplate::new(200).set_body_string("BINAIRES-0x00")],
+            ResponseTemplate::new(500),
+        ),
+    )
+    .await;
+
+    let response = s
+        .m2m
+        .call_discovered_service(
+            "svc-a",
+            "/api/blob",
+            "GET",
+            Duration::from_secs(30),
+            ResponseFormat::Bytes,
+            None,
+        )
+        .await
+        .expect("bytes ok");
+    assert_eq!(response.bytes.as_deref(), Some("BINAIRES-0x00".as_bytes()));
+    assert_eq!(response.json, None);
+}
+
+// ---------------------------------------------------------------------------
+// call_hub_endpoint : ordre auth (explicite > ContextVar > M2M), erreurs
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn test_call_hub_endpoint_auth_order() {
+    let server = MockServer::start().await;
+    let s = setup(&server).await;
+    mount_seq(
+        &server,
+        "POST",
+        "/api/auth/token",
+        SeqResponder::new(vec![], token_ok(&s.clock, "tok-m2m", 30)),
+    )
+    .await;
+    // 4 GET : 3 succès puis un 500 (dernière phase).
+    mount_seq(
+        &server,
+        "GET",
+        "/api/thing",
+        SeqResponder::new(
+            vec![
+                ResponseTemplate::new(200).set_body_json(json!({"n": 1})),
+                ResponseTemplate::new(200).set_body_json(json!({"n": 2})),
+                ResponseTemplate::new(200).set_body_json(json!({"n": 3})),
+                ResponseTemplate::new(500).set_body_string("boom"),
+            ],
+            ResponseTemplate::new(500).set_body_string("boom"),
+        ),
+    )
+    .await;
+    mount_seq(
+        &server,
+        "POST",
+        "/api/thing",
+        SeqResponder::new(vec![], ResponseTemplate::new(502).set_body_string("bad gw")),
+    )
+    .await;
+    mount_seq(
+        &server,
+        "GET",
+        "/api/raw",
+        SeqResponder::new(
+            vec![ResponseTemplate::new(200).set_body_string("hello")],
+            ResponseTemplate::new(500),
+        ),
+    )
+    .await;
+
+    // Phase 1 : token explicite (piggyback paramètre).
+    let r1 = s
+        .m2m
+        .call_hub_endpoint(
+            "/api/thing",
+            "GET",
+            Duration::from_secs(30),
+            Some("user-tok-1"),
+            None,
+        )
+        .await
+        .expect("200 explicite");
+    assert_eq!(r1, json!({"n": 1}));
+    assert_eq!(received_at(&server, "/api/auth/token").await.len(), 0);
+
+    // Phase 2 : ContextVar (user_token_context) — le guard reset au drop.
+    {
+        let _guard = user_token_context(Some("user-tok-2".to_string()));
+        let r2 = s
+            .m2m
+            .call_hub_endpoint("/api/thing", "GET", Duration::from_secs(30), None, None)
+            .await
+            .expect("200 piggyback");
+        assert_eq!(r2, json!({"n": 2}));
+    }
+    assert_eq!(received_at(&server, "/api/auth/token").await.len(), 0);
+
+    // Phase 3 : sans token ni guard → M2M (mint).
+    let r3 = s
+        .m2m
+        .call_hub_endpoint("/api/thing", "GET", Duration::from_secs(30), None, None)
+        .await
+        .expect("200 M2M");
+    assert_eq!(r3, json!({"n": 3}));
+    assert_eq!(received_at(&server, "/api/auth/token").await.len(), 1);
+
+    let things = received_at(&server, "/api/thing").await;
+    fn bearer(req: &Request) -> &str {
+        req.headers
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+    }
+    let gets: Vec<&Request> = things.iter().filter(|r| r.method == "GET").collect();
+    assert_eq!(bearer(gets[0]), "Bearer user-tok-1");
+    assert_eq!(bearer(gets[1]), "Bearer user-tok-2");
+    assert_eq!(bearer(gets[2]), "Bearer tok-m2m");
+    let slug = gets[0]
+        .headers
+        .get("x-slug")
+        .and_then(|v| v.to_str().ok())
+        .expect("X-Slug");
+    assert_eq!(slug, "mon-app", "X-Slug de l'app appelante");
+
+    // Phase 4 : 500 en GET → erreur dictionnaire, PAS d'outbox (lecture).
+    let r4 = s
+        .m2m
+        .call_hub_endpoint("/api/thing", "GET", Duration::from_secs(30), None, None)
+        .await
+        .expect("500 GET → dict d'erreur");
+    assert_eq!(r4, json!({"error": "boom", "status_code": 500}));
+    assert_eq!(s.sink.snapshot().len(), 0, "GET jamais en outbox");
+
+    // Phase 5 : 500 en POST + sink → enqueue target_slug "hub".
+    let r5 = s
+        .m2m
+        .call_hub_endpoint(
+            "/api/thing",
+            "POST",
+            Duration::from_secs(30),
+            None,
+            Some(json!({"k": 1})),
+        )
+        .await
+        .expect("500 POST → dict d'erreur");
+    assert_eq!(r5, json!({"error": "bad gw", "status_code": 502}));
+    let records = s.sink.snapshot();
+    assert_eq!(records.len(), 1, "POST 5xx → enqueue hub");
+    assert_eq!(records[0].target_slug.as_deref(), Some("hub"));
+    assert_eq!(
+        records[0].auth_context,
+        Some(json!({"type": "m2m", "slug": "hub"}))
+    );
+    assert_eq!(records[0].payload, Some(json!({"k": 1})));
+    assert_eq!(records[0].max_retries, 10);
+
+    // Phase 6 : 200 non-JSON → {"success": true, "content": <texte tronqué>}.
+    let r6 = s
+        .m2m
+        .call_hub_endpoint("/api/raw", "GET", Duration::from_secs(30), None, None)
+        .await
+        .expect("200 non-json");
+    assert_eq!(r6, json!({"success": true, "content": "hello"}));
+}
+
+#[tokio::test]
+async fn test_call_hub_endpoint_body_sent_as_json() {
+    let server = MockServer::start().await;
+    let s = setup(&server).await;
+    mount_seq(
+        &server,
+        "POST",
+        "/api/auth/token",
+        SeqResponder::new(vec![], token_ok(&s.clock, "tok-body", 30)),
+    )
+    .await;
+    mount_seq(
+        &server,
+        "POST",
+        "/api/apps/sync-report",
+        SeqResponder::new(
+            vec![ResponseTemplate::new(200).set_body_json(json!({"ok": true}))],
+            ResponseTemplate::new(500),
+        ),
+    )
+    .await;
+
+    let result = s
+        .m2m
+        .call_hub_endpoint(
+            "/api/apps/sync-report",
+            "POST",
+            Duration::from_secs(30),
+            None,
+            Some(json!({"target": "svc-a"})),
+        )
+        .await
+        .expect("POST json ok");
+    assert_eq!(result, json!({"ok": true}));
+
+    let reqs = received_at(&server, "/api/apps/sync-report").await;
+    assert_eq!(reqs.len(), 1);
+    let body: Value = serde_json::from_slice(&reqs[0].body).expect("body json");
+    assert_eq!(body, json!({"target": "svc-a"}));
+}
+
+#[tokio::test]
+async fn test_user_token_guard_reset_and_task_isolation() {
+    let server = MockServer::start().await;
+    let s = setup(&server).await;
+    mount_seq(
+        &server,
+        "POST",
+        "/api/auth/token",
+        SeqResponder::new(vec![], token_ok(&s.clock, "tok-g", 30)),
+    )
+    .await;
+    mount_seq(
+        &server,
+        "GET",
+        "/api/who",
+        SeqResponder::new(
+            vec![ResponseTemplate::new(200).set_body_json(json!({"ok": true}))],
+            ResponseTemplate::new(500),
+        ),
+    )
+    .await;
+
+    // Guard posé puis droppé → plus aucun piggyback : repli M2M.
+    {
+        let _guard = user_token_context(Some("ctx-tok".to_string()));
+        s.m2m
+            .call_hub_endpoint("/api/who", "GET", Duration::from_secs(30), None, None)
+            .await
+            .expect("appel sous guard");
+    }
+    s.m2m
+        .call_hub_endpoint("/api/who", "GET", Duration::from_secs(30), None, None)
+        .await
+        .expect("appel après drop du guard (repli M2M)");
+    assert_eq!(
+        received_at(&server, "/api/auth/token").await.len(),
+        1,
+        "le mint n'arrive qu'après le drop du guard"
+    );
+    let whos = received_at(&server, "/api/who").await;
+    fn bearer(req: &Request) -> &str {
+        req.headers
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+    }
+    assert_eq!(bearer(&whos[0]), "Bearer ctx-tok");
+    assert_eq!(bearer(&whos[1]), "Bearer tok-g");
+
+    // Isolation : une tâche fille (tokio::spawn) ne voit PAS le guard du parent.
+    {
+        let _guard = user_token_context(Some("parent-tok".to_string()));
+        let child = tokio::spawn({
+            let m2m = s.m2m.clone();
+            async move {
+                m2m.call_hub_endpoint("/api/who", "GET", Duration::from_secs(30), None, None)
+                    .await
+            }
+        });
+        child
+            .await
+            .expect("tâche fille")
+            .expect("appel tâche fille");
+    }
+    let whos = received_at(&server, "/api/who").await;
+    assert_eq!(
+        bearer(&whos[2]),
+        "Bearer tok-g",
+        "la tâche fille retombe sur M2M (ContextVar par tâche)"
+    );
+}

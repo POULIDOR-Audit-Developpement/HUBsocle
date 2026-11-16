@@ -28,10 +28,14 @@ socle 2.22.5) — cf. docs/REFERENCE-APP-FINE.md :
 
 Usage :
   python3 INITIALISE.py --name "Mon App" --slug mon-app [--description "Desc"] \
-      [--target DIR] [--template-root DIR] [--api-port P] [--frontend-port P] \
-      [--subnet 10.50.N.0/24] [--no-symlink]
+      [--backend {python,rust}] [--target DIR] [--template-root DIR] \
+      [--api-port P] [--frontend-port P] [--subnet 10.50.N.0/24] [--no-symlink]
 
 --description est optionnel (défaut : le nom).
+--backend rust génère un backend Rust (crate __slug__ + hub-client embarqué,
+miroir HUBsocle/rust/app-skeleton — Dockerfile dataplane, compose durci
+inchangé, Makefile patché sync-env/test) ; python (défaut) = socle FastAPI,
+comportement historique inchangé.
 """
 import argparse
 import datetime as _dt
@@ -778,6 +782,79 @@ COPY backend/ /app/
 COPY VERSION /app/VERSION
 '''
 
+DOCKERFILE_BACKEND_RUST = '''# __NAME__ — backend Rust (crate __slug__, hub-client embarqué)
+# Pattern dataplane (exemple-app) : build multi-stage — la couche des
+# dépendances est mise en cache Docker tant que Cargo.toml / Cargo.lock ne
+# changent pas ; runtime debian:bookworm-slim minimal + curl (healthcheck
+# compose). Contexte de build = ./backend (cf. docker-compose.yml).
+# NB : PAS d'image socle — le contrat Hub est la crate hub-client embarquée
+# (parité avec le socle Python ; matrice : HUBsocle/rust/CHANGELOG.md).
+
+# ─── Stage 1 : build cargo ───
+FROM rust:1-slim-bookworm AS builder
+WORKDIR /build
+
+# Manifestes seuls d'abord : l'astuce du src fictif (dummy main/lib) force
+# cargo à ne compiler QUE les dépendances — couche cache tant que les
+# manifestes ne changent pas.
+COPY Cargo.toml Cargo.lock ./
+COPY hub-client ./hub-client
+RUN mkdir src \\
+    && echo "fn main() {}" > src/main.rs \\
+    && echo "" > src/lib.rs \\
+    && cargo build --release \\
+    && rm -rf src
+
+# Vrai code : seul le crate __slug__ est recompilé (déps déjà en cache).
+COPY src ./src
+COPY migrations ./migrations
+RUN touch src/main.rs src/lib.rs && cargo build --release
+
+# ─── Stage 2 : runtime ───
+FROM debian:bookworm-slim
+
+# cwd = /app (fix C-1/I-1) : WORKDIR crée le dossier AVANT tout RUN/COPY —
+# /app/VERSION écrit relatif, et le cache JWKS RELATIF du hub-client
+# (auth.rs : « storage/hub_jwks_cache.json ») résout en /app/storage/
+# (scriptible par appuser) au lieu de /storage (root, non scriptible).
+WORKDIR /app
+
+# curl : healthcheck compose (/api/health). ca-certificates : stock
+# d'autorités pour le TLS sortant vers le Hub (register / M2M / JWKS).
+RUN apt-get update \\
+    && apt-get install -y --no-install-recommends curl ca-certificates \\
+    && rm -rf /var/lib/apt/lists/*
+
+# Version exposée par /api/health (hub_client.config.app_version lit
+# /app/VERSION). APP_VERSION vient de docker-compose : le contexte de
+# build est ./backend, le VERSION de l'app vit à la racine.
+ARG APP_VERSION=0.0.0
+RUN echo "${APP_VERSION}" > VERSION
+
+# Migrations : crate hub-client (090+ outbox) localisée au runtime via
+# HUB_CLIENT_MIGRATIONS_DIR — CARGO_MANIFEST_DIR est un chemin de BUILD,
+# absent du conteneur (pointeur G4). Migrations app (001-08x) en
+# /app/migrations (dossier fusionné standard de run_lifespan).
+COPY hub-client/migrations /app/hub-client-migrations
+ENV HUB_CLIENT_MIGRATIONS_DIR=/app/hub-client-migrations
+COPY migrations /app/migrations
+
+COPY --from=builder /build/target/release/__slug__ /usr/local/bin/__slug__
+
+# Dossiers d'exécution (credentials registry, uploads) — propriété de
+# l'utilisateur applicatif (piège « PermissionError /app/storage »).
+RUN useradd --system --no-create-home --shell /usr/sbin/nologin appuser \\
+    && mkdir -p /app/storage /app/uploads \\
+    && chown -R appuser /app/storage /app/uploads
+USER appuser
+
+# Port non privilégié → aucune cap nécessaire (le compose ajoute
+# cap_drop ALL + no-new-privileges — durcissement inchangé).
+EXPOSE 8000
+
+ENTRYPOINT ["/usr/local/bin/__slug__"]
+'''
+
 DOCKERFILE_FRONTEND = '''# __NAME__ — frontend (build Vite + nginx non-root)
 # Stage 1: Build React app
 FROM node:20-alpine AS builder
@@ -1077,6 +1154,99 @@ networks:
         - subnet: ${APP_SUBNET:?APP_SUBNET manquant — cf. .env.example (attribué par INITIALISE v2 ou make sync-env)}
 '''
 
+# Service api VARIANTE RUST — substitué au bloc api python par compose_rust()
+# (marqueurs stables « # === API BACKEND === » / « # === FRONTEND === »).
+# Postgres et frontend : IDENTIQUES au compose python (durcissement inchangé).
+# Différences : build = crate ./backend (Dockerfile.backend dataplane,
+# APP_VERSION en ARG — pas d'image socle), le reste (healthcheck /api/health,
+# 512M, cap_drop ALL, no-new-privileges, depends postgres healthy, volumes,
+# ports) inchangé.
+COMPOSE_API_SERVICE_RUST = '''  # === API BACKEND (Rust — crate __slug__, hub-client embarqué) ===
+  api:
+    build:
+      context: ./backend
+      dockerfile: ../Dockerfile.backend
+      args:
+        - APP_VERSION=${APP_VERSION:-0.0.0}
+    container_name: ${APP_SLUG:-__slug__}-api
+    environment:
+      - APP_SLUG=${APP_SLUG}
+      - APP_NAME=${APP_NAME}
+      - APP_DESCRIPTION=${APP_DESCRIPTION}
+      # APP_HOST : auto-détecté au démarrage si vide
+      - APP_HOST=${APP_HOST:-}
+      - API_PORT=${API_PORT}
+      - FRONTEND_PORT=${FRONTEND_PORT}
+      - HTTPS_ENABLED=${HTTPS_ENABLED:-false}
+      - FRONTEND_HTTPS_PORT=${FRONTEND_HTTPS_PORT:-}
+      - HUB_HOST=${HUB_HOST}
+      - HUB_INTERNAL_HOST=${HUB_INTERNAL_HOST:-}
+      - HUB_API_PORT=${HUB_API_PORT:-8000}
+      - HUB_FRONTEND_PORT=${HUB_FRONTEND_PORT:-80}
+      - HUB_INSTANCE_ID=${HUB_INSTANCE_ID:-}
+      - POSTGRES_HOST=${APP_SLUG:-__slug__}-postgres
+      - POSTGRES_PORT=${POSTGRES_PORT:-5432}
+      - POSTGRES_USER=${POSTGRES_USER}
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD}
+      - POSTGRES_DB=${POSTGRES_DB}
+      - DEBUG=${DEBUG:-false}
+      - IS_SHARED=${IS_SHARED:-false}
+      # Version socle ciblée — exposée par /api/health et /api/version
+      # (parité SOCLE_VERSION du template Python).
+      - APP_SOCLE_TARGET=${APP_SOCLE_TARGET:-}
+      - UPLOADS_DIR=/app/uploads
+      # Répertoire ssl/ vu du socle (volume partagé ./ssl:/app/ssl) ;
+      # cert_sync hors périmètre v1 de la variante Rust.
+      - SSL_DIR=/app/ssl
+      # Métier __slug__ — lu au boot via hub_client.config (Config extra).
+      - ITEMS_MAX_NAME_LENGTH=${ITEMS_MAX_NAME_LENGTH:-__ITEMS_MAX_NAME_LENGTH__}
+    volumes:
+      - uploads_data:/app/uploads
+      # Partagé avec le frontend (./ssl:/etc/nginx/ssl) — cert_sync (v1 : réservé).
+      - ./ssl:/app/ssl
+    ports:
+      - "${API_PORT:-__API_PORT__}:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - app-network
+    # Permet de résoudre host.docker.internal vers l'IP de l'hôte
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:8000/api/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+    # === Durcissement (audit sécurité #21) — binaire non-root, port 8000 ===
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+
+'''
+
+
+def compose_rust(tokens: dict[str, str]) -> str:
+    """Compose rust : compose python dont le service api est remplacé par
+    la variante Rust (marqueurs stables du template — toute dérive du
+    template fait échouer la génération bruyamment, jamais silencieusement)."""
+    base = render(DOCKER_COMPOSE, tokens)
+    start = base.index("  # === API BACKEND ===")
+    end = base.index("  # === FRONTEND ===")
+    return base[:start] + render(COMPOSE_API_SERVICE_RUST, tokens) + base[end:]
+
 ENV_EXAMPLE = '''# ============================================================
 # Configuration — __NAME__ (__slug__)
 # Généré par INITIALISE v2 (socle __SOCLE_VERSION__)
@@ -1187,6 +1357,332 @@ GITIGNORE_APPEND = '''
 # Symlink dev vers le socle (INITIALISE v2 — cf. docs/REFERENCE-APP-FINE.md)
 socle
 '''
+
+# ==================================================================
+# VARIANTE RUST (--backend rust) — backend = crate __slug__ + hub-client
+# embarqué (copie récursive rust/hub-client, miroir HUBsocle/rust/
+# app-skeleton). Le frontend est inchangé.
+# ==================================================================
+
+# Bloc SOCLE du .env.example : rust = PAS d'image socle (pas d'APP_SOCLE_
+# VERSION) — APP_SOCLE_TARGET (parité) + APP_HUB_CLIENT_VERSION (alignée par
+# scripts/sync_hub_client.py) + BACKEND_KIND.
+ENV_SOCLE_BLOCK_PY = '''# === SOCLE POULIDOR ===
+# Version de l'image socle sur laquelle l'app est construite :
+# Dockerfile.backend -> FROM poulidor/socle-api:${APP_SOCLE_VERSION}
+# Fusionnée dans .env par scripts/update_env.py — ne pas retirer.
+APP_SOCLE_VERSION=__SOCLE_VERSION__'''
+
+ENV_SOCLE_BLOCK_RUST = '''# === SOCLE POULIDOR (backend Rust) ===
+# hub-client embarqué (backend/hub-client) — parité avec le socle Python ;
+# matrice de compatibilité : HUBsocle/rust/CHANGELOG.md.
+APP_SOCLE_TARGET=__SOCLE_VERSION__
+# Version de hub-client embarquée — alignée par scripts/sync_hub_client.py
+# sur backend/hub-client/Cargo.toml (make sync-env).
+APP_HUB_CLIENT_VERSION=__HUB_CLIENT_VERSION__
+# Type de backend (lu par le config du hub-client ; Dockerfile rust).
+BACKEND_KIND=rust'''
+
+# Corps CHANGELOG rust (miroir du jeu canari adapté backend Rust).
+CHANGELOG_BODY_PY = '''- App fine générée par INITIALISE v2 — socle __SOCLE_VERSION__
+  (pattern canari, cf. HUBsocle/docs/REFERENCE-APP-FINE.md).
+- CRUD `/api/items` : `require_role("user")`, filtrage owner, commits
+  explicites en fin de handler d'écriture (socle 2.22.5).
+- Garde métier `ITEMS_MAX_NAME_LENGTH` via `register_settings_extra` (-> 422).
+- Tests backend : 7 tests dont le test 2-sessions (visibilité commit explicite).'''
+
+CHANGELOG_BODY_RUST = '''- App fine générée par INITIALISE v2 — backend Rust (hub-client embarqué,
+  parité socle __SOCLE_VERSION__, cf. HUBsocle/docs/REFERENCE-APP-FINE.md).
+- CRUD `/api/items` sur table `app_items` (id uuid4, `name`, owner,
+  created_at) : 4 endpoints owner-cloisonnés (POST / GET liste / GET {id} /
+  DELETE), `require_role("user")` partout, sans PUT ; liste = tableau nu
+  ordonné created_at DESC.
+- Garde métier `ITEMS_MAX_NAME_LENGTH` via Config (-> 422 « Nom trop
+  long : n caractères (maximum m) »).
+- Tests backend : miroir canari dans HUBsocle/rust/app-skeleton + suite
+  de contrat backend-agnostique (HUBsocle/tests/contract) — non embarqués
+  dans l'app générée.'''
+
+# .env.example / CHANGELOG / README rust = templates python avec les blocs
+# ci-dessus substitués (transforms ancrés — toute dérive du template python
+# est visible à la génération suivante).
+ENV_EXAMPLE_HEADER_PY = "# Généré par INITIALISE v2 (socle __SOCLE_VERSION__)"
+ENV_EXAMPLE_HEADER_RUST = ("# Généré par INITIALISE v2 (socle __SOCLE_VERSION__, "
+                           "backend Rust hub-client __HUB_CLIENT_VERSION__)")
+
+
+def _replace_or_fail(text: str, old: str, new: str, what: str) -> str:
+    """Transform ancré : ancre absente → erreur (template python dérivé).
+    Jamais de substitution silencieuse."""
+    if old not in text:
+        fail(f"template {what} : ancre introuvable (template python modifié ?)", 1)
+    return text.replace(old, new)
+
+
+def env_example_rust(tokens: dict[str, str]) -> str:
+    base = _replace_or_fail(ENV_EXAMPLE, ENV_EXAMPLE_HEADER_PY,
+                            ENV_EXAMPLE_HEADER_RUST, ".env.example (header)")
+    base = _replace_or_fail(base, ENV_SOCLE_BLOCK_PY, ENV_SOCLE_BLOCK_RUST,
+                            ".env.example (bloc socle)")
+    return render(base, tokens)
+
+
+def changelog_rust(tokens: dict[str, str]) -> str:
+    return render(
+        _replace_or_fail(CHANGELOG, CHANGELOG_BODY_PY, CHANGELOG_BODY_RUST,
+                         "CHANGELOG.md (corps)"),
+        tokens)
+
+
+def readme_rust(tokens: dict[str, str]) -> str:
+    return render(
+        _replace_or_fail(
+            README,
+            "- API : `http://localhost:__API_PORT__` (FastAPI, CRUD `/api/items`)",
+            "- API : `http://localhost:__API_PORT__` (backend Rust, CRUD `/api/items`)",
+            "README.md (ligne API)"),
+        tokens)
+
+
+# Crate backend générée (backend/Cargo.toml) : mêmes dépendances que le
+# squelette de référence app-skeleton (src copiées à l'identique) ; sans
+# [dev-dependencies] — les tests vivent dans HUBsocle/rust/app-skeleton.
+BACKEND_RUST_CARGO_TOML = '''# __NAME__ — backend Rust de l'app fine (généré par INITIALISE v2).
+# Contrat Hub : hub-client embarqué (path dep backend/hub-client) — parité
+# stricte avec le socle Python ; matrice : HUBsocle/rust/CHANGELOG.md.
+[package]
+name = "__slug__"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-or-later"
+description = "__DESCRIPTION__"
+
+[dependencies]
+hub-client = { path = "hub-client" }
+axum = "0.8"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal", "sync", "time"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+chrono = "0.4"
+tracing = "0.1"
+num_cpus = "1"
+sqlx = { version = "0.8", default-features = false, features = [
+    "runtime-tokio",
+    "tls-rustls",
+    "postgres",
+    "chrono",
+    "macros",
+] }
+
+[profile.release]
+lto = "thin"
+strip = true
+'''
+
+# Contexte de build Docker = ./backend (docker-compose.yml) : exclure les
+# artefacts locaux Cargo (le build compile ses propres couches cache).
+BACKEND_RUST_DOCKERIGNORE = '''# Artefacts Cargo locaux (contexte Docker = ./backend)
+target/
+'''
+
+# scripts/sync_hub_client.py — miroir scripts/sync_socle_version.py (apps
+# python) : aligne APP_HUB_CLIENT_VERSION sur la crate hub-client embarquée.
+SYNC_HUB_CLIENT_SCRIPT = '''#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026 POULIDOR Audit & Développement (Valérian Poulidor)
+
+"""
+Aligne APP_HUB_CLIENT_VERSION sur la crate hub-client embarquée.
+
+App Rust : backend/Cargo.toml dépend de backend/hub-client (copie embarquée
+par INITIALISE v2, parité hub_socle). Après une migration de template
+(nouvelle version de hub-client), le .env doit suivre — sinon l'app prétend
+tourner sur une version du contrat Hub différente de celle compilée (drift
+silencieux de la matrice de compatibilité).
+
+Appelé par `make sync-env` (donc make build / make up / make dev).
+Miroir de scripts/sync_socle_version.py (apps python).
+
+Sécurités :
+- backend/hub-client/Cargo.toml absent ou illisible → exit 1 ACTIONNABLE ;
+- .env absent → no-op silencieux (premier démarrage : update_env.py s'en
+  charge, et .env.example porte déjà la version courante) ;
+- idempotent : aucune écriture si déjà aligné ;
+- divergence → .env réaligné + exit 1 avec message ACTIONNABLE : la
+  PREMIÈRE commande échoue explicitement (rebuild de l'image api requis —
+  le binaire embarque l'ancienne crate), la suivante passe (.env déjà
+  aligné). Jamais de drift silencieux.
+"""
+import re
+import sys
+from pathlib import Path
+
+APP_DIR = Path(__file__).resolve().parents[1]
+ENV_PATH = APP_DIR / ".env"
+CRATE_TOML = APP_DIR / "backend" / "hub-client" / "Cargo.toml"
+ENV_KEY = "APP_HUB_CLIENT_VERSION"
+
+
+def crate_version() -> str | None:
+    """Version de la crate hub-client embarquée ([package] version="X.Y.Z")."""
+    try:
+        content = CRATE_TOML.read_text(encoding="utf-8")
+    except OSError:
+        return None
+    match = re.search(r'^version\\s*=\\s*"(\\d+\\.\\d+\\.\\d+)"', content, re.MULTILINE)
+    return match.group(1) if match else None
+
+
+def set_env_value(key: str, value: str) -> None:
+    """Remplace (ou ajoute en fin) la ligne key=value du .env."""
+    lines = ENV_PATH.read_text(encoding="utf-8").splitlines()
+    for i, line in enumerate(lines):
+        if line.startswith(f"{key}="):
+            lines[i] = f"{key}={value}"
+            break
+    else:
+        lines.append(f"{key}={value}")
+    ENV_PATH.write_text("\\n".join(lines) + "\\n", encoding="utf-8")
+
+
+def main() -> int:
+    version = crate_version()
+    if version is None:
+        print(
+            f"❌ Version de hub-client illisible : {CRATE_TOML}\\n"
+            f"   → backend/hub-client doit être la copie embarquée par "
+            f"INITIALISE v2 (--backend rust).",
+            file=sys.stderr,
+        )
+        return 1
+
+    if not ENV_PATH.exists():
+        # Pas de .env encore (premier démarrage) — pas notre rôle.
+        return 0
+
+    current = None
+    for line in ENV_PATH.read_text(encoding="utf-8").splitlines():
+        if line.startswith(f"{ENV_KEY}="):
+            current = line.split("=", 1)[1].strip()
+            break
+
+    if current == version:
+        return 0
+
+    set_env_value(ENV_KEY, version)
+    print(
+        f"🔄 {ENV_KEY}: {current or '(absent)'} → {version} (hub-client embarqué)\\n"
+        f"ℹ️  Version alignée dans .env — rebuild de l'image api requis : "
+        f"relancez la commande (make build / make up)."
+    )
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+'''
+
+# Patch Makefile post-copy_infra (le Makefile vient du template, READ-ONLY) :
+# patterns EXACTS du template — motif absent → warning (template évolué),
+# jamais de patch silencieux. bump-* inchangés (VERSION source unique).
+BACKEND_PATCHES = {
+    "rust": [
+        # sync-env : aligner APP_HUB_CLIENT_VERSION (hub-client embarqué)
+        # au lieu d'APP_SOCLE_VERSION (image socle python).
+        (
+            '\t@python3 scripts/sync_socle_version.py || { echo "❌ Alignement socle requis — cf. message ci-dessus"; exit 1; }\n',
+            '\t@python3 scripts/sync_hub_client.py || { echo "❌ Alignement hub-client requis — cf. message ci-dessus"; exit 1; }\n',
+        ),
+        # test / test-docker → cargo test (pas de pytest côté Rust) ;
+        # check fraîcheur image supprimé de test-docker (l'image runtime ne
+        # porte pas de toolchain de test).
+        (
+            "test: ## Lancer les tests pytest sur l'hôte (SQLite en mémoire, rapide, parallèle)\n"
+            "\tcd backend && python3 -m pytest -n $(XDIST_WORKERS) -v\n",
+            "test: ## Lancer les tests backend (cargo test)\n"
+            "\tcd backend && cargo test\n",
+        ),
+        (
+            "test-docker: ensure-api-fresh ## Lancer pytest dans le conteneur api (env Docker, image runtime)\n"
+            "\t# --user 1000 (appuser) : le conteneur démarre en root sans DAC_OVERRIDE,\n"
+            "\t# /app/storage (lock d'enregistrement) appartient à appuser → PermissionError sinon.\n"
+            "\t$(COMPOSE) exec --user 1000 api python -m pytest -n $(XDIST_WORKERS) -v\n",
+            "test-docker: ## Backend Rust : cargo test (l'image runtime ne contient pas de toolchain de test)\n"
+            "\tcd backend && cargo test\n",
+        ),
+        # Sibling test targets : même intention (aucune cible pytest cassée
+        # dans l'app générée).
+        (
+            "test-seq: ## Tests pytest séquentiels (debug flaky / ordre-dépendant)\n"
+            "\tcd backend && python3 -m pytest -v\n",
+            "test-seq: ## Tests backend séquentiels (debug flaky / ordre-dépendant)\n"
+            "\tcd backend && cargo test -- --test-threads=1\n",
+        ),
+        (
+            "test-docker-cov: ensure-api-fresh ## Pytest + couverture dans le conteneur api\n"
+            "\t$(COMPOSE) exec --user 1000 api python -m pytest -n $(XDIST_WORKERS) --cov=. --cov-report=term-missing -v\n",
+            "test-docker-cov: ## Couverture : non câblée backend Rust v1 (cargo test uniquement)\n"
+            "\t@echo \"Coverage Rust non supporté en v1 — lancez : cd backend && cargo test\" && exit 1\n",
+        ),
+        (
+            "test-cov: ## Lancer les tests avec couverture (hôte)\n"
+            "\tcd backend && python3 -m pytest -n $(XDIST_WORKERS) --cov=. --cov-report=html -v\n",
+            "test-cov: ## Couverture : non câblée backend Rust v1 (cargo test uniquement)\n"
+            "\t@echo \"Coverage Rust non supporté en v1 — lancez : cd backend && cargo test\" && exit 1\n",
+        ),
+    ],
+}
+
+
+def gitignore_append(backend: str) -> str:
+    """Append .gitignore : symlink dev socle (+ target/ Cargo en mode rust)."""
+    text = GITIGNORE_APPEND
+    if backend == "rust":
+        text += "\n# Build Cargo (backend Rust — target/ jamais commité)\nbackend/target/\n"
+    return text
+
+
+def embedded_hub_client_version() -> str:
+    """Version de la crate hub-client embarquée (source : rust/hub-client/
+    Cargo.toml — la copie backend/hub-client porte la même). Drift → la
+    génération échoue (jamais de .env.example avec une version fantaisiste)."""
+    toml = SOCLE_ROOT / "rust" / "hub-client" / "Cargo.toml"
+    try:
+        match = re.search(r'^version\s*=\s*"(\d+\.\d+\.\d+)"',
+                          toml.read_text(encoding="utf-8"), re.MULTILINE)
+    except OSError:
+        match = None
+    if not match:
+        fail(f"Version hub-client illisible : {toml} — variante rust incomplète ?", 1)
+    return match.group(1)
+
+
+def rust_backend_files(tokens: dict[str, str], warnings: list[str]) -> dict[str, str]:
+    """Crate backend : sources copiées depuis le squelette de référence
+    HUBsocle/rust/app-skeleton (source de vérité UNIQUE — jamais de
+    duplication de items.rs/main.rs). Le nom de crate `app-skeleton` est
+    substitué par le slug. Tests absents (ils vivent dans HUBsocle/rust)."""
+    skeleton = SOCLE_ROOT / "rust" / "app-skeleton"
+    slug = tokens["__slug__"]
+    files: dict[str, str] = {
+        "backend/Cargo.toml": render(BACKEND_RUST_CARGO_TOML, tokens),
+        "backend/.dockerignore": BACKEND_RUST_DOCKERIGNORE,
+        "scripts/sync_hub_client.py": SYNC_HUB_CLIENT_SCRIPT,
+    }
+    for rel in ["src/main.rs", "src/lib.rs", "src/items.rs",
+                "migrations/001_create_items.sql"]:
+        src = skeleton / rel
+        if not src.is_file():
+            warnings.append(f"squelette rust absent (ignoré) : rust/app-skeleton/{rel}")
+            continue
+        content = src.read_text(encoding="utf-8")
+        # Identité : mentions littérales du squelette → slug (docstrings) ;
+        # identifiant Rust self-reference (`use app_skeleton::…` dans
+        # main.rs) → slug en snake_case (identificateur de crate générée).
+        content = content.replace("app-skeleton", slug)
+        content = content.replace("app_skeleton", slug.replace("-", "_"))
+        files[f"backend/{rel}"] = content
+    return files
 
 README = '''# __NAME__
 
@@ -1351,9 +1847,33 @@ def yaml_scalar(value: str) -> str:
     return value
 
 
-def build_files(tokens: dict[str, str]) -> dict[str, str | None]:
+def build_files(tokens: dict[str, str], backend: str = "python",
+                warnings: list[str] | None = None) -> dict[str, str | None]:
     """Contenus embarqués (dérivés du canari) avec substitutions d'identité.
-    Valeur None = fichier géré spécialement (assemblage template + append)."""
+    Valeur None = fichier géré spécialement (assemblage template + append).
+    backend="rust" : backend = crate hub-client (miroir app-skeleton) —
+    frontend, infra et fichiers racine inchangés (transforms ancrés)."""
+    warnings = warnings if warnings is not None else []
+    if backend == "rust":
+        files: dict[str, str | None] = {
+            "VERSION": "0.1.0\n",
+            "CHANGELOG.md": changelog_rust(tokens),
+            "README.md": readme_rust(tokens),
+            ".env.example": env_example_rust(tokens),
+            "docker-compose.yml": compose_rust(tokens),
+            "Dockerfile.backend": render(DOCKERFILE_BACKEND_RUST, tokens),
+            "Dockerfile.frontend": render(DOCKERFILE_FRONTEND, tokens),
+            "frontend/package.json": render(FRONTEND_PACKAGE_JSON, tokens),
+            "frontend/vite.config.js": render(FRONTEND_VITE_CONFIG, tokens),
+            "frontend/index.html": render(FRONTEND_INDEX_HTML, tokens),
+            "frontend/src/main.jsx": render(FRONTEND_MAIN_JSX, tokens),
+            "frontend/src/App.jsx": render(FRONTEND_APP_JSX, tokens),
+            "frontend/src/styles/index.css": render(FRONTEND_INDEX_CSS, tokens),
+            "ssl/.gitkeep": "",
+            ".gitignore": None,
+        }
+        files.update(rust_backend_files(tokens, warnings))
+        return files
     return {
         "VERSION": "0.1.0\n",
         "CHANGELOG.md": render(CHANGELOG, tokens),
@@ -1419,6 +1939,45 @@ def copy_infra(template_root: Path, target: Path, warnings: list[str]) -> None:
                 pass
 
 
+def copy_rust_backend(target: Path, warnings: list[str]) -> None:
+    """Copie récursive rust/hub-client → backend/hub-client (contrat Hub
+    embarqué, dependency path) + Cargo.lock workspace (versions de déps
+    verrouillées — build reproductible ; l'entrée [[package]] du crate app
+    est réconciliée par cargo au premier build)."""
+    src = SOCLE_ROOT / "rust" / "hub-client"
+    lock = SOCLE_ROOT / "rust" / "Cargo.lock"
+    if not src.is_dir() or not lock.is_file():
+        warnings.append("rust/hub-client absent — hub-client non embarqué "
+                        "(backend non compilable) ; variante rust incomplète ?")
+        return
+    dst = target / "backend" / "hub-client"
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copytree(src, dst, dirs_exist_ok=True, ignore=COPY_EXCLUDE,
+                    copy_function=shutil.copy2)
+    shutil.copy2(lock, target / "backend" / "Cargo.lock")
+
+
+def patch_makefile(target: Path, backend: str, warnings: list[str]) -> None:
+    """Patch Makefile post-copy_infra (BACKEND_PATCHES[backend]) : le
+    Makefile vient du template (READ-ONLY) — chaque pattern attendu absent
+    → warning explicite, jamais de patch silencieux."""
+    replacements = BACKEND_PATCHES.get(backend)
+    if not replacements:
+        return
+    makefile = target / "Makefile"
+    if not makefile.is_file():
+        warnings.append("Makefile template absent — patch backend non appliqué")
+        return
+    content = makefile.read_text(encoding="utf-8")
+    for old, new in replacements:
+        if old not in content:
+            first_line = old.strip().splitlines()[0][:70]
+            warnings.append(f"pattern Makefile introuvable (patch sauté) : {first_line}")
+            continue
+        content = content.replace(old, new)
+    makefile.write_text(content, encoding="utf-8")
+
+
 # ==================================================================
 # MAIN
 # ==================================================================
@@ -1434,6 +1993,10 @@ def parse_args(argv=None):
                         help="Identifiant technique (minuscules, chiffres, tirets)")
     parser.add_argument("--description", default=None,
                         help="Description courte (optionnel, défaut : le nom)")
+    parser.add_argument("--backend", choices=("python", "rust"), default="python",
+                        help="Type de backend : python (défaut, socle FastAPI) ou "
+                             "rust (crate hub-client embarquée, miroir HUBsocle/rust/"
+                             "app-skeleton — Dockerfile dataplane, Makefile patché)")
     parser.add_argument("--target", default=None,
                         help="Répertoire cible (défaut : POULIDOR/APPS/<slug>)")
     parser.add_argument("--template-root", default=None,
@@ -1516,13 +2079,15 @@ def main(argv=None) -> None:
         "__ITEMS_MAX_NAME_LENGTH__": str(ITEMS_MAX_NAME_LENGTH_DEFAULT),
         "__DATE__": fr_date(_dt.date.today()),
     }
+    if args.backend == "rust":
+        tokens["__HUB_CLIENT_VERSION__"] = embedded_hub_client_version()
 
     warnings: list[str] = []
 
     # --- arborescence ---
     if not args.adopt:
         target.mkdir(parents=True)
-    for rel, content in build_files(tokens).items():
+    for rel, content in build_files(tokens, args.backend, warnings).items():
         if content is None:  # .gitignore : assemblé APRÈS copy_infra
             continue
         path = target / rel
@@ -1532,13 +2097,18 @@ def main(argv=None) -> None:
     # --- infra du template (optionnelle, warnings) ---
     copy_infra(template_root, target, warnings)
 
+    # --- backend rust : crate hub-client embarquée + patch Makefile ---
+    if args.backend == "rust":
+        copy_rust_backend(target, warnings)
+    patch_makefile(target, args.backend, warnings)
+
     # --- .gitignore final : contenu template (copié ci-dessus par
     # copy_infra) + entrées app. L'assemblage DOIT se faire APRÈS
     # copy_infra : sinon la copie infra écrase l'append et le symlink dev
     # `socle` finit commité (review Critical 1).
     gitignore = target / ".gitignore"
     base = gitignore.read_text(encoding="utf-8") if gitignore.is_file() else ""
-    gitignore.write_text(base + GITIGNORE_APPEND, encoding="utf-8")
+    gitignore.write_text(base + gitignore_append(args.backend), encoding="utf-8")
 
     # --- symlink dev socle (chemin CALCULÉ, jamais deviné) ---
     if not args.no_symlink:
@@ -1587,10 +2157,18 @@ def main(argv=None) -> None:
     symlink_note = (f"(symlink 'socle' non créé — --no-symlink ; à la main : "
                     f"ln -s {socle_relpath} socle)"
                     if args.no_symlink else f"socle dev : {socle_relpath}")
+    if args.backend == "rust":
+        tests_note = ("Tests backend : cargo test (référence : HUBsocle/rust/"
+                      "app-skeleton, miroir canari)")
+        backend_note = f"backend    : Rust (hub-client embarqué {tokens['__HUB_CLIENT_VERSION__']})"
+    else:
+        tests_note = "Tests backend : cd backend && python3 -m pytest -q"
+        backend_note = "backend    : python (socle FastAPI)"
     print(f"""
 ✅ App fine générée : {args.name} ({args.slug})
    cible      : {target}
    socle      : {socle_version}  ({symlink_note})
+   {backend_note}
    api        : http://localhost:{api_port}   (port {api_port})
    frontend   : http://localhost:{frontend_port} (port {frontend_port}, https {frontend_port + 1})
    subnet     : {subnet}
@@ -1605,7 +2183,7 @@ NEXT STEPS :
   # Hub : l'app s'auto-enregistre au boot (approval_status pending) puis :
   #   POST /api/apps/{args.slug}/approve  {{"approve": true}}
   #   POST /api/users/1/apps  {{"assignments": [{{"app_id": <id>, "role": "admin"}}]}}
-  # Tests backend : cd backend && python3 -m pytest -q
+  # {tests_note}
 """)
 
 

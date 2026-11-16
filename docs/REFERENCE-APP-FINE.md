@@ -262,3 +262,74 @@ from hub_socle.database import Base, get_db
 | **flush() sans commit dans les handlers fork** | écritures invisibles (teardown socle après la réponse + override de test sans commit) | auditer et corriger `flush()` → `commit()` (§3) |
 | **Slugs de services M2M renommés** (suffixe `-v3`/env : `salarie` → `exemple-app-v3`) | lookup exact muet → appels M2M silencieusement inopérants | résoudre via `hub_client.resolve_service_slug()` avant chaque appel (config de base sans suffixe) + **sonde M2M réelle dans le conteneur** avant clôture |
 | **Mocks de tests métier fork** (`patch("services.x.hub_client")` locaux) | `resolve_service_slug` absent du mock → `TypeError: object MagicMock can't be used in 'await'` en masse | chaque mock local : `resolve_service_slug = AsyncMock(return_value=None)` ; slugs assertés via les **constantes du module**, jamais en littéral |
+
+## 9. Variante Rust (`--backend rust`)
+
+Depuis INITIALISE v2, le générateur produit **deux backends** — `python`
+(défaut, socle FastAPI) et `rust` (crate axum consommant la crate
+`hub-client`, miroir `HUBsocle/rust/app-skeleton`). Génération :
+
+```bash
+python HUBsocle/INITIALISE.py --name "Mon Outil" --slug mon-outil \
+    --backend rust --target ../APPS/mon-outil
+```
+
+### Ce qui est identique au backend Python
+
+- **Infra** : compose durci (audit #21), nginx, scripts, `ACTIONS/`,
+  `hub_mcp/`, `.opencode/` — copiés tels quels ; postgres et migrations SQL
+  identiques (même format, auto-appliquées, table `schema_migrations`
+  partagée avec le socle).
+- **Frontend** : React strictement identique (`@poulidor/hub-socle` + HUBCSS,
+  AuthContext, SSE via proxy `/hub/`) — le backend Rust est un resource
+  server JWKS, aucun flux d'auth réécrit.
+- **Contrat Hub** (crate `hub-client`, parité stricte `hub_socle`) :
+  register (lock fichier flock, credentials 0600, self-heal 401/403/404,
+  bootstrap token strict, push `depends.yaml` — no-op si absent), validation
+  JWT RS256 + `exp` avec les messages 401/403 Python exacts, M2M (mint +
+  cache, discovery, piggyback), outbox (worker livraison garantie),
+  backup/restore **format coffre identique** (`data.json` + `files/`, upsert
+  `ON CONFLICT`) — `hubctl vault` couvre une app Rust sans modification.
+- **Distribution** : la crate `hub-client` est EMBARQUÉE
+  (`backend/hub-client/`, dependency path + `Cargo.lock` committé, build
+  reproductible) — pas d'image base Rust partagée ; `Dockerfile.backend`
+  multi-stage (`rust:1-slim` builder → `bookworm-slim` runtime, binaire
+  strippé, healthcheck, limite 512 Mo) ; Makefile identique, patché backend
+  (`make sync-env` appelle `scripts/sync_hub_client.py` qui aligne
+  `APP_HUB_CLIENT_VERSION` sur la crate embarquée) ; `.env` spécifiques :
+  `BACKEND_KIND=rust`, `APP_HUB_CLIENT_VERSION`, `APP_SOCLE_TARGET`.
+- **Tests** : `make test` → `cargo test` (miroir `HUBsocle/rust/app-skeleton` ;
+  l'image runtime ne contient pas de toolchain de test — pas de pytest
+  Docker, pas de couverture v1).
+
+### Différences et limites v1
+
+- **Pas de `cert_sync`** : la boucle `hub_socle.cert_sync` du socle Python
+  n'a pas d'équivalent Rust (lifespan : register en fond, time-sync, outbox).
+- **Pas de runner de validation canari** : le module `validation/` du canari
+  (20 checks + banc E2E) n'existe pas côté Rust — la vérification passe par
+  la suite de contrat (ci-dessous) et `verify-feature`.
+- **CRUD démo divergent** : le squelette Rust porte la garde métier
+  `ITEMS_MAX_NAME_LENGTH` (Config extra, défaut 120 → 422) **absente du
+  router démo `hub_socle.routes.items`** (socle Python, contrat
+  PaginatedResponse) — les deux « dialectes » items coexistent, la suite de
+  contrat les détecte (skips à message actionnable, jamais de faux verts).
+
+### Filet de parité : suite de contrat + matrice
+
+La suite backend-agnostique `HUBsocle/tests/contract/` vise les **apps
+générées / squelettes** (HTTP noir), pas la lib socle. Usage :
+
+```bash
+cd HUBsocle
+export CONTRACT_BASE_URL=http://localhost:46901   # app cible
+export CONTRACT_ADMIN_TOKEN=<jeton admin Hub>     # CONTRACT_USER_TOKEN optionnel (tests 403)
+make test-contract
+```
+
+Sans env, la cible skippe gracieusement (exit 0 + procédure d'acquisition
+des jetons affichée). Alignement socle ↔ hub-client : matrice de
+compatibilité `HUBsocle/rust/CHANGELOG.md` (`socle 2.36.x ↔ hub-client
+0.1.0`) — **relancer la suite de contrat à chaque release socle**. La mise à
+jour d'une app Rust ne passe pas par `migrate-app-to-socle` (exclusion
+non-Python conservée) mais par `scripts/sync_hub_client.py` + matrice.

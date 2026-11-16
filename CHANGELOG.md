@@ -3,6 +3,42 @@
 Toutes les évolutions du socle applicatif POULIDOR.
 Format Keep a Changelog, versioning SemVer. VERSION = source de vérité.
 
+## [Unreleased] — variante Rust (plan 2026-11-15-template-rust-variant, G7)
+
+### Fixed (hub-client Rust — parité fixée par la suite de contrat, preuve noir sur canary-rust vs canary-socle)
+
+- **401 sans token** : `{"detail":"Not authenticated"}` →
+  `{"detail":"Token d'authentification requis"}` (parité `auth.py:779`,
+  HTTPBearer `auto_error=False`) ; token invalide/expiré → le détail Python
+  (`Token expiré` / `Clé de signature inconnue après rafraîchissement JWKS…`).
+- **403 rôle insuffisant** : `{"detail":"Insufficient permissions"}` →
+  `{"detail":"Rôle insuffisant. Requis: <min>, Actuel: <rôle>"}` (parité
+  `auth.py:852`, `RoleLevel::gate_name()`).
+- **GET/PUT/DELETE /api/items/{id} non numérique** : 404 → **422 shape
+  pydantic v2** (`int_parsing`, loc `["path","item_id"]`) — parité FastAPI
+  `item_id: int`.
+- **PUT items no-op** : des valeurs fournies identiques (ou null sur NULL)
+  ne déclenchent plus d'UPDATE → `updated_at` intact (parité SQLAlchemy :
+  setattr identique n'est pas dirty).
+- **Contraintes title pydantic** (min_length=1 / max_length=255) servies en
+  422 array shape v2 (`string_too_short`/`string_too_long`) AVANT la garde
+  métier ITEMS_MAX — ordre FastAPI (validation body puis handler).
+
+### Fixed (INITIALISE `--backend rust`)
+
+- Le compose généré ne passait pas `APP_SOCLE_TARGET` au conteneur →
+  `/api/health` et `/api/version` renvoyaient `socle_version: null`. Fix :
+  passthrough ajouté (parité `SOCLE_VERSION` du template Python) — vérifié
+  en boot Docker réel (health `socle_version: "2.36.1"`).
+
+### Added
+
+- **`tests/contract/`** : suite de contrat backend-agnostique HTTP noir
+  (core/authz/backup/items à double dialecte) + cible `make test-contract`
+  (skip gracieux avec procédure actionnable si env absente). Preuve de
+  parité : verte contre canary-rust (33 passed) ET canary-socle (28
+  passed), skips documentés (dialecte items canari, token 403 sans rôle).
+
 ## [2.36.1] - 15 novembre 2026
 
 ### ⚡ Fix sécurité : headers de sécurité nginx effectivement envoyés (include factorisé)

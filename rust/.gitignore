@@ -1,0 +1,2 @@
+# Artefacts de build Cargo (Cargo.lock est committé — build reproductible)
+target/

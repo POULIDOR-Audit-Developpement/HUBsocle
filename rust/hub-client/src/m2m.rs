@@ -1,0 +1,1436 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 POULIDOR Audit & Développement (Valérian Poulidor)
+
+//! M2M — mint client_credentials, appels au Hub, discovery, garantie outbox.
+//!
+//! Parité stricte avec `hub_socle/hub_client.py` (partie M2M) :
+//! - `POST /api/auth/token` (form `client_credentials`), cache token marge
+//!   2 min / fallback d'expiration 28 min ;
+//! - 401 → resync (cooldown 30 s, via [`Registry::auto_resync`]) + retry
+//!   backoff `2^n` (1/2/4 s), max [`MAX_RESYNC_ATTEMPTS`] ;
+//! - 403 → purge credentials + re-register + cooldown long
+//!   `60·2^(n-1)` plafonné 1800 s (incident 09-10/11/2026), levé au premier
+//!   mint 200 ;
+//! - `call_hub_endpoint` : ordre d'authentification token explicite >
+//!   `user_token_context` (équivalent ContextVar `HUB_USER_TOKEN`) > M2M ;
+//!   5xx/erreur réseau → outbox pour les écritures uniquement (GET exclus) ;
+//! - `discover` : `GET /api/apps/discover` + `X-Slug`, cache TTL 60 s, clés
+//!   acceptées `shared_services`|`services`|`apps` ;
+//! - `call_discovered_service` : `Authorization` + `X-Slug: <service_slug>`,
+//!   garantie outbox JSON-only sur les 5xx/erreurs réseau des écritures.
+//!
+//! Le token n'est JAMAIS loggé (convention parc).
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use serde_json::{json, Value};
+use tracing::{debug, error, info, warn};
+
+use crate::config::Config;
+use crate::registry::{Clock, Registry, SystemClock, TOKEN_CACHE_MARGIN_MINUTES};
+
+pub use crate::registry::parse_expires_at;
+
+// ---------------------------------------------------------------------------
+// Constantes de parité (copiées du socle, verbatim)
+// ---------------------------------------------------------------------------
+
+/// Nombre max de tentatives de resync automatique — parité `MAX_RESYNC_ATTEMPTS`.
+pub const MAX_RESYNC_ATTEMPTS: u32 = 3;
+
+/// Cooldown M2M après 403 persistants (incident 09-10/11/2026) : base 60 s,
+/// plafond 1800 s — `60·2^(strikes-1)` entre cycles applicatifs. Levé au
+/// premier mint 200.
+pub const M2M_403_COOLDOWN_BASE_S: u64 = 60;
+pub const M2M_403_COOLDOWN_MAX_S: u64 = 1800;
+
+/// Durée de cache des services découverts (secondes) — parité
+/// `DISCOVERED_SERVICES_CACHE_TTL`.
+pub const DISCOVERED_SERVICES_CACHE_TTL_SECONDS: i64 = 60;
+
+/// `min(1800, 60·2^(strikes-1))` — strikes ≥ 1. Parité du calcul du cooldown
+/// 403 (unit-testé pour le plafond).
+pub(crate) fn cooldown_seconds(strikes: u32) -> u64 {
+    let exponent = strikes.saturating_sub(1).min(63);
+    M2M_403_COOLDOWN_BASE_S
+        .saturating_mul(1u64 << exponent)
+        .min(M2M_403_COOLDOWN_MAX_S)
+}
+
+// ---------------------------------------------------------------------------
+// Erreurs
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, thiserror::Error)]
+pub enum M2mError {
+    #[error("app non enregistrée : {0}")]
+    NotRegistered(String),
+    #[error("cooldown M2M actif jusqu'à {until} (403 persistants)")]
+    CooldownUntil { until: DateTime<Utc> },
+    #[error("token M2M refusé : HTTP {status}")]
+    TokenRejected { status: u16 },
+    #[error("resync impossible : {0}")]
+    ResyncFailed(String),
+    #[error("max tentatives de resync atteint ({0})")]
+    MaxResyncAttempts(u32),
+    #[error("hub injoignable : {0}")]
+    HubUnreachable(String),
+    #[error("réponse invalide : {0}")]
+    InvalidResponse(String),
+    #[error("service '{0}' introuvable ou sans api_url")]
+    ServiceNotFound(String),
+    #[error("service '{slug}' : HTTP {status}")]
+    ServiceError { slug: String, status: u16 },
+    #[error("erreur réseau : {0}")]
+    Network(String),
+}
+
+/// Alias de résultat du module (signatures pinées `Result<T>`).
+pub type Result<T> = std::result::Result<T, M2mError>;
+
+// ---------------------------------------------------------------------------
+// Garantie outbox (implémentée par l'outbox Task 7 ; mock en test)
+// ---------------------------------------------------------------------------
+
+/// Sink de garantie de livraison : file d'attente persistante rejouée par le
+/// worker outbox. `max_retries` : 10 par défaut côté socle.
+#[async_trait]
+pub trait GuaranteeSink: Send + Sync {
+    async fn enqueue(
+        &self,
+        target_url: String,
+        method: String,
+        headers: Option<Value>,
+        payload: Option<Value>,
+        target_slug: Option<String>,
+        auth_context: Option<Value>,
+        max_retries: i32,
+    ) -> i64;
+}
+
+/// Retry max par défaut d'un message outbox — parité `max_retries=10`.
+pub const OUTBOX_DEFAULT_MAX_RETRIES: i32 = 10;
+
+/// Fournisseur d'authentification de livraison outbox — parité du callback
+/// `_outbox_auth_provider` (app.py) : régénère un token M2M frais AU MOMENT
+/// de la livraison (le token stocké dans le message serait expiré).
+/// Headers = `{"Authorization": "Bearer …", "X-Slug": <slug cible>}` ;
+/// `None` = token indisponible (livraison sans en-têtes d'auth — parité du
+/// dict vide `{}` Python). Le token n'est jamais loggé (convention parc).
+#[async_trait]
+pub trait AuthProvider: Send + Sync {
+    async fn headers(&self, target_slug: Option<&str>) -> Option<Value>;
+}
+
+// ---------------------------------------------------------------------------
+// Piggyback utilisateur — équivalent ContextVar `HUB_USER_TOKEN`
+// ---------------------------------------------------------------------------
+
+/// Storage par tâche (granularité = task tokio, comme une `ContextVar` asyncio
+/// par Task Python). Fallback thread-local hors runtime tokio.
+enum TokenScope {
+    Task(tokio::task::Id),
+    Thread,
+}
+
+fn task_tokens() -> &'static Mutex<HashMap<tokio::task::Id, Option<String>>> {
+    static TASK_TOKENS: OnceLock<Mutex<HashMap<tokio::task::Id, Option<String>>>> = OnceLock::new();
+    TASK_TOKENS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+thread_local! {
+    static THREAD_TOKEN: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+fn lock_task_tokens() -> MutexGuard<'static, HashMap<tokio::task::Id, Option<String>>> {
+    task_tokens()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Token utilisateur courant : tâche tokio active, sinon thread courant.
+pub(crate) fn current_user_token() -> Option<String> {
+    match tokio::task::try_id() {
+        Some(id) => lock_task_tokens().get(&id).cloned().flatten(),
+        None => THREAD_TOKEN.with(|cell| cell.borrow().clone()),
+    }
+}
+
+/// Garde RAII du piggyback utilisateur. Création = pose du token pour la tâche
+/// courante ; drop = restauration de la valeur précédente (set → reset,
+/// parité `user_token_context`). Le token n'est jamais loggé.
+pub struct UserTokenGuard {
+    scope: TokenScope,
+    previous: Option<String>,
+}
+
+impl Drop for UserTokenGuard {
+    fn drop(&mut self) {
+        match &self.scope {
+            TokenScope::Task(id) => {
+                // Équivalent ContextVar.reset : restaure la valeur précédente
+                // (review I3 — `remove` systématique perdait le token externe
+                // lors d'un nesting dans la même tâche). `previous = None`
+                // signifie « aucun contexte avant ce guard » → entrée retirée.
+                let mut tokens = lock_task_tokens();
+                match self.previous.clone() {
+                    Some(previous) => {
+                        tokens.insert(id.clone(), Some(previous));
+                    }
+                    None => {
+                        tokens.remove(id);
+                    }
+                }
+            }
+            TokenScope::Thread => {
+                THREAD_TOKEN.with(|cell| *cell.borrow_mut() = self.previous.clone());
+            }
+        }
+    }
+}
+
+/// Expose `token` comme token utilisateur pour la tâche courante. Usage :
+///
+/// ```
+/// let token = "jwt-utilisateur";
+/// let guard = hub_client::m2m::user_token_context(Some(token.to_string()));
+/// // … appels call_hub_endpoint : auth = token utilisateur
+/// drop(guard); // reset (repli M2M)
+/// ```
+pub fn user_token_context(token: Option<String>) -> UserTokenGuard {
+    match tokio::task::try_id() {
+        Some(id) => {
+            let previous = lock_task_tokens().insert(id.clone(), token).flatten();
+            UserTokenGuard {
+                scope: TokenScope::Task(id),
+                previous,
+            }
+        }
+        None => {
+            let previous =
+                THREAD_TOKEN.with(|cell| std::mem::replace(&mut *cell.borrow_mut(), token));
+            UserTokenGuard {
+                scope: TokenScope::Thread,
+                previous,
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Discovery — services partagés
+// ---------------------------------------------------------------------------
+
+pub mod registry_discovery {
+    //! Services découverts via `GET /api/apps/discover` (mode IS_SHARED).
+    //! Parité `DiscoveredService` (hub_client.py).
+
+    use serde_json::Value;
+
+    /// Service partagé découvert via le Hub.
+    #[derive(Debug, Clone, Default, PartialEq)]
+    pub struct Service {
+        pub slug: String,
+        pub name: String,
+        pub api_url: String,
+        pub description: Option<String>,
+        // Informations réseau
+        pub ip: Option<String>,
+        pub api_port: Option<u16>,
+        pub frontend_port: Option<u16>,
+        pub frontend_url: Option<String>,
+        // Métadonnées
+        pub version: Option<String>,
+        pub registered_at: Option<String>,
+        pub last_seen: Option<String>,
+        // Statut détaillé
+        pub is_healthy: bool,
+        pub is_shared: bool,
+        /// ex: "online", "offline", "degraded"
+        pub status: Option<String>,
+    }
+
+    /// Parse une entrée du tableau discovery. `None` si le slug manque
+    /// (parité : `if slug:` — entrées sans slug ignorées).
+    pub fn service_from_json(svc: &Value) -> Option<Service> {
+        let slug = svc.get("slug").and_then(Value::as_str).unwrap_or_default();
+        if slug.is_empty() {
+            return None;
+        }
+        let is_healthy = svc
+            .get("is_healthy")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        Some(Service {
+            slug: slug.to_string(),
+            name: svc
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or(slug)
+                .to_string(),
+            api_url: svc
+                .get("api_url")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+            description: svc
+                .get("description")
+                .and_then(Value::as_str)
+                .map(|v| v.to_string()),
+            ip: svc.get("ip").and_then(Value::as_str).map(|v| v.to_string()),
+            api_port: opt_u16(svc.get("api_port")),
+            frontend_port: opt_u16(svc.get("frontend_port")),
+            frontend_url: svc
+                .get("frontend_url")
+                .and_then(Value::as_str)
+                .map(|v| v.to_string()),
+            version: svc
+                .get("version")
+                .and_then(Value::as_str)
+                .map(|v| v.to_string()),
+            registered_at: svc
+                .get("registered_at")
+                .and_then(Value::as_str)
+                .map(|v| v.to_string()),
+            last_seen: svc
+                .get("last_seen")
+                .and_then(Value::as_str)
+                .map(|v| v.to_string()),
+            is_healthy,
+            is_shared: svc
+                .get("is_shared")
+                .and_then(Value::as_bool)
+                .unwrap_or(true),
+            // Défaut parité : "online" si sain, sinon "offline".
+            status: svc
+                .get("status")
+                .and_then(Value::as_str)
+                .map(|v| v.to_string())
+                .or_else(|| Some(if is_healthy { "online" } else { "offline" }.to_string())),
+        })
+    }
+
+    fn opt_u16(value: Option<&Value>) -> Option<u16> {
+        value
+            .and_then(Value::as_u64)
+            .and_then(|v| u16::try_from(v).ok())
+    }
+}
+
+pub use registry_discovery::Service;
+
+// ---------------------------------------------------------------------------
+// Réponse + format
+// ---------------------------------------------------------------------------
+
+/// Format de retour d'un appel service découvert. Parité `response_format`
+/// ("json" défaut ; "bytes" pour les binaires ; le mode "stream" Python n'a
+/// pas d'équivalent ici — garantie outbox JSON-only conservée).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResponseFormat {
+    Json,
+    Bytes,
+}
+
+/// Réponse d'un appel service découvert.
+#[derive(Debug, Clone)]
+pub struct Response {
+    pub status: u16,
+    /// Corps parsé en JSON (format `Json`) ; `None` si corps non JSON.
+    pub json: Option<Value>,
+    /// Corps brut (format `Bytes`).
+    pub bytes: Option<Vec<u8>>,
+}
+
+// ---------------------------------------------------------------------------
+// Multipart sortant — sync-to-hub
+// ---------------------------------------------------------------------------
+
+/// Upload multipart vers le Hub (backup sync-to-hub) : fichier ZIP + champs
+/// form de métadonnées. Parité du couple `files=`/`data=` de
+/// `hub_client.call_hub_endpoint` (routes/backup.py:1240-1254).
+#[derive(Debug, Clone)]
+pub struct MultipartUpload {
+    /// Nom du champ fichier (`"file"`).
+    pub file_field: String,
+    /// Nom de fichier transporté (`backup_<id>.zip`).
+    pub file_name: String,
+    /// Type MIME du fichier (`application/zip`).
+    pub file_content_type: String,
+    /// Contenu binaire du fichier.
+    pub file_bytes: Vec<u8>,
+    /// Champs form simples (backup_id, app_version, checksum, …).
+    pub fields: Vec<(String, String)>,
+}
+
+// ---------------------------------------------------------------------------
+// M2M
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+struct TokenState {
+    access_token: String,
+    expires_at: DateTime<Utc>,
+}
+
+pub struct M2M {
+    config: Arc<Config>,
+    registry: Arc<Registry>,
+    /// Sink de garantie (posé via [`M2M::with_sink`] builder ou
+    /// [`M2M::set_sink`] pour l'assemblage Task 8). Stockage fort assumé :
+    /// le cycle AppState (M2M → outbox → M2M comme [`AuthProvider`]) est la
+    /// parité exacte des singletons Python immortels (`hub_client` ↔
+    /// `outbox_service.set_auth_provider`) — les deux vivent tout le process.
+    sink: Mutex<Option<Arc<dyn GuaranteeSink>>>,
+    clock: Arc<dyn Clock>,
+    http: reqwest::Client,
+    token: Mutex<Option<TokenState>>,
+    /// Cooldown post-403 : None = actif ; sinon date UTC jusqu'à laquelle on
+    /// ne tente NI mint NI register (aucun appel réseau) — parité
+    /// `_m2m_cooldown_until`.
+    cooldown_until: Mutex<Option<DateTime<Utc>>>,
+    m2m_403_strikes: AtomicU32,
+    /// Cache discovery : (fetched_at, services).
+    discovered: Mutex<Option<(DateTime<Utc>, Vec<Service>)>>,
+}
+
+impl M2M {
+    pub fn new(config: Arc<Config>, registry: Arc<Registry>) -> M2M {
+        M2M {
+            config,
+            registry,
+            sink: Mutex::new(None),
+            clock: Arc::new(SystemClock),
+            http: build_http_client(),
+            token: Mutex::new(None),
+            cooldown_until: Mutex::new(None),
+            m2m_403_strikes: AtomicU32::new(0),
+            discovered: Mutex::new(None),
+        }
+    }
+
+    fn lock_sink(&self) -> MutexGuard<'_, Option<Arc<dyn GuaranteeSink>>> {
+        self.sink
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Branche le sink de garantie (outbox Task 7). Sans sink, les 5xx/erreurs
+    /// réseau d'écritures sont journalisés mais non rejouables.
+    pub fn with_sink(self, sink: Arc<dyn GuaranteeSink>) -> M2M {
+        *self.lock_sink() = Some(sink);
+        self
+    }
+
+    /// Variante setter pour l'assemblage [`crate::state::AppState`] : le
+    /// outbox dépend de M2M (AuthProvider) et M2M du outbox (sink) — le
+    /// builder `with_sink` ne peut pas résoudre ce cycle en une expression.
+    pub fn set_sink(&self, sink: Arc<dyn GuaranteeSink>) {
+        *self.lock_sink() = Some(sink);
+    }
+
+    /// Clone du sink branché (`None` = absent).
+    fn sink_upgraded(&self) -> Option<Arc<dyn GuaranteeSink>> {
+        self.lock_sink().clone()
+    }
+
+    /// Injection de l'horloge (tests : cooldowns sans sleep réel).
+    pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> M2M {
+        self.clock = clock;
+        self
+    }
+
+    fn lock_token(&self) -> MutexGuard<'_, Option<TokenState>> {
+        self.token
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn lock_cooldown(&self) -> MutexGuard<'_, Option<DateTime<Utc>>> {
+        self.cooldown_until
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn lock_discovered(&self) -> MutexGuard<'_, Option<(DateTime<Utc>, Vec<Service>)>> {
+        self.discovered
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn invalidate_token_cache(&self) {
+        *self.lock_token() = None;
+    }
+
+    fn cached_valid_token(&self) -> Option<String> {
+        let state = self.lock_token();
+        let cached = state.as_ref()?;
+        let now = self.clock.now_utc();
+        // Marge de 2 min : renouveler AVANT expiration effective.
+        if now < cached.expires_at - chrono::Duration::minutes(TOKEN_CACHE_MARGIN_MINUTES) {
+            Some(cached.access_token.clone())
+        } else {
+            None
+        }
+    }
+
+    // -- mint ---------------------------------------------------------------
+
+    /// Obtient un token M2M : cache (marge 2 min) → mint client_credentials.
+    /// Gère le resync 401 (cooldown 30 s, backoff 2^n, max 3) et le
+    /// réenregistrement 403 (purge + register, puis cooldown long borné).
+    /// Parité `get_m2m_token`.
+    pub async fn get_token(&self) -> Result<String> {
+        self.get_token_attempt(0).await
+    }
+
+    async fn get_token_attempt(&self, retry_count: u32) -> Result<String> {
+        // App non enregistrée → tentative d'enregistrement (une seule fois,
+        // sans incrément de retry — parité).
+        if self.registry.credentials().is_none() {
+            warn!("⚠️ Application non enregistrée, tentative d'enregistrement…");
+            self.registry.register().await.map_err(|err| {
+                error!("❌ Impossible d'enregistrer l'application ({err})");
+                M2mError::NotRegistered(err.to_string())
+            })?;
+        }
+
+        // Cooldown post-403 : aucun appel réseau tant qu'il est actif — l'app
+        // réessaiera au prochain cycle applicatif. Levé au premier mint 200.
+        let now = self.clock.now_utc();
+        if let Some(until) = *self.lock_cooldown() {
+            if now < until {
+                debug!(
+                    "⏸️ Cooldown M2M actif jusqu'à {until} (403 persistants) — pas de tentative"
+                );
+                return Err(M2mError::CooldownUntil { until });
+            }
+        }
+
+        // Token en cache encore valide (marge 2 min) → réutiliser.
+        if let Some(token) = self.cached_valid_token() {
+            debug!("✅ Token M2M en cache valide");
+            return Ok(token);
+        }
+
+        debug!("🔄 Obtention d'un nouveau token M2M…");
+        let stored = self
+            .registry
+            .credentials()
+            .ok_or_else(|| M2mError::NotRegistered("aucune credentials".to_string()))?;
+
+        let url = format!("{}/api/auth/token", self.config.hub_api_internal_url());
+        let response = self
+            .http
+            .post(&url)
+            .form(&[
+                ("grant_type", "client_credentials"),
+                ("client_id", stored.client_id.as_str()),
+                ("client_secret", stored.client_secret.as_str()),
+            ])
+            .send()
+            .await
+            .map_err(|err| {
+                error!(
+                    "❌ Erreur obtention token M2M via {}: {err}",
+                    self.config.hub_api_internal_url()
+                );
+                M2mError::HubUnreachable(err.to_string())
+            })?;
+        let status = response.status().as_u16();
+
+        if status == 200 {
+            let data: Value = response
+                .json()
+                .await
+                .map_err(|err| M2mError::InvalidResponse(format!("token: {err}")))?;
+            let access_token = data
+                .get("access_token")
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    M2mError::InvalidResponse("réponse token sans access_token".to_string())
+                })?
+                .to_string();
+            let expires_at = parse_expires_at(&data, now);
+            *self.lock_token() = Some(TokenState {
+                access_token: access_token.clone(),
+                expires_at,
+            });
+            // Mint réussi → rétablissement : cooldown et strikes remis à zéro.
+            *self.lock_cooldown() = None;
+            self.m2m_403_strikes.store(0, Ordering::SeqCst);
+            info!("✅ Token M2M obtenu (expire: {expires_at})");
+            return Ok(access_token);
+        }
+
+        if status == 401 {
+            // Secret invalide → resync automatique + retry backoff 2^n.
+            if retry_count < MAX_RESYNC_ATTEMPTS {
+                warn!(
+                    "⚠️ Erreur 401 - Secret invalide (tentative {}/{}); ",
+                    retry_count + 1,
+                    MAX_RESYNC_ATTEMPTS
+                );
+                if self.registry.auto_resync().await {
+                    self.invalidate_token_cache();
+                    let backoff = 1u64 << retry_count; // 1 s, 2 s, 4 s
+                    info!("🔄 Retry après resync (backoff {backoff}s)…");
+                    self.clock.sleep(Duration::from_secs(backoff)).await;
+                    return Box::pin(self.get_token_attempt(retry_count + 1)).await;
+                }
+                error!("❌ Resync échoué");
+                return Err(M2mError::ResyncFailed(
+                    "resync ignoré (cooldown 30 s) ou échec".to_string(),
+                ));
+            }
+            error!("❌ Max tentatives atteint ({MAX_RESYNC_ATTEMPTS}), abandon");
+            return Err(M2mError::MaxResyncAttempts(retry_count));
+        }
+
+        if status == 403 {
+            // Service account désactivé → réenregistrement complet.
+            if retry_count < MAX_RESYNC_ATTEMPTS {
+                warn!(
+                    "⚠️ Erreur 403 - SA désactivé (tentative {}/{}), réenregistrement…",
+                    retry_count + 1,
+                    MAX_RESYNC_ATTEMPTS
+                );
+                // Invalider les credentials locales pour forcer un nouvel
+                // enregistrement (purge mémoire + fichier).
+                self.registry.clear_credentials();
+                self.invalidate_token_cache();
+                return match self.registry.register().await {
+                    Ok(_) => {
+                        let backoff = 1u64 << retry_count;
+                        info!("🔄 Retry après réenregistrement (backoff {backoff}s)…");
+                        self.clock.sleep(Duration::from_secs(backoff)).await;
+                        return Box::pin(self.get_token_attempt(retry_count + 1)).await;
+                    }
+                    Err(err) => {
+                        error!("❌ Réenregistrement échoué ({err})");
+                        Err(M2mError::NotRegistered(format!(
+                            "réenregistrement échoué : {err}"
+                        )))
+                    }
+                };
+            }
+            // Série complète en échec → cooldown LONG entre cycles applicatifs
+            // (sinon chaque cycle refait register×3 + mint×4 → martèlement du
+            // hub). Levé au premier mint 200.
+            let strikes = self.m2m_403_strikes.fetch_add(1, Ordering::SeqCst) + 1;
+            let cooldown_s = cooldown_seconds(strikes);
+            let until = self.clock.now_utc() + chrono::Duration::seconds(cooldown_s as i64);
+            *self.lock_cooldown() = Some(until);
+            error!(
+                "❌ Max tentatives atteint ({MAX_RESYNC_ATTEMPTS}), abandon — \
+                 cooldown M2M {cooldown_s}s (strike #{strikes}) : l'app approuvée \
+                 entre-temps rétablira au premier mint 200"
+            );
+            return Err(M2mError::CooldownUntil { until });
+        }
+
+        let body = response.text().await.unwrap_or_default();
+        error!(
+            "❌ Échec obtention token M2M: {status} - {}",
+            truncate(&body, 200)
+        );
+        Err(M2mError::TokenRejected { status })
+    }
+
+    // -- call_hub_endpoint ---------------------------------------------------
+
+    /// Appelle directement un endpoint de l'API Hub avec authentification.
+    /// Ordre d'auth : `auth_token` explicite > `user_token_context`
+    /// (piggyback utilisateur) > M2M. Retour `None` si erreur bloquante ;
+    /// dictionnaire `{"error", "status_code"}` sur statut HTTP ≠ 200 (parité).
+    /// 5xx/erreur réseau → outbox (si sink branché) pour les écritures
+    /// uniquement — les GET ne partent JAMAIS en outbox (replay incomplet :
+    /// query params non transportés, incident 09/11/2026).
+    pub async fn call_hub_endpoint(
+        &self,
+        endpoint: &str,
+        method: &str,
+        timeout: Duration,
+        auth_token: Option<&str>,
+        body: Option<Value>,
+    ) -> Option<Value> {
+        self.call_hub_endpoint_inner(endpoint, method, timeout, auth_token, body, true)
+            .await
+    }
+
+    /// Requête multipart sortante (backup sync-to-hub : fichier ZIP + champs
+    /// de métadonnées vers `POST /api/apps/{slug}/backup`) — même résolution
+    /// d'authentification et 401-resync que [`M2M::call_hub_endpoint`].
+    /// NB : pas de garantie outbox ici — le payload multipart n'est pas
+    /// rejouable en JSON (garantie JSON-only de l'outbox, convention m2m) ;
+    /// les erreurs réseau/5xx sont journalisées et remontées à l'appelant.
+    pub async fn call_hub_endpoint_multipart(
+        &self,
+        endpoint: &str,
+        method: &str,
+        timeout: Duration,
+        auth_token: Option<&str>,
+        upload: &MultipartUpload,
+    ) -> Option<Value> {
+        self.call_hub_endpoint_multipart_inner(endpoint, method, timeout, auth_token, upload, true)
+            .await
+    }
+
+    async fn call_hub_endpoint_multipart_inner(
+        &self,
+        endpoint: &str,
+        method: &str,
+        timeout: Duration,
+        auth_token: Option<&str>,
+        upload: &MultipartUpload,
+        allow_401_retry: bool,
+    ) -> Option<Value> {
+        let token = self.resolve_call_token(auth_token).await?;
+        let url = format!(
+            "{}{}",
+            self.config.hub_api_internal_url().trim_end_matches('/'),
+            endpoint
+        );
+        let Ok(verb) = reqwest::Method::from_bytes(method.as_bytes()) else {
+            error!("❌ Méthode HTTP invalide : {method}");
+            return None;
+        };
+        debug!("📡 Appel Hub (multipart): {method} {url}");
+
+        let mut form = reqwest::multipart::Form::new();
+        for (name, value) in &upload.fields {
+            form = form.text(name.clone(), value.clone());
+        }
+        form = form.part(
+            upload.file_field.clone(),
+            reqwest::multipart::Part::bytes(upload.file_bytes.clone())
+                .file_name(upload.file_name.clone())
+                .mime_str(&upload.file_content_type)
+                .ok()?,
+        );
+
+        let response = match self
+            .http
+            .request(verb, &url)
+            .header("Authorization", format!("Bearer {token}"))
+            .header("X-Slug", self.config.app_slug.clone())
+            .timeout(timeout)
+            .multipart(form)
+            .send()
+            .await
+        {
+            Ok(response) => response,
+            Err(err) => {
+                error!("❌ Erreur réseau appel Hub (multipart): {err}");
+                // Pas d'outbox : le ZIP ne passe pas en JSON (JSON-only).
+                warn!(
+                    "⚠️ Multipart {method} {endpoint} non rejouable en outbox \
+                     (JSON-only) — retry applicatif requis"
+                );
+                return None;
+            }
+        };
+        let status = response.status().as_u16();
+
+        if status == 200 {
+            let bytes = match response.bytes().await {
+                Ok(bytes) => bytes,
+                Err(err) => {
+                    warn!("⚠️ Corps de réponse illisible : {err}");
+                    return Some(json!({"success": true, "content": ""}));
+                }
+            };
+            return match serde_json::from_slice::<Value>(&bytes) {
+                Ok(value) => Some(value),
+                Err(_) => {
+                    let text = String::from_utf8_lossy(&bytes);
+                    Some(json!({"success": true, "content": truncate(&text, 500)}))
+                }
+            };
+        }
+
+        if status == 401 && allow_401_retry {
+            warn!("⚠️ 401 sur {method} {url} (multipart), tentative de resync…");
+            if self.registry.auto_resync().await {
+                self.invalidate_token_cache();
+                return Box::pin(self.call_hub_endpoint_multipart_inner(
+                    endpoint, method, timeout, None, upload, false,
+                ))
+                .await;
+            }
+            error!("❌ Resync échoué, abandon de l'appel Hub (multipart)");
+            return None;
+        }
+
+        let text = response.text().await.unwrap_or_default();
+        let error_text = truncate(&text, 200);
+        error!("❌ Erreur appel Hub (multipart): {status} - {error_text}");
+        Some(json!({"error": error_text, "status_code": status}))
+    }
+
+    /// Résolution du token d'appel : explicite > ContextVar (piggyback) >
+    /// M2M. Factorisation des deux variants d'appel (JSON et multipart) —
+    /// comportement et logs identiques à l'extraction inline d'origine.
+    async fn resolve_call_token(&self, auth_token: Option<&str>) -> Option<String> {
+        match auth_token.filter(|t| !t.is_empty()) {
+            Some(token) => Some(token.to_string()),
+            None => match current_user_token().filter(|t| !t.is_empty()) {
+                Some(piggyback) => Some(piggyback),
+                None => match self.get_token().await {
+                    Ok(token) => Some(token),
+                    Err(err) => {
+                        error!("❌ Impossible d'obtenir un token M2M pour appeler le Hub ({err})");
+                        None
+                    }
+                },
+            },
+        }
+    }
+
+    async fn call_hub_endpoint_inner(
+        &self,
+        endpoint: &str,
+        method: &str,
+        timeout: Duration,
+        auth_token: Option<&str>,
+        body: Option<Value>,
+        allow_401_retry: bool,
+    ) -> Option<Value> {
+        // Résolution du token : explicite > ContextVar (piggyback) > M2M.
+        let token = self.resolve_call_token(auth_token).await?;
+
+        let url = format!(
+            "{}{}",
+            self.config.hub_api_internal_url().trim_end_matches('/'),
+            endpoint
+        );
+        let Ok(verb) = reqwest::Method::from_bytes(method.as_bytes()) else {
+            error!("❌ Méthode HTTP invalide : {method}");
+            return None;
+        };
+        debug!("📡 Appel Hub: {method} {url}");
+
+        let mut request = self
+            .http
+            .request(verb, &url)
+            .header("Authorization", format!("Bearer {token}"))
+            .header("X-Slug", self.config.app_slug.clone())
+            .timeout(timeout);
+        if let Some(payload) = &body {
+            request = request.json(payload);
+        }
+        let response = match request.send().await {
+            Ok(response) => response,
+            Err(err) => {
+                error!("❌ Erreur réseau appel Hub: {err}");
+                if method.eq_ignore_ascii_case("GET") {
+                    warn!(
+                        "⚠️ GET {endpoint} sur le Hub en erreur réseau — pas d'outbox \
+                         (lecture : l'appelant refetchera)"
+                    );
+                    return None;
+                }
+                self.enqueue_guarantee(
+                    url.clone(),
+                    method.to_string(),
+                    None,
+                    body.clone(),
+                    Some("hub".to_string()),
+                    json!({"type": "m2m", "slug": "hub"}),
+                )
+                .await;
+                return None;
+            }
+        };
+        let status = response.status().as_u16();
+
+        if status == 200 {
+            // JSON si possible, sinon contenu brut tronqué (parité).
+            let bytes = match response.bytes().await {
+                Ok(bytes) => bytes,
+                Err(err) => {
+                    warn!("⚠️ Corps de réponse illisible : {err}");
+                    return Some(json!({"success": true, "content": ""}));
+                }
+            };
+            return match serde_json::from_slice::<Value>(&bytes) {
+                Ok(value) => Some(value),
+                Err(_) => {
+                    let text = String::from_utf8_lossy(&bytes);
+                    Some(json!({"success": true, "content": truncate(&text, 500)}))
+                }
+            };
+        }
+
+        if status == 401 && allow_401_retry {
+            warn!("⚠️ 401 sur {method} {url}, tentative de resync…");
+            if self.registry.auto_resync().await {
+                self.invalidate_token_cache();
+                // Parité : le retry ne repasse PAS le token explicite — la
+                // résolution repart de zéro (ContextVar puis M2M).
+                return Box::pin(
+                    self.call_hub_endpoint_inner(endpoint, method, timeout, None, body, false),
+                )
+                .await;
+            }
+            error!("❌ Resync échoué, abandon de l'appel Hub");
+            return None;
+        }
+
+        let text = response.text().await.unwrap_or_default();
+        let error_text = truncate(&text, 200);
+        error!("❌ Erreur appel Hub: {status} - {error_text}");
+        let error_value = json!({"error": error_text, "status_code": status});
+        if status >= 500 {
+            if method.eq_ignore_ascii_case("GET") {
+                warn!(
+                    "⚠️ GET {endpoint} en échec {status} sur le Hub — pas d'outbox \
+                     (lecture : l'appelant refetchera)"
+                );
+                return Some(error_value);
+            }
+            self.enqueue_guarantee(
+                url.clone(),
+                method.to_string(),
+                None,
+                body.clone(),
+                Some("hub".to_string()),
+                json!({"type": "m2m", "slug": "hub"}),
+            )
+            .await;
+        }
+        Some(error_value)
+    }
+
+    // -- discovery -----------------------------------------------------------
+
+    /// Découvre les services partagés (`GET /api/apps/discover`, headers
+    /// `Authorization` + `X-Slug`). Cache TTL 60 s ; en cas d'échec, le
+    /// dernier cache est conservé (parité `discover_services`).
+    pub async fn discover(&self) -> Vec<Service> {
+        self.discover_inner(false).await
+    }
+
+    /// Découverte en ignorant le cache (parité `force_refresh=True` des
+    /// routes `/api/apps/discover` et `/api/m2m/discover`).
+    pub async fn discover_force(&self) -> Vec<Service> {
+        self.discover_inner(true).await
+    }
+
+    /// Services du cache courant (sans réseau) — parité
+    /// `hub_client._discovered_services` (lecture pure).
+    pub fn cached_discovered_services(&self) -> Vec<Service> {
+        self.cached_services()
+    }
+
+    /// Date du dernier fetch de découverte réussi — parité
+    /// `hub_client._discovered_services_fetched_at`.
+    pub fn discovered_fetched_at(&self) -> Option<DateTime<Utc>> {
+        self.lock_discovered().as_ref().map(|(at, _)| *at)
+    }
+
+    async fn discover_inner(&self, force_refresh: bool) -> Vec<Service> {
+        if !force_refresh {
+            if let Some((fetched_at, services)) = self.lock_discovered().as_ref() {
+                let elapsed = (self.clock.now_utc() - *fetched_at).num_seconds();
+                if elapsed < DISCOVERED_SERVICES_CACHE_TTL_SECONDS {
+                    debug!(
+                        "✅ Services découverts en cache ({} services)",
+                        services.len()
+                    );
+                    return services.clone();
+                }
+            }
+        }
+
+        info!("🔍 Découverte des services partagés via le Hub…");
+        let token = match self.get_token().await {
+            Ok(token) => token,
+            Err(err) => {
+                error!("❌ Impossible d'obtenir un token M2M pour la découverte ({err})");
+                return self.cached_services();
+            }
+        };
+
+        let url = format!("{}/api/apps/discover", self.config.hub_api_internal_url());
+        let response = match self
+            .http
+            .get(&url)
+            .header("Authorization", format!("Bearer {token}"))
+            .header("X-Slug", self.config.app_slug.clone())
+            // Parité : timeout défaut du client httpx (10 s).
+            .timeout(Duration::from_secs(10))
+            .send()
+            .await
+        {
+            Ok(response) => response,
+            Err(err) => {
+                error!("❌ Erreur découverte services: {err}");
+                return self.cached_services();
+            }
+        };
+        let status = response.status().as_u16();
+        if status != 200 {
+            let text = response.text().await.unwrap_or_default();
+            error!(
+                "❌ Échec découverte services: {status} - {}",
+                truncate(&text, 200)
+            );
+            return self.cached_services();
+        }
+
+        let data: Value = match response.json().await {
+            Ok(data) => data,
+            Err(err) => {
+                error!("❌ Découverte : réponse illisible ({err})");
+                return self.cached_services();
+            }
+        };
+        // Clés acceptées : shared_services (priorité) | services | apps | liste brute.
+        let entries = if let Some(list) = data.as_array() {
+            list.clone()
+        } else {
+            ["shared_services", "services", "apps"]
+                .iter()
+                .find_map(|key| data.get(*key).and_then(Value::as_array).cloned())
+                .unwrap_or_default()
+        };
+        let services: Vec<Service> = entries
+            .iter()
+            .filter_map(registry_discovery::service_from_json)
+            .collect();
+
+        let count = services.len();
+        *self.lock_discovered() = Some((self.clock.now_utc(), services.clone()));
+        info!("✅ {count} service(s) partagé(s) découvert(s)");
+        services
+    }
+
+    fn cached_services(&self) -> Vec<Service> {
+        self.lock_discovered()
+            .as_ref()
+            .map(|(_, services)| services.clone())
+            .unwrap_or_default()
+    }
+
+    /// Récupère un service découvert par son slug (cache, sans refresh
+    /// forcé) — parité `get_service_by_slug(slug, force_refresh=False)`.
+    pub async fn get_service_by_slug(&self, slug: &str) -> Option<Service> {
+        self.find_service(slug, false).await
+    }
+
+    async fn find_service(&self, slug: &str, force_refresh: bool) -> Option<Service> {
+        self.discover_inner(force_refresh)
+            .await
+            .into_iter()
+            .find(|service| service.slug == slug)
+    }
+
+    // -- call_discovered_service ---------------------------------------------
+
+    /// Appelle un service découvert dynamiquement via M2M. Headers
+    /// `Authorization` + `X-Slug: <service_slug>` ; service absent →
+    /// re-découverte forcée ; 401 → resync + 1 retry ; 404 → re-découverte +
+    /// 1 retry ; 5xx/erreur réseau → outbox (si sink) pour les écritures
+    /// uniquement, format `Bytes` exclu (garantie JSON-only).
+    pub async fn call_discovered_service(
+        &self,
+        service_slug: &str,
+        endpoint: &str,
+        method: &str,
+        timeout: Duration,
+        response_format: ResponseFormat,
+        body: Option<Value>,
+    ) -> Result<Response> {
+        self.call_discovered_inner(
+            service_slug,
+            endpoint,
+            method,
+            timeout,
+            response_format,
+            body,
+            true,
+            true,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn call_discovered_inner(
+        &self,
+        service_slug: &str,
+        endpoint: &str,
+        method: &str,
+        timeout: Duration,
+        response_format: ResponseFormat,
+        body: Option<Value>,
+        retry_on_401: bool,
+        retry_on_discover: bool,
+    ) -> Result<Response> {
+        // Service découvert (re-découverte forcée si absent du cache).
+        let mut service = self.find_service(service_slug, false).await;
+        if service.is_none() && retry_on_discover {
+            warn!("⚠️ Service '{service_slug}' non trouvé, rafraîchissement du cache…");
+            service = self.find_service(service_slug, true).await;
+        }
+        let service = match service {
+            Some(service) if !service.api_url.is_empty() => service,
+            Some(_) => {
+                error!("❌ Pas d'api_url pour le service '{service_slug}'");
+                return Err(M2mError::ServiceNotFound(service_slug.to_string()));
+            }
+            None => {
+                error!("❌ Service '{service_slug}' non trouvé parmi les services partagés");
+                return Err(M2mError::ServiceNotFound(service_slug.to_string()));
+            }
+        };
+
+        let token = self.get_token().await.map_err(|err| {
+            error!("❌ Impossible d'obtenir un token M2M pour appeler {service_slug} ({err})");
+            err
+        })?;
+
+        let url = format!("{}{}", service.api_url.trim_end_matches('/'), endpoint);
+        debug!("📡 Appel service découvert: {method} {url} (X-Slug: {service_slug})");
+        let Ok(verb) = reqwest::Method::from_bytes(method.as_bytes()) else {
+            error!("❌ Méthode HTTP invalide : {method}");
+            return Err(M2mError::InvalidResponse(format!(
+                "méthode HTTP invalide : {method}"
+            )));
+        };
+        let mut request = self
+            .http
+            .request(verb, &url)
+            .header("Authorization", format!("Bearer {token}"))
+            // Identification du service cible.
+            .header("X-Slug", service_slug)
+            .timeout(timeout);
+        if let Some(payload) = &body {
+            request = request.json(payload);
+        }
+
+        let response = match request.send().await {
+            Ok(response) => response,
+            Err(err) => {
+                error!("❌ Erreur appel service {service_slug}: {err}");
+                return self
+                    .service_failure(
+                        service_slug,
+                        &url,
+                        method,
+                        endpoint,
+                        body,
+                        response_format,
+                        None, // erreur réseau → outbox si écriture JSON (parité L1313)
+                        M2mError::Network(err.to_string()),
+                    )
+                    .await;
+            }
+        };
+        let status = response.status().as_u16();
+
+        if status == 200 {
+            debug!("✅ Réponse OK de {service_slug}");
+            let bytes = response
+                .bytes()
+                .await
+                .map_err(|err| M2mError::Network(err.to_string()))?;
+            return Ok(match response_format {
+                ResponseFormat::Bytes => Response {
+                    status,
+                    json: None,
+                    bytes: Some(bytes.to_vec()),
+                },
+                ResponseFormat::Json => Response {
+                    status,
+                    json: serde_json::from_slice(&bytes).ok(),
+                    bytes: None,
+                },
+            });
+        }
+
+        if status == 401 && retry_on_401 {
+            // Token rejeté → resync et retry (une seule fois).
+            warn!("⚠️ 401 sur {method} {url}, tentative de resync…");
+            if self.registry.auto_resync().await {
+                self.invalidate_token_cache();
+                info!("🔄 Retry après resync…");
+                return Box::pin(self.call_discovered_inner(
+                    service_slug,
+                    endpoint,
+                    method,
+                    timeout,
+                    response_format,
+                    body,
+                    false,
+                    false,
+                ))
+                .await;
+            }
+            error!("❌ Resync échoué, abandon de l'appel");
+            return Err(M2mError::ResyncFailed("resync échoué sur 401".to_string()));
+        }
+
+        if status == 404 && retry_on_discover {
+            // Service peut avoir changé d'URL → re-découvrir (une seule fois).
+            warn!("⚠️ 404 sur {url}, le service a peut-être changé d'URL…");
+            return Box::pin(self.call_discovered_inner(
+                service_slug,
+                endpoint,
+                method,
+                timeout,
+                response_format,
+                body,
+                retry_on_401,
+                false,
+            ))
+            .await;
+        }
+
+        let text = response.text().await.unwrap_or_default();
+        error!(
+            "❌ Erreur appel service {service_slug}: {status} - {}",
+            truncate(&text, 200)
+        );
+        self.service_failure(
+            service_slug,
+            &url,
+            method,
+            endpoint,
+            body,
+            response_format,
+            Some(status),
+            M2mError::ServiceError {
+                slug: service_slug.to_string(),
+                status,
+            },
+        )
+        .await
+    }
+
+    /// Chemin d'erreur commun : outbox uniquement pour les écritures non-GET
+    /// en JSON (incidents 09/11 : GET exclus — replay sans query params ;
+    /// bytes/stream exclus — garantie JSON-only) ET uniquement sur **5xx ou
+    /// erreur réseau** (`http_status = None`) — un 4xx métier (400/409/422)
+    /// n'est JAMAIS rejoué (gate parité hub_client.py L1285). Retourne
+    /// toujours une erreur enrichie.
+    #[allow(clippy::too_many_arguments)]
+    async fn service_failure(
+        &self,
+        service_slug: &str,
+        url: &str,
+        method: &str,
+        endpoint: &str,
+        body: Option<Value>,
+        response_format: ResponseFormat,
+        http_status: Option<u16>,
+        error: M2mError,
+    ) -> Result<Response> {
+        if response_format != ResponseFormat::Json {
+            error!("❌ Erreur binaire service {service_slug} — pas d'outbox (JSON-only)");
+            return Err(error);
+        }
+        if method.eq_ignore_ascii_case("GET") {
+            warn!(
+                "⚠️ GET {endpoint} en échec sur {service_slug} — pas d'outbox \
+                 (lecture : l'appelant refetchera)"
+            );
+            return Err(error);
+        }
+        if let Some(status) = http_status {
+            if status < 500 {
+                warn!(
+                    "⚠️ HTTP {status} métier sur {service_slug}{endpoint} — pas \
+                     d'outbox (erreur client : le replay échouerait pareil)"
+                );
+                return Err(error);
+            }
+        }
+        self.enqueue_guarantee(
+            url.to_string(),
+            method.to_string(),
+            None,
+            body,
+            Some(service_slug.to_string()),
+            json!({"type": "m2m", "slug": service_slug}),
+        )
+        .await;
+        Err(error)
+    }
+
+    // -- garantie outbox -----------------------------------------------------
+
+    /// Enqueue best-effort via le sink branché (`None` → message perdu,
+    /// journalisé — l'outbox Task 7 branchera le sink réel).
+    async fn enqueue_guarantee(
+        &self,
+        target_url: String,
+        method: String,
+        headers: Option<Value>,
+        payload: Option<Value>,
+        target_slug: Option<String>,
+        auth_context: Value,
+    ) -> Option<i64> {
+        let Some(sink) = self.sink_upgraded() else {
+            warn!(
+                "⚠️ Pas de sink de garantie branché — message non rejouable \
+                 ({method} {target_url})"
+            );
+            return None;
+        };
+        match sink
+            .enqueue(
+                target_url,
+                method,
+                headers,
+                payload,
+                target_slug,
+                Some(auth_context),
+                OUTBOX_DEFAULT_MAX_RETRIES,
+            )
+            .await
+        {
+            id => Some(id),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// AuthProvider — implémentation M2M (callback de livraison outbox)
+// ---------------------------------------------------------------------------
+
+#[async_trait]
+impl AuthProvider for M2M {
+    /// Régénère un token M2M frais (cache marge 2 min inclus) — parité du
+    /// callback `_outbox_auth_provider` : `{"Authorization": "Bearer …",
+    /// "X-Slug": slug}` ou `None` si le mint échoue (dict vide Python).
+    /// Le token n'est jamais loggé.
+    async fn headers(&self, target_slug: Option<&str>) -> Option<Value> {
+        let token = self.get_token().await.ok()?;
+        let slug = target_slug.unwrap_or("unknown");
+        Some(json!({
+            "Authorization": format!("Bearer {token}"),
+            "X-Slug": slug,
+        }))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+/// Client HTTP partagé : TLS rustls, gzip, timeout défaut 10 s (parité httpx).
+fn build_http_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .use_rustls_tls()
+        .gzip(true)
+        .timeout(Duration::from_secs(10))
+        .build()
+        .expect("client reqwest (rustls) — configuration statique valide")
+}
+
+/// Troncature par caractères (parité `text[:200]` / `[:500]` Python).
+pub(crate) fn truncate(text: &str, max: usize) -> String {
+    text.chars().take(max).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_cooldown_seconds_growth_and_cap() {
+        // 60·2^(n-1) : 60, 120, 240, 480, 960, 1920→1800 (cap), …
+        assert_eq!(cooldown_seconds(1), 60);
+        assert_eq!(cooldown_seconds(2), 120);
+        assert_eq!(cooldown_seconds(3), 240);
+        assert_eq!(cooldown_seconds(4), 480);
+        assert_eq!(cooldown_seconds(5), 960);
+        assert_eq!(
+            cooldown_seconds(6),
+            M2M_403_COOLDOWN_MAX_S,
+            "plafond 1800 s"
+        );
+        assert_eq!(cooldown_seconds(7), M2M_403_COOLDOWN_MAX_S);
+        assert_eq!(
+            cooldown_seconds(50),
+            M2M_403_COOLDOWN_MAX_S,
+            "pas d'overflow"
+        );
+    }
+
+    #[test]
+    fn test_user_token_guard_thread_scope_reset() {
+        // Hors runtime tokio : fallback thread-local (set → reset).
+        assert_eq!(current_user_token(), None);
+        {
+            let _guard = user_token_context(Some("tok-ctx".to_string()));
+            assert_eq!(current_user_token().as_deref(), Some("tok-ctx"));
+            {
+                let _inner = user_token_context(Some("tok-inner".to_string()));
+                assert_eq!(current_user_token().as_deref(), Some("tok-inner"));
+            }
+            // Restauration de la valeur précédente (set → reset → set initial).
+            assert_eq!(current_user_token().as_deref(), Some("tok-ctx"));
+        }
+        assert_eq!(current_user_token(), None);
+        // Variant None : pose « pas de token » (écrase un éventuel M2M ? non —
+        // le None ne masque pas le M2M, il est simplement ignoré).
+        let _guard = user_token_context(None);
+        assert_eq!(current_user_token(), None);
+    }
+
+    #[tokio::test]
+    async fn test_user_token_guard_nesting_same_task() {
+        // Chemin TASK (map par tokio::task::Id) — review I3 : le drop doit
+        // restaurer `previous` (équivalent ContextVar.reset), pas supprimer
+        // l'entrée (sinon le nesting perd le token externe). Tout le scénario
+        // vit dans tokio::spawn pour garantir un contexte de tâche.
+        tokio::spawn(async {
+            assert_eq!(current_user_token(), None, "aucun token avant le guard");
+
+            let outer = user_token_context(Some("tok-outer".to_string()));
+            assert_eq!(current_user_token().as_deref(), Some("tok-outer"));
+
+            let inner = user_token_context(Some("tok-inner".to_string()));
+            assert_eq!(current_user_token().as_deref(), Some("tok-inner"));
+
+            drop(inner);
+            assert_eq!(
+                current_user_token().as_deref(),
+                Some("tok-outer"),
+                "nesting même tâche : le drop interne restaure le token externe"
+            );
+
+            drop(outer);
+            assert_eq!(
+                current_user_token(),
+                None,
+                "drop externe : plus aucun token"
+            );
+        })
+        .await
+        .expect("tâche de nesting sans panic");
+    }
+
+    #[test]
+    fn test_service_from_json_defaults_and_skips_slugless() {
+        let svc = registry_discovery::service_from_json(&json!({
+            "slug": "svc",
+            "is_healthy": false,
+        }))
+        .expect("service minimal");
+        assert_eq!(svc.name, "svc");
+        assert_eq!(svc.api_url, "");
+        assert!(!svc.is_healthy);
+        assert!(svc.is_shared);
+        assert_eq!(svc.status.as_deref(), Some("offline"));
+        assert!(registry_discovery::service_from_json(&json!({"api_url": "x"})).is_none());
+    }
+}

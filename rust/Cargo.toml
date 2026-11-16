@@ -1,0 +1,9 @@
+# Workspace Cargo de la variante Rust du socle POULIDOR.
+# Plan : docs/superpowers/plans/2026-11-15-template-rust-variant.md
+[workspace]
+resolver = "2"
+members = ["hub-client", "app-skeleton"]
+
+[profile.release]
+lto = "thin"
+strip = true

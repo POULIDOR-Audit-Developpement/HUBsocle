@@ -1,0 +1,74 @@
+# hub-client — contrat Hub en Rust, parité stricte avec le socle Python HUBsocle.
+# Les deps reqwest/sqlx/axum/etc. arrivent avec les tâches suivantes du plan.
+[package]
+name = "hub-client"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-or-later"
+description = "Contrat Hub en Rust — parité stricte avec le socle Python HUBsocle"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+thiserror = "2"
+dotenvy = "0.15"
+num_cpus = "1"
+chrono = "0.4"
+tracing = "0.1"
+# NB : la feature se nomme `fmt` (pas `format`) dans tracing-subscriber 0.3.
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+# Contrat Hub sortant (registry + M2M) — deps alignées dataplane exemple-app :
+# reqwest rustls (pas de native-tls), flock anti-registrations concurrentes ;
+# multipart requis par backup sync-to-hub (fichier ZIP au Hub).
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "gzip", "json", "multipart"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+fs2 = "0.4"
+serde_yaml = "0.9"
+# GuaranteeSink (trait outbox async) — parité outbox_service.enqueue.
+async-trait = "0.1"
+# Auth JWT RS256 (validation exp-only, parité auth.py:499-504) + extracteurs axum.
+jsonwebtoken = "9"
+sqlx = { version = "0.8", default-features = false, features = [
+    "runtime-tokio",
+    "tls-rustls",
+    "postgres",
+    "chrono",
+    "macros",
+    # NUMERIC (markers decimal backup), UUID (colonnes id métier),
+    # JSON/JSONB (bind dynamique restore), NUMERIC précision arbitraire
+    # (fallback fidèle rust_decimal → bigdecimal, fix I2).
+    "rust_decimal",
+    "uuid",
+    "json",
+    "bigdecimal",
+] }
+axum = { version = "0.8", features = ["multipart"] }
+# Layers socle : catch-panic (parité CatchExceptionsMiddleware, 500 JSON
+# sous CORS) + CORS (origines create_app:222-229).
+tower-http = { version = "0.6", features = ["catch-panic", "cors"] }
+# Backup/restore format coffre 3.0 (parité routes/backup.py) :
+# ZIP deflate, checksum SHA-256, markers bytes base64, décimaux NUMERIC.
+zip = { version = "2", default-features = false, features = ["deflate"] }
+sha2 = "0.10"
+hex = "0.4"
+base64 = "0.22"
+rust_decimal = "1"
+# NUMERIC hors périmètre rust_decimal (NaN impossible, précision > 28-29
+# chiffres) — fallback fidèle export/restore (fix I2 ; version alignée sqlx).
+bigdecimal = "0.4"
+# backup_id uuid4 + streaming lignes export data.json (fetch()).
+uuid = { version = "1", features = ["v4"] }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+
+[dev-dependencies]
+# Hub HTTP de test in-process (jamais de Hub réel dans les tests unitaires).
+wiremock = "0.6"
+tokio = { version = "1", features = ["test-util"] }
+tempfile = "3"
+# Fixtures RSA en test (le Hub sert des JWKS ; on signe des tokens réels).
+rsa = { version = "0.9", features = ["pem"] }
+rand = "0.8"
+# oneshot() sur les routeurs axum des tests d'extracteurs.
+tower = { version = "0.5", features = ["util"] }
+http-body-util = "0.1"
