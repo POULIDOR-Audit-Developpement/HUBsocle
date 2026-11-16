@@ -243,6 +243,19 @@ fn test_extensions_rust() {
 }
 
 #[test]
+fn test_items_max_name_length_extra_settings() {
+    // Extra settings app (miroir register_settings_extra canari : (int, 120))
+    // — défaut 120, surcharge lue via Config (garde métier items → 422).
+    let cfg = Config::from_map(&map(&[]));
+    assert_eq!(cfg.items_max_name_length, 120);
+    let cfg = Config::from_map(&map(&[("ITEMS_MAX_NAME_LENGTH", "5")]));
+    assert_eq!(cfg.items_max_name_length, 5);
+    // Non parsable → défaut socle (parité des autres champs numériques).
+    let cfg = Config::from_map(&map(&[("ITEMS_MAX_NAME_LENGTH", "abc")]));
+    assert_eq!(cfg.items_max_name_length, 120);
+}
+
+#[test]
 fn test_version_fallback_chain() {
     // (a) aucune ancre → "0.0.0"
     assert_eq!(app_version_from_paths(&[]), "0.0.0");

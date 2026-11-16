@@ -4,6 +4,10 @@ Workspace Cargo de la variante Rust (plan « Variante Rust du template Hub »).
 Crate `hub-client` : contrat Hub en Rust, parité stricte avec
 `../backend/hub_socle/` (modules livrés au fil des tâches : config, clock,
 logging, registry, m2m, auth, database…).
+Crate `app-skeleton` : squelette d'app fine (items démo, miroir canari
+`canary-socle`) — la référence de TOUTE app générée par
+`INITIALISE.py --backend rust` (une copie tokenisée part en `backend/` de
+l'app ; les tests, eux, vivent ici).
 
 ## Build & tests
 
@@ -11,11 +15,13 @@ logging, registry, m2m, auth, database…).
 cd rust
 cargo build --offline          # deps déjà dans le Cargo.lock du repo
 cargo test --offline -p hub-client
+cargo test --offline -p app-skeleton   # squelette (items démo, 7 tests canari)
 ```
 
-Les tests d'intégration `database` (`tests/test_database.rs`) exigent un
-PostgreSQL : **sans `DATABASE_URL`, ils se sautent silencieusement** (suite
-verte partout). Pour les lancer :
+Les tests d'intégration `database` (`tests/test_database.rs`) et les tests
+CRUD du squelette (`app-skeleton/tests/test_items.rs`, dont le test
+2-sessions) exigent un PostgreSQL : **sans `DATABASE_URL`, ils se sautent
+silencieusement** (suite verte partout). Pour les lancer :
 
 ```bash
 # PostgreSQL jetable (aucune base du parc touchée : les tests créent puis

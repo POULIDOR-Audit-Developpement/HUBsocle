@@ -9,7 +9,9 @@
 //! absent = ok) puis variables d'environnement du process.
 //!
 //! Extensions Rust (plan « Variante Rust », §3) : `BACKEND_KIND`,
-//! `APP_HUB_CLIENT_VERSION`, `APP_SOCLE_TARGET`, `APP_WORKERS`.
+//! `APP_HUB_CLIENT_VERSION`, `APP_SOCLE_TARGET`, `APP_WORKERS`,
+//! `ITEMS_MAX_NAME_LENGTH` (extra settings app — miroir
+//! `register_settings_extra` canari).
 //!
 //! Pour les tests : [`Config::from_map`] injecte les valeurs sans toucher à
 //! l'environnement du process (résolution contrôleur).
@@ -151,6 +153,10 @@ pub struct Config {
     pub app_socle_target: Option<String>,
     /// Workers runtime — défaut `num_cpus`.
     pub app_workers: usize,
+    /// Garde métier de démonstration des apps — longueur maximale du nom
+    /// (titre) d'un item, 422 au-delà. Extra settings app : miroir du
+    /// `register_settings_extra` canari (`ITEMS_MAX_NAME_LENGTH`: (int, 120)).
+    pub items_max_name_length: usize,
 }
 
 impl Config {
@@ -208,6 +214,7 @@ impl Config {
             app_hub_client_version: get_opt(&lookup, "APP_HUB_CLIENT_VERSION"),
             app_socle_target: get_opt(&lookup, "APP_SOCLE_TARGET"),
             app_workers: get_or_parse(&lookup, "APP_WORKERS", num_cpus::get()),
+            items_max_name_length: get_or_parse(&lookup, "ITEMS_MAX_NAME_LENGTH", 120),
         }
     }
 

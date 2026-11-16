@@ -19,7 +19,17 @@ Matrice de compatibilité (socle Python ↔ hub-client Rust) :
   silencieux (parité `_resolve_level`, review round 1).
 
 ### Added
-- Workspace Cargo `HUBsocle/rust/` (membre `hub-client` ; `app-skeleton` suivi en Task 10).
+- Workspace Cargo `HUBsocle/rust/` (membres `hub-client` + `app-skeleton`).
+- `app-skeleton` : squelette d'app fine (miroir canari `canary-socle`) —
+  CRUD `/api/items` démo sur table `items` (miroir `models_core.Item`) :
+  list paginé (`page>=1`, `per_page` 1..=100, défaut 20) avec visibilité
+  anon=publics / auth=publics+siens / admin=tout, POST 201 gated
+  `require_role(USER)` avec garde `ITEMS_MAX_NAME_LENGTH` (Config, défaut
+  120) → 422, GET `{id}` 404 propre, PUT/DELETE owner|admin (DELETE → 200
+  `{message}` puis 404) ; `main.rs` usage piné ruling G4 (register en fond,
+  serve immédiat, SIGTERM → `send(true)` + `stop_lifespan`, workers
+  `APP_WORKERS`) ; 7 tests miroir canari (`test_items.rs`, dont le
+  2-sessions sur deux Pools indépendants).
 - `hub-client::config` : parité stricte avec `hub_socle.config` — mêmes variables
   d'environnement, mêmes valeurs par défaut, mêmes validators (chaîne vide → `None`,
   ports Hub vides → défauts) ; `app_version()` (chaîne `/app/VERSION` → `./VERSION` →
