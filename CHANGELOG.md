@@ -3,41 +3,38 @@
 Toutes les évolutions du socle applicatif POULIDOR.
 Format Keep a Changelog, versioning SemVer. VERSION = source de vérité.
 
-## [Unreleased] — variante Rust (plan 2026-11-15-template-rust-variant, G7)
+## [2.37.0] - 16 novembre 2026
 
-### Fixed (hub-client Rust — parité fixée par la suite de contrat, preuve noir sur canary-rust vs canary-socle)
+### ⚡ Variante Rust du template (`--backend rust`)
 
-- **401 sans token** : `{"detail":"Not authenticated"}` →
-  `{"detail":"Token d'authentification requis"}` (parité `auth.py:779`,
-  HTTPBearer `auto_error=False`) ; token invalide/expiré → le détail Python
-  (`Token expiré` / `Clé de signature inconnue après rafraîchissement JWKS…`).
-- **403 rôle insuffisant** : `{"detail":"Insufficient permissions"}` →
-  `{"detail":"Rôle insuffisant. Requis: <min>, Actuel: <rôle>"}` (parité
-  `auth.py:852`, `RoleLevel::gate_name()`).
-- **GET/PUT/DELETE /api/items/{id} non numérique** : 404 → **422 shape
-  pydantic v2** (`int_parsing`, loc `["path","item_id"]`) — parité FastAPI
-  `item_id: int`.
-- **PUT items no-op** : des valeurs fournies identiques (ou null sur NULL)
-  ne déclenchent plus d'UPDATE → `updated_at` intact (parité SQLAlchemy :
-  setattr identique n'est pas dirty).
-- **Contraintes title pydantic** (min_length=1 / max_length=255) servies en
-  422 array shape v2 (`string_too_short`/`string_too_long`) AVANT la garde
-  métier ITEMS_MAX — ordre FastAPI (validation body puis handler).
+- **`rust/` — workspace Cargo `hub-client` 0.1.0** : contrat Hub réimplémenté
+  en Rust avec parité ligne-à-ligne du socle 2.36.x — `config` (env identiques),
+  `clock`/`logging` (horloge Hub + format logs), `registry` (register, lock
+  flock, credentials 0600, self-heal 401/403/404, chaîne 409 complète),
+  `m2m` (mint, cache 2 min/28 min, discovery TTL 60 s, guarantee sink),
+  `auth` (JWKS 30 min → disque 7 j → PEM 1 h, RS256+exp, rôles, extracteur),
+  `database` (sqlx + runner migrations, 090/091 outbox embarqués),
+  `outbox` (SKIP LOCKED, backoff 30·2^n, rétentions 7/30 j),
+  `core`/`app` (routes core + create_router, serve immédiat, register en fond),
+  `backup` (8 endpoints, format coffre 3.0, upsert ON CONFLICT, markers
+  `__type__`, sync-to/from-hub).
+- **`rust/app-skeleton`** : squelette d'app générée — items au dialecte du
+  générateur (table `app_items`, champ `name`, liste = tableau nu owner-
+  cloisonné, 4 endpoints sans PUT, garde ITEMS_MAX_NAME_LENGTH 422).
+- **`INITIALISE.py` : flag `--backend rust`** (défaut python inchangé) —
+  Dockerfile multi-stage (pattern dataplane, WORKDIR /app), compose durci
+  + passthrough `APP_SOCLE_TARGET`, `.env` BACKEND_KIND/APP_HUB_CLIENT_VERSION/
+  APP_SOCLE_TARGET, Makefile patché (sync-env → sync_hub_client.py, test →
+  cargo test), crate hub-client embarquée par copie.
+- **`tests/contract/` + `make test-contract`** : suite de contrat HTTP noir
+  backend-agnostique — verte contre canary-rust ET canary-socle
+  (32 passed / 0 skipped) ; filet de parité à relancer à chaque release socle.
+- **Docs** : REFERENCE-APP-FINE §9 (variante Rust), `rust/CHANGELOG.md`
+  (matrice hub-client 0.1.0 ↔ socle 2.36.x) ; skill parc create-hub-app
+  `--backend` (côté méta-repo).
+- HUBsocle Python, Hub, hubctl et coffre **inchangés**. Limites v1 :
+  pas de cert_sync, pas de runner validation 20-checks côté Rust.
 
-### Fixed (INITIALISE `--backend rust`)
-
-- Le compose généré ne passait pas `APP_SOCLE_TARGET` au conteneur →
-  `/api/health` et `/api/version` renvoyaient `socle_version: null`. Fix :
-  passthrough ajouté (parité `SOCLE_VERSION` du template Python) — vérifié
-  en boot Docker réel (health `socle_version: "2.36.1"`).
-
-### Added
-
-- **`tests/contract/`** : suite de contrat backend-agnostique HTTP noir
-  (core/authz/backup/items à double dialecte) + cible `make test-contract`
-  (skip gracieux avec procédure actionnable si env absente). Preuve de
-  parité : verte contre canary-rust (33 passed) ET canary-socle (28
-  passed), skips documentés (dialecte items canari, token 403 sans rôle).
 
 ## [2.36.1] - 15 novembre 2026
 
