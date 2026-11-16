@@ -1191,6 +1191,9 @@ COMPOSE_API_SERVICE_RUST = '''  # === API BACKEND (Rust — crate __slug__, hub-
       - POSTGRES_DB=${POSTGRES_DB}
       - DEBUG=${DEBUG:-false}
       - IS_SHARED=${IS_SHARED:-false}
+      # Version socle ciblée — exposée par /api/health et /api/version
+      # (parité SOCLE_VERSION du template Python).
+      - APP_SOCLE_TARGET=${APP_SOCLE_TARGET:-}
       - UPLOADS_DIR=/app/uploads
       # Répertoire ssl/ vu du socle (volume partagé ./ssl:/app/ssl) ;
       # cert_sync hors périmètre v1 de la variante Rust.
