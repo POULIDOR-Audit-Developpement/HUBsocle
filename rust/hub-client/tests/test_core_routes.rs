@@ -99,9 +99,30 @@ async fn state_with_jwks(server: &MockServer, key: &RsaPrivateKey, kid: &str) ->
     state
 }
 
-/// State de test avec base injectée + cache JWKS en tmpdir (convention G3 :
-/// initialize peut réussir et écrire le cache — jamais dans le repo).
-async fn state_with_db(server: &MockServer, pool: PgPool) -> Arc<AppState> {
+/// State de test avec base injectée + JWKS servis par le serveur simulé
+/// (les routes admin exigent un token valide signé par ces clés) + cache
+/// JWKS en tmpdir (convention G3 : initialize peut réussir et écrire son
+/// cache — jamais dans le repo). NB : sans JWKS monté, initialize échoue et
+/// toute route gated répond 503 (AuthError::Unavailable) — la version
+/// initiale dépendait d'un état disque résiduel pour passer (flakiness
+/// corrigée au fix round 1).
+async fn state_with_db(server: &MockServer, pool: PgPool, key: &RsaPrivateKey) -> Arc<AppState> {
+    let public = RsaPublicKey::from(key);
+    let jwks = json!({
+        "keys": [{
+            "kty": "RSA",
+            "use": "sig",
+            "alg": "RS256",
+            "kid": "kid-test",
+            "n": B64.encode(public.n().to_bytes_be()),
+            "e": B64.encode(public.e().to_bytes_be()),
+        }]
+    });
+    Mock::given(method("GET"))
+        .and(path("/api/auth/.well-known/jwks.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(jwks))
+        .mount(server)
+        .await;
     let cfg = Arc::new(Config::from_map(&test_config(server)));
     let cache = tempfile::tempdir().expect("tmpdir").keep();
     let state = AppState::with_pool_and_jwks_cache(cfg, pool, cache.join("jwks.json"));
@@ -462,7 +483,7 @@ async fn test_outbox_admin_routes_and_migrations() {
 
     let server = MockServer::start().await;
     let key = generate_key();
-    let state = state_with_db(&server, db.pool.clone()).await;
+    let state = state_with_db(&server, db.pool.clone(), &key).await;
     let router = create_router(state.clone(), Router::new());
     let admin = token(&key, "admin", "user");
     let viewer = token(&key, "viewer", "user");

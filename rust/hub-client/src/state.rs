@@ -82,12 +82,12 @@ impl AppState {
             );
             database::connect_lazy(&cfg)
         };
-        Ok(Self::assemble(cfg, pool, None))
+        Ok(Self::assemble(cfg, pool, None, None))
     }
 
     /// Variante d'injection (tests, harness avec base déjà connectée).
     pub fn with_pool(cfg: Arc<Config>, pool: PgPool) -> Arc<AppState> {
-        Self::assemble(cfg, pool, None)
+        Self::assemble(cfg, pool, None, None)
     }
 
     /// Variante d'injection avec cache disque JWKS redirigé (tests :
@@ -97,10 +97,29 @@ impl AppState {
         pool: PgPool,
         cache_path: PathBuf,
     ) -> Arc<AppState> {
-        Self::assemble(cfg, pool, Some(cache_path))
+        Self::assemble(cfg, pool, Some(cache_path), None)
     }
 
-    fn assemble(cfg: Arc<Config>, pool: PgPool, jwks_cache: Option<PathBuf>) -> Arc<AppState> {
+    /// Variante d'injection totalement isolée (tests) : pool fourni +
+    /// dossier storage du registry redirigé (credentials `.hub_credentials`
+    /// et lock de register — aucun état résiduel partagé entre runs, le
+    /// fallback `/tmp` global ne doit jamais influencer un test) + cache
+    /// JWKS redirigé.
+    pub fn with_pool_isolated(
+        cfg: Arc<Config>,
+        pool: PgPool,
+        registry_storage: PathBuf,
+        jwks_cache: PathBuf,
+    ) -> Arc<AppState> {
+        Self::assemble(cfg, pool, Some(jwks_cache), Some(registry_storage))
+    }
+
+    fn assemble(
+        cfg: Arc<Config>,
+        pool: PgPool,
+        jwks_cache: Option<PathBuf>,
+        registry_storage: Option<PathBuf>,
+    ) -> Arc<AppState> {
         // Singleton partagé : la boucle time-sync aligne LE même objet que
         // les logs (parité HubClock.shared()).
         let clock = HubClock::shared();
@@ -108,7 +127,11 @@ impl AppState {
             Some(path) => HubAuth::new_arc_with_cache_path(cfg.clone(), path),
             None => HubAuth::new_arc(cfg.clone()),
         };
-        let registry = Arc::new(Registry::new(cfg.clone()));
+        let mut registry_builder = Registry::new(cfg.clone());
+        if let Some(storage) = registry_storage {
+            registry_builder = registry_builder.with_storage_dir(storage);
+        }
+        let registry = Arc::new(registry_builder);
         let m2m = Arc::new(M2M::new(cfg.clone(), registry.clone()));
         // Le outbox régénère son auth M2M à la livraison (parité
         // _outbox_auth_provider) ; réciproquement M2M garantit ses écritures

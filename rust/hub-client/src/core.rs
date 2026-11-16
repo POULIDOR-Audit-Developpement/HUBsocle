@@ -515,7 +515,11 @@ async fn outbox_cleanup(State(state): State<Arc<AppState>>, _guard: RoleGuard) -
 struct MigrationRow {
     version: String,
     filename: String,
-    applied_at: chrono::DateTime<chrono::Utc>,
+    /// NB : la colonne est `TIMESTAMP` SANS timezone (runner G3, parité
+    /// `TIMESTAMP DEFAULT CURRENT_TIMESTAMP`) — `DateTime<Utc>` (TIMESTAMPTZ
+    /// côté sqlx) est rejeté au décodage ; on lit en naive et on affirme
+    /// l'UTC (convention parc).
+    applied_at: chrono::NaiveDateTime,
 }
 
 async fn migrations(
@@ -535,7 +539,7 @@ async fn migrations(
                 .map(|row| json!({
                     "version": row.version,
                     "filename": row.filename,
-                    "applied_at": row.applied_at.to_rfc3339(),
+                    "applied_at": row.applied_at.and_utc().to_rfc3339(),
                 }))
                 .collect::<Vec<_>>(),
         }))

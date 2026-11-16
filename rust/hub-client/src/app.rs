@@ -9,10 +9,12 @@
 //!   l'extérieur vers l'intérieur) : CORS → CatchPanicLayer (la 500 JSON
 //!   qu'il produit remonte dans CORS et porte les en-têtes — parité
 //!   exemple-app 0.21.3) → Extension(Arc<HubAuth>) pour les extracteurs.
-//! - [`run_lifespan`] : register_loop → sync état déclaré (deps + is_shared,
-//!   ledger G2) → sync heure Hub → auth.initialize → apply_migrations →
-//!   discovery si IS_SHARED → outbox worker → boucle time-sync ;
-//!   (cert_sync hors périmètre v1, reconnexion Hub déléguée à HubAuth).
+//! - [`run_lifespan`] : **register en tâche de fond** (ruling fix I2 : le
+//!   serveur démarre toujours, `is_registered` flippé au succès) → sync
+//!   heure initiale si déjà enregistré → auth.initialize → apply_migrations
+//!   → discovery si IS_SHARED (si déjà enregistré) → démarrage worker
+//!   outbox → boucle time-sync, puis retour immédiat ; (cert_sync hors
+//!   périmètre v1, reconnexion Hub déléguée à HubAuth).
 //! - [`stop_lifespan`] : arrêt des boucles, stop worker, purge outbox
 //!   best-effort, fermeture du pool (parité shutdown create_app).
 //!
@@ -115,10 +117,12 @@ fn build_cors_layer(cfg: &Config) -> CorsLayer {
 // Lifespan — parité create_app:147-211 (hors cert_sync, v1)
 // ---------------------------------------------------------------------------
 
-/// Séquence de démarrage (parité create_app lifespan). Posé à la fin :
-/// worker outbox + boucle time-sync en tâches de fond (JoinHandles
-/// retournés, à passer à [`stop_lifespan`]). `shutdown` : watch channel
-/// partagé avec le serveur (posé à true à la réception SIGTERM).
+/// Séquence de démarrage (parité create_app lifespan, hors register
+/// bloquant — fix I2). Le chemin principal n'attend QUE les étapes locales
+/// rapides ; register + boucle time-sync tournent en tâches de fond
+/// (JoinHandles retournés, à passer à [`stop_lifespan`]). `shutdown` :
+/// watch channel partagé avec le serveur (posé à true à la réception
+/// SIGTERM — aborte aussi le register en cours).
 pub async fn run_lifespan(
     state: Arc<AppState>,
     shutdown: tokio::sync::watch::Receiver<bool>,
@@ -130,20 +134,20 @@ pub async fn run_lifespan(
         cfg.app_socle_target.as_deref().unwrap_or("?")
     );
 
-    // 1. Register (boucle backoff jusqu'au succès ou shutdown — Task 3).
-    state.registry.run_register_loop(shutdown.clone()).await;
-    let registered = state.registry.credentials().is_some();
-    if !registered {
-        warn!("⚠️ Enregistrement Hub impossible. Mode dégradé.");
-    }
-    state.is_registered.store(registered, Ordering::Relaxed);
+    // 1. Register en TÂCHE DE FOND (fix I2, ruling contrôleur) : le serveur
+    //    doit toujours démarrer — Hub down au boot ne bloque plus le
+    //    lifespan (parité « l'app reste up » spec §6 ; Python fait une
+    //    tentative bloquante + reconnexion fond app.py:151,181, ici la
+    //    tentative entière est détachée). La tâche pose `is_registered` au
+    //    succès puis pousse l'état déclaré (deps + is_shared, ledger G2) et
+    //    aligne l'horloge ; le shutdown watch l'abort immédiatement.
+    let register_handle = tokio::spawn(register_task(state.clone(), shutdown.clone()));
 
-    if registered {
-        // 2a. Sync état déclaré — parité _sync_state_to_hub (ledger G2) :
-        // depends.yaml (si présent) + PUT /api/apps/me/shared?is_shared=.
-        sync_state_to_hub(&state).await;
-        // 2b. Aligner l'horloge (logs + endpoints) sur l'heure du Hub
-        // (best-effort : échec → fallback heure locale UTC).
+    // 2. Alignement initial de l'horloge — SEULEMENT si déjà enregistré
+    //    (credentials en cache d'un boot précédent, parité Python
+    //    post-register-cache) ; sinon la tâche de fond le fera au premier
+    //    succès. Best-effort : échec → fallback heure locale UTC.
+    if state.registry.credentials().is_some() {
         sync_hub_time(&state).await;
     }
 
@@ -166,8 +170,10 @@ pub async fn run_lifespan(
         Err(err) => error!("❌ Erreur init DB: {err}"),
     }
 
-    // 5. Discovery des services partagés (mode IS_SHARED, fallback boot).
-    if registered && cfg.is_shared {
+    // 5. Discovery des services partagés (mode IS_SHARED, fallback boot) —
+    //    uniquement si déjà enregistré (parité : Hub injoignable →
+    //    discovered_count 0, re-servi au boot suivant).
+    if state.registry.credentials().is_some() && cfg.is_shared {
         let services = state.m2m.discover().await;
         let count = services.len() as u32;
         info!("🔍 {count} service(s) découvert(s) au démarrage");
@@ -186,7 +192,36 @@ pub async fn run_lifespan(
     // parité hub_time_sync_loop).
     let time_handle = tokio::spawn(time_sync_loop(state.clone(), shutdown));
 
-    vec![time_handle]
+    vec![register_handle, time_handle]
+}
+
+/// Tâche de register de fond (fix I2) : boucle de register jusqu'au succès
+/// ou shutdown ; le `select` garantit l'abort IMMÉDIAT même pendant une
+/// tentative réseau en cours. Au succès : pose `is_registered`, pousse
+/// l'état déclaré (deps + is_shared — parité `_sync_state_to_hub`) et
+/// aligne l'horloge (parité post-register de app.py:151-157).
+async fn register_task(state: Arc<AppState>, mut shutdown: tokio::sync::watch::Receiver<bool>) {
+    tokio::select! {
+        _ = state.registry.run_register_loop(shutdown.clone()) => {}
+        _ = shutdown.changed() => {
+            // Sender droppé ou flag posé pendant une tentative bloquée :
+            // abandon immédiat (run_register_loop gère aussi le flag, mais
+            // pas l'interruption en cours de requête).
+        }
+    }
+    let registered = state.registry.credentials().is_some();
+    if registered {
+        state.is_registered.store(true, Ordering::Relaxed);
+        info!("✅ Enregistrement Hub réussi — app enregistrée");
+        // App en cours d'arrêt : aucune poussée réseau supplémentaire.
+        if *shutdown.borrow_and_update() {
+            return;
+        }
+        sync_state_to_hub(&state).await;
+        sync_hub_time(&state).await;
+    } else {
+        warn!("⚠️ Enregistrement Hub impossible. Mode dégradé.");
+    }
 }
 
 /// Arrêt propre (parité shutdown create_app) : boucles, worker outbox,
