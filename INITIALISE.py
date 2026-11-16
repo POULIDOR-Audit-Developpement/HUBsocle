@@ -1466,6 +1466,8 @@ serde_json = "1"
 chrono = "0.4"
 tracing = "0.1"
 num_cpus = "1"
+# id VARCHAR(36) uuid4 (miroir str(uuid.uuid4()) du template).
+uuid = { version = "1", features = ["v4"] }
 sqlx = { version = "0.8", default-features = false, features = [
     "runtime-tokio",
     "tls-rustls",
