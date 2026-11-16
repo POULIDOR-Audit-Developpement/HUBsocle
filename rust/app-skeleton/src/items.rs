@@ -6,37 +6,41 @@
 //! `items` : id, title, description, is_public, owner, timestamps) :
 //!
 //! - `GET /api/items` : pagination (`page >= 1`, `per_page` 1..=100,
-//!   défaut 20) ; visibilité — anon = publics, authentifié = publics +
-//!   siens, admin = tout (extraction d'identité OPTIONNELLE : token absent
-//!   → anonyme, token présent mais invalide → 401, jamais de déclassement
-//!   silencieux) ;
+//!   défaut 20 — hors bornes → 422 shape pydantic) ; visibilité — anon =
+//!   publics, authentifié = publics + siens, admin = tout (extraction
+//!   d'identité OPTIONNELLE : token absent OU INVALIDE → anonyme, parité
+//!   stricte `get_optional_user` auth.py:799-812) ; réponse =
+//!   `PaginatedResponse {items, total, page, per_page, pages}` (ruling
+//!   fix round 1, I-3) ;
 //! - `POST /api/items` : 201, gated `require_role(USER)` ; garde métier
 //!   `ITEMS_MAX_NAME_LENGTH` (Config extra, défaut 120) → 422 avec la
 //!   limite dans le message (parité canari) ;
-//! - `GET /api/items/{id}` : 404 propre « Item introuvable » (les items
-//!   privés d'autrui répondent 404 — aucune fuite d'existence) ;
-//! - `PUT` : owner ou admin (403 sinon) ;
-//! - `DELETE` : 200 `{message}` puis 404 au GET suivant.
+//! - `GET /api/items/{id}` : item manquant → 404 « Item non trouvé » ;
+//!   item PRIVÉ : anon → 401 « Authentification requise », authentifié
+//!   non-owner non-admin → 403 « Accès non autorisé » (parité
+//!   routes/items.py:111-121, fix round 1 M-2) ;
+//! - `PUT` : owner ou admin ; mise à jour CHAMP PAR CHAMP selon présence
+//!   (parité `model_dump(exclude_unset=True)` — null explicite → NULL,
+//!   fix round 1 M-1) ;
+//! - `DELETE` : 200 `{message, detail}` puis 404 au GET suivant.
 //!
-//! Pattern gates (bénit G3) : `route_layer(Extension(require_role(min)))`
-//! + extracteur [`RoleGuard`] sur les routes d'écriture ; le GET partageant
-//! le chemin, lecture et écriture sont montées comme deux routeurs à
-//! méthodes disjointes fusionnés.
+//! Messages d'erreur = EXACTEMENT ceux du socle démo (routes/items.py) :
+//! la suite de contrat (T13+) compare les shapes.
 
 use std::sync::Arc;
 
 use axum::extract::{FromRequestParts, Path, Query, State};
 use axum::http::header::AUTHORIZATION;
-use axum::http::{header, HeaderValue, StatusCode};
+use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use tracing::error;
+use tracing::{debug, error};
 
-use hub_client::auth::{require_role, AuthError, HubAuth, RoleGuard, RoleLevel, TokenPayload};
+use hub_client::auth::{require_role, HubAuth, RoleGuard, RoleLevel, TokenPayload};
 use hub_client::state::AppState;
 
 // ---------------------------------------------------------------------------
@@ -73,9 +77,11 @@ pub fn items_router(state: Arc<AppState>) -> Router {
 // Extraction d'identité optionnelle (list/détail publics)
 // ---------------------------------------------------------------------------
 
-/// Utilisateur éventuel : Bearer absent → anonyme (`None`) ; Bearer présent
-/// mais invalide → 401 shape FastAPI HTTPBearer (miroir [`HubUser`] — un
-/// token fourni et invalide ne déclasse JAMAIS en anonyme).
+/// Utilisateur éventuel : Bearer absent OU INVALIDE → anonyme (`None`) —
+/// parité stricte `get_optional_user` (auth.py:799-812 : toute exception de
+/// décodage est avalée → None). Les routes à identité optionnelle gardent
+/// leur comportement anonyme ; la route gère elle-même le 401/403
+/// applicatif (fix round 1 M-2 : item privé → 401 anon / 403 autrui).
 #[derive(Debug, Default)]
 pub struct OptionalUser(pub Option<TokenPayload>);
 
@@ -97,13 +103,21 @@ where
         else {
             return Ok(OptionalUser(None));
         };
-        let auth = parts.extensions.get::<Arc<HubAuth>>().ok_or_else(|| {
-            unauthorized_500(
-                "HubAuth absent des extensions — montez Extension(Arc<HubAuth>) sur le routeur",
-            )
-        })?;
-        let payload = auth.validate(&token).await.map_err(auth_rejection_for)?;
-        Ok(OptionalUser(Some(payload)))
+        let Some(auth) = parts.extensions.get::<Arc<HubAuth>>() else {
+            return Err(detail_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "HubAuth absent des extensions — montez Extension(Arc<HubAuth>) sur le routeur"
+                    .to_string(),
+            ));
+        };
+        match auth.validate(&token).await {
+            Ok(payload) => Ok(OptionalUser(Some(payload))),
+            Err(err) => {
+                // Parité get_optional_user : exception avalée → anonyme.
+                debug!("🔑 Token invalide sur route optionnelle — traité anonyme : {err}");
+                Ok(OptionalUser(None))
+            }
+        }
     }
 }
 
@@ -120,42 +134,17 @@ fn bearer_of(value: &str) -> Option<String> {
     }
 }
 
-/// Shapes d'erreur — miroir exact `auth::auth_rejection(_for)`.
-fn auth_rejection_for(err: AuthError) -> Response {
-    match err {
-        AuthError::Expired | AuthError::Invalid(_) | AuthError::UnknownKey(_) => {
-            rejection(StatusCode::UNAUTHORIZED, "Not authenticated")
-        }
-        AuthError::Unavailable | AuthError::PemUnavailable => {
-            rejection(StatusCode::SERVICE_UNAVAILABLE, &err.to_string())
-        }
-        AuthError::Internal(_) | AuthError::Configuration(_) => {
-            error!("❌ {err}");
-            rejection(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string())
-        }
-    }
-}
-
-fn rejection(status: StatusCode, detail: &str) -> Response {
-    let mut response = (status, Json(json!({ "detail": detail }))).into_response();
-    if status == StatusCode::UNAUTHORIZED {
-        response
-            .headers_mut()
-            .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
-    }
-    response
-}
-
-fn unauthorized_500(detail: &str) -> Response {
-    rejection(StatusCode::INTERNAL_SERVER_ERROR, detail)
-}
-
 fn detail_response(status: StatusCode, detail: String) -> Response {
     (status, Json(json!({ "detail": detail }))).into_response()
 }
 
-const ITEM_NOT_FOUND: &str = "Item introuvable";
-const NOT_OWNER: &str = "Action réservée au propriétaire";
+// Messages EXACTS du socle démo (routes/items.py) — la suite de contrat
+// (T13+) compare les shapes.
+const ITEM_NOT_FOUND: &str = "Item non trouvé";
+const AUTH_REQUIRED: &str = "Authentification requise";
+const GET_FORBIDDEN: &str = "Accès non autorisé";
+const PUT_FORBIDDEN: &str = "Seul le propriétaire peut modifier";
+const DELETE_FORBIDDEN: &str = "Seul le propriétaire peut supprimer";
 
 // ---------------------------------------------------------------------------
 // Représentation — table `items` (miroir hub_socle.models_core.Item)
@@ -191,54 +180,33 @@ fn is_admin(state: &AppState, user: &TokenPayload) -> bool {
     user.get_app_role_level(&state.cfg.app_slug) >= RoleLevel::ADMIN.level()
 }
 
-/// Owner|admin — PUT/DELETE (miroir `_get_owned_item` canari : 404 absent,
-/// 403 autrui).
+/// Owner|admin — PUT/DELETE (parité routes/items.py:135-144 : 404 absent
+/// d'abord, 403 autrui ensuite, message PAR ENDPOINT). `forbidden` =
+/// message socle exact (« Seul le propriétaire peut modifier/supprimer »).
 async fn fetch_owned_or_admin(
     state: &AppState,
     id: i64,
     user: &TokenPayload,
+    forbidden: &str,
 ) -> Result<Item, Response> {
-    let item = fetch_visible(state, id, Some(user)).await?;
+    let item = fetch_by_id(state, id).await?;
     if item.owner != user.sub && !is_admin(state, user) {
-        return Err(rejection(StatusCode::FORBIDDEN, NOT_OWNER));
+        return Err(detail_response(
+            StatusCode::FORBIDDEN,
+            forbidden.to_string(),
+        ));
     }
     Ok(item)
 }
 
-/// Fetch avec visibilité : admin = tout, authentifié = publics + siens,
-/// anon = publics. Item privé d'autrui → 404 (aucune fuite d'existence).
-async fn fetch_visible(
-    state: &AppState,
-    id: i64,
-    user: Option<&TokenPayload>,
-) -> Result<Item, Response> {
-    let selection = match user {
-        Some(user) if is_admin(state, user) => {
-            sqlx::query_as::<_, Item>(&format!("SELECT {ITEM_COLUMNS} FROM items WHERE id = $1"))
-                .bind(id)
-                .fetch_optional(&state.pool)
-                .await
-        }
-        Some(user) => {
-            sqlx::query_as::<_, Item>(&format!(
-                "SELECT {ITEM_COLUMNS} FROM items \
-                 WHERE id = $1 AND (is_public = TRUE OR owner = $2)"
-            ))
-            .bind(id)
-            .bind(&user.sub)
-            .fetch_optional(&state.pool)
-            .await
-        }
-        None => {
-            sqlx::query_as::<_, Item>(&format!(
-                "SELECT {ITEM_COLUMNS} FROM items WHERE id = $1 AND is_public = TRUE"
-            ))
-            .bind(id)
-            .fetch_optional(&state.pool)
-            .await
-        }
-    };
-    selection
+/// Fetch SANS filtre de visibilité (parité routes/items.py:108-112 :
+/// l'item manquant → 404 ; la visibilité est vérifiée ENSUITE par le
+/// handler — 401 anon / 403 autrui sur item privé, fix round 1 M-2).
+async fn fetch_by_id(state: &AppState, id: i64) -> Result<Item, Response> {
+    sqlx::query_as::<_, Item>(&format!("SELECT {ITEM_COLUMNS} FROM items WHERE id = $1"))
+        .bind(id)
+        .fetch_optional(&state.pool)
+        .await
         .map_err(|err| {
             error!("❌ Lecture item {id}: {err}");
             detail_response(
@@ -246,7 +214,7 @@ async fn fetch_visible(
                 format!("Lecture de l'item impossible : {err}"),
             )
         })?
-        .ok_or_else(|| rejection(StatusCode::NOT_FOUND, ITEM_NOT_FOUND))
+        .ok_or_else(|| detail_response(StatusCode::NOT_FOUND, ITEM_NOT_FOUND.to_string()))
 }
 
 // ---------------------------------------------------------------------------
@@ -489,23 +457,55 @@ async fn get_item(
     user: OptionalUser,
 ) -> Response {
     let Ok(id) = id.parse::<i64>() else {
-        return rejection(StatusCode::NOT_FOUND, ITEM_NOT_FOUND);
+        return detail_response(StatusCode::NOT_FOUND, ITEM_NOT_FOUND.to_string());
     };
-    match fetch_visible(&state, id, user.0.as_ref()).await {
-        Ok(item) => Json(item_json(&item)).into_response(),
-        Err(response) => response,
+    // Parité routes/items.py:108-121 (fix round 1 M-2) : l'item est
+    // d'abord récupéré SANS filtre (manquant → 404), puis la visibilité
+    // est vérifiée : privé + anon → 401, privé + autrui → 403.
+    let item = match fetch_by_id(&state, id).await {
+        Ok(item) => item,
+        Err(response) => return response,
+    };
+    if !item.is_public {
+        match user.0.as_ref() {
+            None => return detail_response(StatusCode::UNAUTHORIZED, AUTH_REQUIRED.to_string()),
+            Some(current) if item.owner != current.sub && !is_admin(&state, current) => {
+                return detail_response(StatusCode::FORBIDDEN, GET_FORBIDDEN.to_string());
+            }
+            _ => {}
+        }
     }
+    Json(item_json(&item)).into_response()
 }
 
 #[derive(Debug, Deserialize)]
 struct ItemUpdate {
-    title: String,
-    /// Champ présent → remplace, absent ou null → conservé (démo : pas de
-    /// distinction sémantique null/absent).
-    #[serde(default)]
-    description: Option<String>,
-    #[serde(default)]
-    is_public: Option<bool>,
+    /// Parité ItemUpdate socle + `model_dump(exclude_unset=True)` (fix
+    /// round 1 M-1) : champ ABSENT → conservé, null EXPLICITE → NULL,
+    /// valeur → remplace.
+    #[serde(default, deserialize_with = "double_option")]
+    title: Option<Option<String>>,
+    #[serde(default, deserialize_with = "double_option")]
+    description: Option<Option<String>>,
+    #[serde(default, deserialize_with = "double_option")]
+    is_public: Option<Option<bool>>,
+}
+
+/// `Option<Option<T>>` sans ambiguity : absent → None (conserver — via
+/// `#[serde(default)]`), null → Some(None) (mettre à NULL, parité
+/// exclude_unset), valeur → Some(Some(v)).
+fn double_option<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    match value {
+        Value::Null => Ok(Some(None)),
+        value => serde_json::from_value(value)
+            .map(Some)
+            .map_err(serde::de::Error::custom),
+    }
 }
 
 async fn update_item(
@@ -515,28 +515,67 @@ async fn update_item(
     Json(payload): Json<ItemUpdate>,
 ) -> Response {
     let Ok(id) = id.parse::<i64>() else {
-        return rejection(StatusCode::NOT_FOUND, ITEM_NOT_FOUND);
+        return detail_response(StatusCode::NOT_FOUND, ITEM_NOT_FOUND.to_string());
     };
-    if let Err(response) = fetch_owned_or_admin(&state, id, guard.payload()).await {
-        return response;
+    let item = match fetch_owned_or_admin(&state, id, guard.payload(), PUT_FORBIDDEN).await {
+        Ok(item) => item,
+        Err(response) => return response,
+    };
+
+    // Mise à jour CHAMP PAR CHAMP selon présence (parité exclude_unset :
+    // null fourni → NULL, absent → conservé — fix round 1 M-1). Garde
+    // ITEMS_MAX appliquée seulement quand un nouveau titre est fourni.
+    let ItemUpdate {
+        title,
+        description,
+        is_public,
+    } = payload;
+    if title.is_none() && description.is_none() && is_public.is_none() {
+        // Parité socle : aucun champ fourni → item inchangé (pas de bump
+        // updated_at).
+        return Json(item_json(&item)).into_response();
     }
-    if let Err(response) = validate_title(&state, &payload.title) {
-        return response;
+    let mut builder = sqlx::QueryBuilder::new("UPDATE items SET updated_at = NOW()");
+    match title {
+        None => {}
+        Some(None) => {
+            builder.push(", title = NULL");
+        }
+        Some(Some(ref title)) => {
+            if let Err(response) = validate_title(&state, title) {
+                return response;
+            }
+            builder.push(", title = ");
+            builder.push_bind(title.clone());
+        }
     }
-    let description = payload.description;
-    let updated = sqlx::query_as::<_, Item>(&format!(
-        "UPDATE items SET title = $1, \
-         description = COALESCE($2, description), \
-         is_public = COALESCE($3, is_public), \
-         updated_at = NOW() \
-         WHERE id = $4 RETURNING {ITEM_COLUMNS}"
-    ))
-    .bind(&payload.title)
-    .bind(description)
-    .bind(payload.is_public)
-    .bind(id)
-    .fetch_one(&state.pool)
-    .await;
+    match description {
+        None => {}
+        Some(None) => {
+            builder.push(", description = NULL");
+        }
+        Some(Some(ref description)) => {
+            builder.push(", description = ");
+            builder.push_bind(description.clone());
+        }
+    }
+    match is_public {
+        None => {}
+        Some(None) => {
+            builder.push(", is_public = NULL");
+        }
+        Some(Some(is_public)) => {
+            builder.push(", is_public = ");
+            builder.push_bind(is_public);
+        }
+    }
+    builder.push(" WHERE id = ");
+    builder.push_bind(id);
+    builder.push(format!(" RETURNING {ITEM_COLUMNS}"));
+    let updated = builder
+        .build_query_as::<Item>()
+        .fetch_one(&state.pool)
+        .await;
     match updated {
         Ok(item) => Json(item_json(&item)).into_response(),
         Err(err) => {
@@ -555,9 +594,10 @@ async fn delete_item(
     guard: RoleGuard,
 ) -> Response {
     let Ok(id) = id.parse::<i64>() else {
-        return rejection(StatusCode::NOT_FOUND, ITEM_NOT_FOUND);
+        return detail_response(StatusCode::NOT_FOUND, ITEM_NOT_FOUND.to_string());
     };
-    if let Err(response) = fetch_owned_or_admin(&state, id, guard.payload()).await {
+    if let Err(response) = fetch_owned_or_admin(&state, id, guard.payload(), DELETE_FORBIDDEN).await
+    {
         return response;
     }
     match sqlx::query("DELETE FROM items WHERE id = $1")
@@ -565,7 +605,13 @@ async fn delete_item(
         .execute(&state.pool)
         .await
     {
-        Ok(_) => Json(json!({ "message": "Item supprimé" })).into_response(),
+        // Shape MessageResponse socle (routes/items.py:188) : message +
+        // détail id (fix round 1 — la suite de contrat compare les shapes).
+        Ok(_) => Json(json!({
+            "message": "Item supprimé",
+            "detail": format!("Item #{id} supprimé avec succès"),
+        }))
+        .into_response(),
         Err(err) => {
             error!("❌ Suppression item {id}: {err}");
             detail_response(

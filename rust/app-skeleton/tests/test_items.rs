@@ -755,7 +755,10 @@ async fn test_get_unknown_item_404() {
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
-    assert_eq!(body["detail"], "Item introuvable", "404 propre");
+    assert_eq!(
+        body["detail"], "Item non trouvé",
+        "message socle exact (M-2)"
+    );
 
     state.pool.close().await;
     db.teardown().await;
@@ -791,19 +794,239 @@ async fn test_delete_item_then_404() {
     assert_eq!(status, StatusCode::CREATED, "{body}");
     let id = body["id"].as_i64().expect("id");
 
-    // DELETE par le propriétaire → 200 {message}.
+    // DELETE par le propriétaire → 200 {message, detail} (shape
+    // MessageResponse socle, routes/items.py:188 — fix round 1).
     let uri = format!("/api/items/{id}");
     let (status, body) = serve(router.clone(), request("DELETE", &uri, Some(&alice), None)).await;
     assert_eq!(status, StatusCode::OK);
-    assert!(
-        body["message"].is_string(),
-        "shape MessageResponse : {body}"
+    assert_eq!(
+        body,
+        json!({
+            "message": "Item supprimé",
+            "detail": format!("Item #{id} supprimé avec succès"),
+        }),
+        "shape MessageResponse socle exacte : {body}"
     );
 
-    // GET ensuite → 404.
+    // GET ensuite → 404 (message socle).
     let (status, body) = serve(router, request("GET", &uri, Some(&alice), None)).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
-    assert_eq!(body["detail"], "Item introuvable");
+    assert_eq!(body["detail"], "Item non trouvé");
+
+    state.pool.close().await;
+    db.teardown().await;
+}
+
+// ---------------------------------------------------------------------------
+// Fix round 1 M-2 — GET {id} : 404 manquant, 401 anon / 403 autrui (privé)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn test_get_item_access_parity() {
+    let Some(db) = setup_test_db().await else {
+        return;
+    };
+    let server = MockServer::start().await;
+    let key = generate_key();
+    let pool = db.fresh_pool().await;
+    apply_app_migrations(&pool).await;
+    let state = state_with_jwks(&server, pool, &key, test_config(&server)).await;
+    let router = skeleton_router(state.clone());
+
+    let alice = token_for(&key, "alice", "user");
+    let bob = token_for(&key, "bob", "user");
+    let boss = token_for(&key, "boss", "admin");
+
+    // Item PRIVÉ d'alice.
+    let (status, body) = serve(
+        router.clone(),
+        request(
+            "POST",
+            "/api/items",
+            Some(&alice),
+            Some(json!({"title": "privé alice", "is_public": false})),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let private_id = body["id"].as_i64().expect("id");
+
+    // Anon → 401 « Authentification requise » (parité routes/items.py:117).
+    let uri = format!("/api/items/{private_id}");
+    let (status, body) = serve(router.clone(), request("GET", &uri, None, None)).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(body["detail"], "Authentification requise");
+
+    // Token INVALIDE → traité anonyme (parité get_optional_user) → 401.
+    let (status, body) = serve(
+        router.clone(),
+        request("GET", &uri, Some("token-invalide-signé-nulle-part"), None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(body["detail"], "Authentification requise");
+
+    // Autrui authentifié → 403 « Accès non autorisé » (routes/items.py:119).
+    let (status, body) = serve(router.clone(), request("GET", &uri, Some(&bob), None)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body["detail"], "Accès non autorisé");
+
+    // Owner → 200. Admin → 200.
+    let (status, _) = serve(router.clone(), request("GET", &uri, Some(&alice), None)).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = serve(router.clone(), request("GET", &uri, Some(&boss), None)).await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Item PUBLIC : anon → 200 (aucun gate sur les publics).
+    let (status, _) = serve(
+        router.clone(),
+        request(
+            "POST",
+            "/api/items",
+            Some(&alice),
+            Some(json!({"title": "public alice", "is_public": true})),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (_, list) = serve(router.clone(), request("GET", "/api/items", None, None)).await;
+    let public_items = list["items"].as_array().expect("liste");
+    assert_eq!(public_items.len(), 1, "anon ne voit que le public : {list}");
+    let public_uri = format!("/api/items/{}", public_items[0]["id"]);
+    let (status, _) = serve(router.clone(), request("GET", &public_uri, None, None)).await;
+    assert_eq!(status, StatusCode::OK, "public visible anonymement");
+
+    state.pool.close().await;
+    db.teardown().await;
+}
+
+// ---------------------------------------------------------------------------
+// Fix round 1 M-1 — PUT champ par champ (exclude_unset : null explicite →
+// NULL, absent → conservé) + messages 403 par endpoint
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn test_put_fields_by_presence() {
+    let Some(db) = setup_test_db().await else {
+        return;
+    };
+    let server = MockServer::start().await;
+    let key = generate_key();
+    let pool = db.fresh_pool().await;
+    apply_app_migrations(&pool).await;
+    let state = state_with_jwks(&server, pool, &key, test_config(&server)).await;
+    let router = skeleton_router(state.clone());
+
+    let alice = token_for(&key, "alice", "user");
+    let bob = token_for(&key, "bob", "user");
+    let boss = token_for(&key, "boss", "admin");
+
+    let (status, body) = serve(
+        router.clone(),
+        request(
+            "POST",
+            "/api/items",
+            Some(&alice),
+            Some(json!({"title": "original", "description": "desc", "is_public": false})),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let id = body["id"].as_i64().expect("id");
+    let uri = format!("/api/items/{id}");
+
+    // Null EXPLICITE sur description → NULL (parité exclude_unset, M-1).
+    let (status, body) = serve(
+        router.clone(),
+        request(
+            "PUT",
+            &uri,
+            Some(&alice),
+            Some(json!({"description": null})),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["description"], Value::Null, "null explicite → NULL");
+    assert_eq!(body["title"], "original", "champ absent → conservé");
+
+    // PUT partiel {"title"} : description conservée (absente du payload).
+    let (status, body) = serve(
+        router.clone(),
+        request("PUT", &uri, Some(&alice), Some(json!({"title": "renommé"}))),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["title"], "renommé");
+    assert_eq!(body["description"], Value::Null, "absent → inchangé");
+    assert_eq!(body["is_public"], false, "absent → inchangé");
+
+    // Re-positionner puis remplacer.
+    let (status, body) = serve(
+        router.clone(),
+        request(
+            "PUT",
+            &uri,
+            Some(&alice),
+            Some(json!({"description": "retour"})),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["description"], "retour");
+    assert_eq!(body["title"], "renommé");
+
+    // PUT vide : aucun champ fourni → item inchangé (200, pas d'erreur).
+    let (status, body) = serve(
+        router.clone(),
+        request("PUT", &uri, Some(&alice), Some(json!({}))),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["title"], "renommé");
+    assert_eq!(body["description"], "retour");
+
+    // 403 autrui : messages socle PAR endpoint (routes/items.py:144/180).
+    let (status, body) = serve(
+        router.clone(),
+        request("PUT", &uri, Some(&bob), Some(json!({"title": "pirate"}))),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body["detail"], "Seul le propriétaire peut modifier");
+
+    let (status, body) = serve(router.clone(), request("DELETE", &uri, Some(&bob), None)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body["detail"], "Seul le propriétaire peut supprimer");
+
+    // null explicite sur colonne NOT NULL (title/is_public) → 500 : quirk
+    // socle fidèle (setattr(None) → IntegrityError en Python). L'item
+    // survit (aucune écriture partielle).
+    for payload in [json!({"title": null}), json!({"is_public": null})] {
+        let (status, _) = serve(
+            router.clone(),
+            request("PUT", &uri, Some(&alice), Some(payload.clone())),
+        )
+        .await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{payload}");
+    }
+    let (status, body) = serve(router.clone(), request("GET", &uri, Some(&alice), None)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["title"], "renommé");
+
+    // Admin : PUT autorisé (owner|admin).
+    let (status, body) = serve(
+        router.clone(),
+        request(
+            "PUT",
+            &uri,
+            Some(&boss),
+            Some(json!({"title": "admin renomme"})),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["title"], "admin renomme");
 
     state.pool.close().await;
     db.teardown().await;
