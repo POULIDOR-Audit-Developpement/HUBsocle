@@ -1,3 +1,25 @@
+## [2.37.2] - 18 novembre 2026
+
+### 📣 Pour les utilisateurs
+- **Amélioré** : quand le renouvellement automatique des certificats HTTPS
+  échoue (droits insuffisants sur le dossier ssl/ partagé), les logs
+  expliquent désormais la panne et son remède au lieu d'un traceback
+  cryptique toutes les 6 heures.
+
+### ⚡ Fix cert_sync — diagnostic explicite ssl/ non inscriptible
+
+- `sync_certs_once()` intercepte `PermissionError` (mkdir, lecture via
+  `_same_content`, écriture) et appelle `_log_ssl_not_writable()` :
+  UID courant, répertoire, propriétaire/mode constatés et remède (chown
+  côté hôte ou restart backend — le socle-entrypoint répare les volumes).
+  Retour False, pas de reload nginx (rien n'a été écrit). Avant : traceback
+  générique repris toutes les 6h par `cert_sync_loop`, lien « volume
+  partagé → propriété » invisible. Cause racine de l'incident : certs
+  générés en root par l'entrypoint frontend dans le bind partagé
+  (server.key root:root 0600) — corrigé côté app dans exemple-app 1.63.1.
+- Tests : +2 dans `backend/tests/test_cert_sync.py` (échec write, échec
+  read) — 7/7 sur le fichier, suite backend 422 verte.
+
 ## [2.37.1] - 16 novembre 2026
 
 ### ⚡ Fix générateur `--backend rust`
