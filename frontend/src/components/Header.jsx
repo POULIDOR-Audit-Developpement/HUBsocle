@@ -5,10 +5,12 @@ import React from 'react'
 import { MoonStar, ShieldCheck, SunMedium } from 'lucide-react'
 import { APP_VERSION } from '../config'
 import { useAuth } from '../context/AuthContext'
+import { useConfig } from '../context/ConfigContext'
 import { useApiQuery } from '../hooks/useApiQuery'
 
-function Header({ theme, toggleTheme }) {
+function Header({ theme, toggleTheme, title }) {
   const { isAuthenticated, login, logout } = useAuth()
+  const { appName, appSlug } = useConfig()
 
   const { data, isLoading: checking } = useApiQuery({
     queryKey: ['hub-status'],
@@ -25,7 +27,7 @@ function Header({ theme, toggleTheme }) {
       <div className="header-title-group">
         <h1 className="app-title">
           <ShieldCheck className="hub-icon" aria-hidden="true" />
-          <span>Template App - Hub Auth</span>
+          <span>{title || appName || appSlug || 'Hub App'}</span>
         </h1>
         <span className="header-version">v{APP_VERSION}</span>
       </div>

@@ -12,6 +12,7 @@ export function ConfigProvider({ children }) {
     apiUrl: config.apiUrl,
     hubApiUrl: config.hubApiUrl,
     hubFrontendUrl: config.hubFrontendUrl,
+    appName: null,
     loaded: false,
     error: null
   })
@@ -70,10 +71,14 @@ export function ConfigProvider({ children }) {
         apiUrl: config.apiUrl,
         hubApiUrl,
         hubFrontendUrl,
+        appName: data.app_name || null,
         loaded: true,
         error: null
       })
-      
+
+      // Défense en profondeur : sync du titre d'onglet si le dist/ est périmé
+      if (data.app_name) document.title = data.app_name
+
       console.log('✅ Configuration chargée:', data)
       console.log('📌 URLs utilisées:', {
         apiUrl: config.apiUrl,
