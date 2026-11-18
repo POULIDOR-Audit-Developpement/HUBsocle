@@ -22,6 +22,7 @@ Reload nginx — choix documenté :
 import asyncio
 import logging
 import os
+import stat
 import subprocess
 from pathlib import Path
 from typing import Optional
@@ -63,6 +64,33 @@ def _write_if_changed(directory: Path, filename: str, content: str) -> bool:
     return True
 
 
+def _log_ssl_not_writable(directory: Path) -> None:
+    """Log explicite quand ssl/ n'est pas inscriptible par l'UID de l'API.
+
+    Sans ce diagnostic, la panne ne ressort qu'en traceback générique toutes
+    les 6h (cert_sync_loop) : le lien « volume partagé → propriété » n'apparaît
+    pas. Cause historique (incident) : certs générés en ROOT par l'entrypoint
+    frontend dans le bind partagé (server.key root:root 0600) → PermissionError
+    au read/write de cert_sync (appuser).
+    """
+    uid = os.getuid()
+    try:
+        st = directory.stat()
+        detail = (
+            f"uid_propriétaire={st.st_uid} gid={st.st_gid} "
+            f"mode={stat.filemode(st.st_mode)}"
+        )
+    except OSError as exc:
+        detail = f"stat impossible ({exc})"
+    logger.error(
+        "❌ ssl/ non inscriptible par l'UID de l'API (uid=%s) : %s [%s]. "
+        "Les certs HTTPS ne seront PAS renouvelés tant que la propriété du "
+        "volume partagé n'est pas corrigée (côté hôte : chown -R %s:%s '%s' ; "
+        "ou restart du backend — le socle-entrypoint répare les volumes).",
+        uid, directory, detail, uid, uid, directory,
+    )
+
+
 def _reload_nginx() -> None:
     """Reload nginx dans le conteneur frontend (best-effort).
 
@@ -102,11 +130,17 @@ async def sync_certs_once() -> bool:
     if not data:
         return False
     ssl_dir = _get_ssl_dir()
-    ssl_dir.mkdir(parents=True, exist_ok=True)
-    changed = False
-    for field, filename in CERT_FILES.items():
-        if data.get(field):
-            changed = _write_if_changed(ssl_dir, filename, data[field]) or changed
+    try:
+        ssl_dir.mkdir(parents=True, exist_ok=True)
+        changed = False
+        for field, filename in CERT_FILES.items():
+            if data.get(field):
+                changed = _write_if_changed(ssl_dir, filename, data[field]) or changed
+    except PermissionError:
+        # Panne immédiatement diagnostiable (propriété du volume partagé)
+        # au lieu d'un traceback générique repris toutes les 6h.
+        _log_ssl_not_writable(ssl_dir)
+        return False
     if changed:
         logger.info("🔐 Certificats HTTPS re-synchronisés depuis le HUB")
         _reload_nginx()
