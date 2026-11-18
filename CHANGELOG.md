@@ -1,3 +1,17 @@
+## [2.38.0] - 18 novembre 2026
+
+### ⚡ Header app paramétrable — fin du titre « Template App - Hub Auth »
+
+- `ConfigContext` : consommation de `app_name` servi par `GET /api/config`
+  (nouveau champ `appName`) + sync `document.title` en défense en profondeur
+  contre un dist/ périmé.
+- `Header` : prop optionnelle `title` (override) et fallback
+  `appName` → `appSlug` → `Hub App`, à la place du libellé template codé en
+  dur (l.28 depuis la création du composant).
+- Toutes les apps fines (template, horaires, …) affichent leur nom réel sans
+  fork du composant ; les apps à Header forké (exemple-app, Nominatim) ne sont
+  pas impactées.
+
 ## [2.37.2] - 18 novembre 2026
 
 ### 📣 Pour les utilisateurs
