@@ -2,6 +2,7 @@
 # Copyright (C) 2026 POULIDOR Audit & Développement (Valérian Poulidor)
 
 """Tests de la re-synchro des certs HTTPS émis par la PKI du HUB."""
+import logging
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
@@ -81,3 +82,69 @@ async def test_sync_certs_once_no_cert_returns_false(tmp_path, monkeypatch):
     assert await cert_sync.sync_certs_once() is False
     assert not (tmp_path / "server.crt").exists()
     assert reload_calls == []
+
+
+async def test_sync_certs_once_permission_error_explicit_log(tmp_path, monkeypatch, caplog):
+    """ssl/ non inscriptible par l'UID de l'API → log explicite, pas de crash.
+
+    Cause historique (incident) : certs générés en ROOT par l'entrypoint
+    frontend dans le bind partagé (server.key root:root 0600) → PermissionError
+    au read/write de cert_sync (appuser). Le diagnostic doit nommer le
+    répertoire, l'UID courant et le remède — pas un traceback générique toutes
+    les 6h. Pas de reload nginx, retour False (rien n'a été écrit).
+    """
+    import hub_socle.cert_sync as cert_sync
+
+    cert_data = {"cert": PEM_CERT, "key": PEM_KEY, "ca": PEM_CA}
+
+    monkeypatch.setattr(cert_sync, "_get_ssl_dir", lambda: tmp_path)
+    monkeypatch.setattr(
+        "hub_socle.hub_client.hub_client.fetch_app_cert", AsyncMock(return_value=cert_data)
+    )
+
+    def _deny_write(directory, filename, content):
+        raise PermissionError(13, "Permission denied")
+
+    monkeypatch.setattr(cert_sync, "_write_if_changed", _deny_write)
+    reload_calls = []
+    monkeypatch.setattr(cert_sync, "_reload_nginx", lambda: reload_calls.append(1))
+
+    with caplog.at_level(logging.ERROR, logger="cert_sync"):
+        changed = await cert_sync.sync_certs_once()
+
+    assert changed is False
+    assert reload_calls == []
+    errors = [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR]
+    assert errors, "aucun log d'erreur émis"
+    joined = "\n".join(errors)
+    assert "non inscriptible" in joined
+    assert str(tmp_path) in joined
+    assert "chown" in joined  # le remède doit être dans le message
+
+
+async def test_sync_certs_once_permission_error_on_read_same_content(tmp_path, monkeypatch, caplog):
+    """Même panne quand c'est la LECTURE qui échoue (server.key root 0600 :
+    _same_content → read_text lève PermissionError avant tout write)."""
+    import hub_socle.cert_sync as cert_sync
+
+    cert_data = {"cert": PEM_CERT, "key": PEM_KEY, "ca": PEM_CA}
+
+    monkeypatch.setattr(cert_sync, "_get_ssl_dir", lambda: tmp_path)
+    monkeypatch.setattr(
+        "hub_socle.hub_client.hub_client.fetch_app_cert", AsyncMock(return_value=cert_data)
+    )
+
+    def _deny_read(directory, filename, expected):
+        raise PermissionError(13, "Permission denied")
+
+    monkeypatch.setattr(cert_sync, "_same_content", _deny_read)
+    reload_calls = []
+    monkeypatch.setattr(cert_sync, "_reload_nginx", lambda: reload_calls.append(1))
+
+    with caplog.at_level(logging.ERROR, logger="cert_sync"):
+        changed = await cert_sync.sync_certs_once()
+
+    assert changed is False
+    assert reload_calls == []
+    errors = [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR]
+    assert any("non inscriptible" in m for m in errors)
