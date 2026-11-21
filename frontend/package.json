@@ -10,7 +10,8 @@
     "./context/*": "./src/context/*",
     "./hooks/*": "./src/hooks/*",
     "./components/*": "./src/components/*",
-    "./lib/*": "./src/lib/*"
+    "./lib/*": "./src/lib/*",
+    "./styles.css": "./src/styles.css"
   },
   "peerDependencies": {
     "react": ">=18.2.0",

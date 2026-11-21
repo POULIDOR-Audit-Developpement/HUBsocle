@@ -196,8 +196,23 @@ from hub_socle.database import Base, get_db
    AuthProvider > QueryClientProvider` — tout importé de `@poulidor/hub-socle`
    (index.js exporte ErrorBoundary/LoginPrompt/MessageBanner/queryClient…).
 6. Design : liens `/design-system/current/*` (HUBCSS) dans `index.html`.
-   Pas de tailwind dans l'app générée — les composants socle restent stylés
-   via HUBCSS uniquement.
+   Pas de tailwind dans l'app générée.
+7. **Contrat CSS des composants socle (socle ≥ 2.39.0)** : les composants
+   JSX du paquet émettent des classes applicatives (`message-banner*`,
+   `btn`, `login-prompt`, `data-*`, m2m/tests…) qui ne sont PAS dans le
+   build HUBCSS. L'app importe la feuille du socle dans `main.jsx` :
+
+   ```js
+   import '@poulidor/hub-socle/styles.css'
+   ```
+
+   (après les liens design-system de `index.html`, avant son propre
+   `styles/app.css`). Historique : avant 2.39.0 ce CSS n'existait nulle
+   part — la purge `715946f` du template (oct. 2026) l'avait retiré en
+   supposant les composants migrés `hub-*`, jamais portée → boutons et
+   bandeau de messagerie non stylés dans les apps (corrigé template
+   2.39.2 + exemple-app 0.4.1 par duplication ; les vagues
+   `migrate-app-template` pourront dédupliquer en important ce fichier).
 
 ## 6. Docker compose durci
 
