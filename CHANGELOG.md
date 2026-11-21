@@ -1,3 +1,29 @@
+## [2.39.0] - 21 novembre 2026
+
+### ⚡ styles.css livré avec le socle — contrat CSS explicite des composants frontend
+
+- Nouveau `frontend/src/styles.css` (export `@poulidor/hub-socle/styles.css`) :
+  définit TOUTES les classes émises par les composants JSX du paquet
+  (panneaux `.card`, boutons `.btn*`, `.role-*`/`.category-badge`,
+  `login-prompt`, `error-boundary`, `user-info*`, familles tests/token/
+  m2m, extras `data-*`, `message-banner*`/`message-archive*`,
+  `demo-form*`, header socle, `sr-only` + responsive). Tokens `--hub-*`
+  uniquement, dark mode automatique, pas de reset global — le shell
+  applicatif (layout, sidebar) reste du ressort de l'app.
+- **Pourquoi** : ces classes n'étaient définies nulle part — la purge
+  `715946f` du template (oct. 2026) les avait retirées en supposant une
+  migration `hub-*` jamais portée dans le socle → boutons de login et
+  bandeau de messagerie non stylés dans les apps (corrigé en dupliquant
+  dans template 2.39.2 + exemple-app 0.4.1 ; les vagues
+  `migrate-app-template` pourront dédupliquer via cet import).
+- Contrat documenté : `docs/REFERENCE-APP-FINE.md` §5.7 — l'app importe
+  `import '@poulidor/hub-socle/styles.css'` dans `main.jsx` (après les
+  liens design-system, avant son propre app.css). L'hypothèse fautive
+  « composants stylés via HUBCSS uniquement » est corrigée.
+- Vérifié : parse esbuild OK, couverture 100 % des classes émises
+  (styles.css + build HUBCSS), rendu de contrôle LoginPrompt +
+  MessageBanner avec uniquement global.css + styles.css.
+
 ## [2.38.0] - 18 novembre 2026
 
 ### ⚡ Header app paramétrable — fin du titre « Template App - Hub Auth »
