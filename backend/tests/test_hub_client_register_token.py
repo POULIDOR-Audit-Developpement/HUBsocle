@@ -102,7 +102,9 @@ class TestDoRegisterWithToken:
         # Un seul appel HTTP : le register (pas de mint possible sans credentials)
         mock_http.post.assert_awaited_once()
         reg_call = _register_call(mock_http)
-        assert reg_call.kwargs.get("headers") is None
+        # Contrat Task 5 : le marqueur idempotent part sur CHAQUE register ;
+        # sans credentials, PAS de header Authorization (intention du test).
+        assert reg_call.kwargs.get("headers") == {"X-Hub-Register-Idempotent": "1"}
 
     @pytest.mark.asyncio
     async def test_cached_valid_token_reused_without_mint(self, tmp_path, monkeypatch):
@@ -128,7 +130,11 @@ class TestDoRegisterWithToken:
         assert ok is True
         mock_http.post.assert_awaited_once()  # register uniquement
         reg_call = _register_call(mock_http)
-        assert reg_call.kwargs.get("headers") == {"Authorization": "Bearer tok_cached"}
+        # Marqueur idempotent toujours présent (contrat Task 5) + Bearer cache.
+        assert reg_call.kwargs.get("headers") == {
+            "X-Hub-Register-Idempotent": "1",
+            "Authorization": "Bearer tok_cached",
+        }
 
     @pytest.mark.asyncio
     async def test_mint_failure_falls_back_to_legacy_register(self, tmp_path, monkeypatch):
@@ -151,7 +157,9 @@ class TestDoRegisterWithToken:
         assert ok is True
         assert mock_http.post.await_count == 2
         reg_call = _register_call(mock_http)
-        assert reg_call.kwargs.get("headers") is None
+        # Mint refusé → PAS de Bearer, mais le marqueur idempotent part quand
+        # même (contrat Task 5 : sur CHAQUE POST register).
+        assert reg_call.kwargs.get("headers") == {"X-Hub-Register-Idempotent": "1"}
 
 
 class TestRecoverCredentialsWithToken:
@@ -180,5 +188,9 @@ class TestRecoverCredentialsWithToken:
         assert ok is True
         assert mock_http.post.await_count == 2
         reg_call = _register_call(mock_http)
-        assert reg_call.kwargs.get("headers") == {"Authorization": "Bearer tok_abc123"}
+        # Marqueur idempotent toujours présent (contrat Task 5) + Bearer minté.
+        assert reg_call.kwargs.get("headers") == {
+            "X-Hub-Register-Idempotent": "1",
+            "Authorization": "Bearer tok_abc123",
+        }
         assert hub._credentials.client_secret == "secret_fresh"

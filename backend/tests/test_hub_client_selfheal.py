@@ -39,6 +39,9 @@ class TestRecoverCredentialsViaRegister:
         # Rediriger la persistance vers un tmp_dir isolé
         import hub_socle.hub_client as hub_client
         monkeypatch.setattr(hub_client, "CREDENTIALS_FILE", str(tmp_path / ".hub_credentials"))
+        # Lock fichier du resync (flock) isolé également (parité Task 5 :
+        # _recover_credentials acquiert le flock .hub_register.lock)
+        monkeypatch.setattr(hub_client, "REGISTER_LOCK_FILE", str(tmp_path / ".hub_register.lock"))
 
         ok = await hub._recover_credentials()
 
@@ -54,6 +57,11 @@ class TestRecoverCredentialsViaRegister:
 
     @pytest.mark.asyncio
     async def test_recover_failure_returns_false(self, tmp_path, monkeypatch):
+        import hub_socle.hub_client as hub_client
+        # Storage hermétique : l'adoption (Task 5) lit le fichier partagé —
+        # sans redirection, /tmp/.hub_credentials de la machine serait adopté.
+        monkeypatch.setattr(hub_client, "CREDENTIALS_FILE", str(tmp_path / ".hub_credentials"))
+        monkeypatch.setattr(hub_client, "REGISTER_LOCK_FILE", str(tmp_path / ".hub_register.lock"))
         hub = HubClient()
         hub._credentials = None
 
@@ -97,6 +105,7 @@ class TestRecoverCredentialsLegacyHub:
 
         import hub_socle.hub_client as hub_client
         monkeypatch.setattr(hub_client, "CREDENTIALS_FILE", str(tmp_path / ".hub_credentials"))
+        monkeypatch.setattr(hub_client, "REGISTER_LOCK_FILE", str(tmp_path / ".hub_register.lock"))
 
         ok = await hub._recover_credentials()
 
@@ -129,6 +138,7 @@ class TestRecoverCredentialsLegacyHub:
 
         import hub_socle.hub_client as hub_client
         monkeypatch.setattr(hub_client, "CREDENTIALS_FILE", str(tmp_path / ".hub_credentials"))
+        monkeypatch.setattr(hub_client, "REGISTER_LOCK_FILE", str(tmp_path / ".hub_register.lock"))
 
         ok = await hub._recover_credentials()
         assert ok is False

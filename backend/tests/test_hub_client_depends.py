@@ -194,7 +194,11 @@ async def test_do_register_sends_cached_m2m_bearer(monkeypatch):
     monkeypatch.setattr(client, "_save_credentials_to_file", lambda: None)
 
     assert await client._do_register() is True
-    assert sent["headers"] == {"Authorization": "Bearer cached-m2m-token"}
+    # Marqueur idempotent toujours présent (contrat Task 5) + preuve Bearer.
+    assert sent["headers"] == {
+        "X-Hub-Register-Idempotent": "1",
+        "Authorization": "Bearer cached-m2m-token",
+    }
 
 
 @pytest.mark.asyncio
@@ -220,7 +224,9 @@ async def test_do_register_bootstrap_has_no_bearer(monkeypatch):
     monkeypatch.setattr(client, "_save_credentials_to_file", lambda: None)
 
     assert await client._do_register() is True
-    assert "headers" not in sent
+    # Bootstrap sans credentials : PAS de Bearer, mais le marqueur idempotent
+    # part sur CHAQUE register (contrat Task 5).
+    assert sent["headers"] == {"X-Hub-Register-Idempotent": "1"}
 
 
 @pytest.mark.asyncio

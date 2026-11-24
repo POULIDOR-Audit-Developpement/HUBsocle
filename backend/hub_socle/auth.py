@@ -24,6 +24,7 @@ from datetime import datetime, timedelta, timezone
 import logging
 import json
 import asyncio
+import os
 
 from cryptography.hazmat.primitives import serialization
 
@@ -218,16 +219,34 @@ class HubAuth:
         try:
             # Créer le répertoire si nécessaire
             JWKS_PERSISTENT_CACHE_PATH.parent.mkdir(parents=True, exist_ok=True)
-            
+
             cache_data = {
                 "keys": keys_data,
                 "cached_at": utcnow().isoformat(),
                 "hub_url": self.settings.hub_api_internal_url,
             }
-            
-            with open(JWKS_PERSISTENT_CACHE_PATH, "w") as f:
-                json.dump(cache_data, f, indent=2)
-            
+
+            # Écriture atomique : tmp `<cible>.tmp.<pid>` dans le même
+            # répertoire puis os.replace — un lecteur concurrent (autre
+            # instance sur un volume partagé) ne lit jamais un JSON déchiré.
+            # Permissions inchangées (open "w" historique). Parité
+            # save_persistent_cache de la crate Rust hub-client.
+            tmp_path = JWKS_PERSISTENT_CACHE_PATH.with_name(
+                f"{JWKS_PERSISTENT_CACHE_PATH.name}.tmp.{os.getpid()}"
+            )
+            try:
+                with open(tmp_path, "w") as f:
+                    json.dump(cache_data, f, indent=2)
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.replace(tmp_path, JWKS_PERSISTENT_CACHE_PATH)
+            except Exception:
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except Exception:
+                    pass
+                raise
+
             logger.info(f"✅ Cache JWKS persistant sauvegardé: {JWKS_PERSISTENT_CACHE_PATH}")
             return True
         except Exception as e:
