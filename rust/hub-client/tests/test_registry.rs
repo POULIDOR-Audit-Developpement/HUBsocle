@@ -635,10 +635,7 @@ async fn test_recover_adopts_fresher_shared_credentials() {
     // Aucune route montée : tout POST qui passerait le filet échouerait le test.
     let dir = tempfile::tempdir().expect("tempdir");
     let cfg = test_config(&server.uri(), &[]);
-    write_credentials_file(
-        dir.path(),
-        &format!("cid-a\nsec-a\n{}", cfg.app_version()),
-    );
+    write_credentials_file(dir.path(), &format!("cid-a\nsec-a\n{}", cfg.app_version()));
     let registry = registry_for(cfg.clone(), dir.path());
     registry.register().await.expect("cache-hit register (A)");
 
@@ -690,10 +687,7 @@ async fn test_recover_rotates_when_file_unchanged() {
 
     let dir = tempfile::tempdir().expect("tempdir");
     let cfg = test_config(&server.uri(), &[]);
-    write_credentials_file(
-        dir.path(),
-        &format!("cid-a\nsec-a\n{}", cfg.app_version()),
-    );
+    write_credentials_file(dir.path(), &format!("cid-a\nsec-a\n{}", cfg.app_version()));
     let registry = registry_for(cfg.clone(), dir.path());
     registry.register().await.expect("cache-hit register (A)");
 
@@ -713,6 +707,248 @@ async fn test_recover_rotates_when_file_unchanged() {
         fs::read_to_string(dir.path().join(".hub_credentials")).expect("lire"),
         format!("cid-new\nsec-new\n{}", cfg.app_version()),
         "credentials mises à jour dans le fichier"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Task 4 — register idempotent : header + secret_rotated:false
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn test_register_sends_idempotent_header() {
+    // Chaque POST register porte X-Hub-Register-Idempotent: 1 — un Hub récent
+    // répond alors sans rotation quand la preuve M2M est valide.
+    let server = MockServer::start().await;
+    mount_register(&server, register_ok_template("cid", "sec", true)).await;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let registry = registry_for(test_config(&server.uri(), &[]), dir.path());
+    registry.register().await.expect("register ok");
+
+    let req = &received_at(&server, "/api/apps/register").await[0];
+    let marker = req
+        .headers
+        .get("x-hub-register-idempotent")
+        .and_then(|v| v.to_str().ok())
+        .expect("header X-Hub-Register-Idempotent présent");
+    assert_eq!(marker, "1");
+}
+
+#[tokio::test]
+async fn test_register_unchanged_keeps_credentials() {
+    // Hub récent, identité prouvée (token SA valide) → 200 avec
+    // `secret_rotated:false` SANS secret : conserver les credentials mémoire,
+    // AUCUN save, AUCUNE chaîne de récupération (ni re-register, ni
+    // regenerate-secret).
+    let server = MockServer::start().await;
+    mount_token(
+        &server,
+        ResponseTemplate::new(200).set_body_json(json!({
+            "access_token": "tok-idem",
+            "expires_at": iso_now_plus(&MockClock::new(fixed_epoch()), 30),
+        })),
+    )
+    .await;
+    mount_register(
+        &server,
+        // Contrat Hub réel (Task 6) — chemin idempotent : `secret_rotated`
+        // TOP-LEVEL, `credentials` réduit au seul `client_id` (sans secret).
+        ResponseTemplate::new(200).set_body_json(json!({
+            "message": "register idempotent — secret conservé",
+            "application": {"slug": "mon-app"},
+            "credentials": {"client_id": "sa-mon-app"},
+            "is_new": false,
+            "pending_approval": false,
+            "secret_rotated": false,
+        })),
+    )
+    .await;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cfg = test_config(&server.uri(), &[]);
+    // Credentials locales connues, version ≠ → re-register (le Hub répond
+    // idempotent au lieu de faire tourner le secret).
+    write_credentials_file(dir.path(), "old-cid\nold-sec\n1.2.2");
+    let registry = registry_for(cfg.clone(), dir.path());
+
+    let creds = registry
+        .register()
+        .await
+        .expect("register idempotent → succès");
+    assert_eq!(creds.client_id, "old-cid", "credentials mémoire conservées");
+    assert_eq!(creds.client_secret, "old-sec");
+
+    // Fichier intact : AUCUN save.
+    assert_eq!(
+        fs::read_to_string(dir.path().join(".hub_credentials")).expect("lire"),
+        "old-cid\nold-sec\n1.2.2",
+        "fichier credentials inchangé"
+    );
+    // Exactement 1 POST register, AUCUN regenerate-secret derrière.
+    assert_eq!(
+        received_at(&server, "/api/apps/register").await.len(),
+        1,
+        "aucune chaîne de récupération derrière le register idempotent"
+    );
+    assert_eq!(
+        received_at(&server, "/api/apps/me/regenerate-secret")
+            .await
+            .len(),
+        0
+    );
+}
+
+#[tokio::test]
+async fn test_register_secret_rotated_true_saves_credentials() {
+    // Contrat Hub réel (Task 6), chemin ROTATION (Hub legacy sans token
+    // valide, force-replace, T1…) : le marqueur a été envoyé mais le Hub répond
+    // `secret_rotated: true` AVEC un client_secret frais dans `credentials`
+    // → credentials fraîches à sauvegarder (branche save inchangée).
+    let server = MockServer::start().await;
+    mount_token(
+        &server,
+        ResponseTemplate::new(200).set_body_json(json!({
+            "access_token": "tok-rotated",
+            "expires_at": iso_now_plus(&MockClock::new(fixed_epoch()), 30),
+        })),
+    )
+    .await;
+    mount_register(
+        &server,
+        ResponseTemplate::new(200).set_body_json(json!({
+            "message": "app reconnectée — secret régénéré",
+            "application": {"slug": "mon-app"},
+            "credentials": {
+                "client_id": "cid-rotated",
+                "client_secret": "sec-rotated",
+            },
+            "is_new": false,
+            "pending_approval": false,
+            "secret_rotated": true,
+        })),
+    )
+    .await;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cfg = test_config(&server.uri(), &[]);
+    write_credentials_file(dir.path(), "old-cid\nold-sec\n1.2.2");
+    let registry = registry_for(cfg.clone(), dir.path());
+
+    let creds = registry
+        .register()
+        .await
+        .expect("secret_rotated:true → credentials fraîches");
+    assert_eq!(creds.client_id, "cid-rotated");
+    assert_eq!(creds.client_secret, "sec-rotated");
+    assert_eq!(
+        fs::read_to_string(dir.path().join(".hub_credentials")).expect("lire"),
+        format!("cid-rotated\nsec-rotated\n{}", cfg.app_version()),
+        "credentials fraîches sauvegardées malgré le marqueur"
+    );
+    assert_eq!(
+        received_at(&server, "/api/apps/me/regenerate-secret")
+            .await
+            .len(),
+        0
+    );
+}
+
+#[tokio::test]
+async fn test_register_full_response_saves_credentials() {
+    // Vieux Hub : 200 avec client_id + client_secret (pas de flag) →
+    // credentials sauvegardées dans le fichier (branche actuelle préservée).
+    let server = MockServer::start().await;
+    mount_token(
+        &server,
+        ResponseTemplate::new(200).set_body_json(json!({
+            "access_token": "tok-old-hub",
+            "expires_at": iso_now_plus(&MockClock::new(fixed_epoch()), 30),
+        })),
+    )
+    .await;
+    mount_register(
+        &server,
+        register_ok_template("cid-old-hub", "sec-old-hub", false),
+    )
+    .await;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cfg = test_config(&server.uri(), &[]);
+    write_credentials_file(dir.path(), "old-cid\nold-sec\n1.2.2");
+    let registry = registry_for(cfg.clone(), dir.path());
+
+    let creds = registry
+        .register()
+        .await
+        .expect("rotation vieux Hub → credentials complètes");
+    assert_eq!(creds.client_id, "cid-old-hub");
+    assert_eq!(creds.client_secret, "sec-old-hub");
+    assert_eq!(
+        fs::read_to_string(dir.path().join(".hub_credentials")).expect("lire"),
+        format!("cid-old-hub\nsec-old-hub\n{}", cfg.app_version()),
+        "credentials complètes sauvegardées (compat vieux Hub)"
+    );
+}
+
+#[tokio::test]
+async fn test_recover_idempotent_keeps_credentials() {
+    // Le POST register du self-heal (`recover_credentials`) porte aussi le
+    // marqueur : 409 → re-register trusted → 200 secret_rotated:false →
+    // credentials conservées, aucune rotation, aucun fallback regenerate.
+    let server = MockServer::start().await;
+    mount_token(
+        &server,
+        ResponseTemplate::new(200).set_body_json(json!({
+            "access_token": "tok-trusted",
+            "expires_at": iso_now_plus(&MockClock::new(fixed_epoch()), 30),
+        })),
+    )
+    .await;
+    mount_register(
+        &server,
+        SeqResponder::new(
+            vec![ResponseTemplate::new(409)],
+            // Contrat Hub réel (Task 6) — trusted idempotent : `secret_rotated`
+            // TOP-LEVEL, `credentials` réduit au seul `client_id`.
+            ResponseTemplate::new(200).set_body_json(json!({
+                "message": "register idempotent — secret conservé",
+                "application": {"slug": "mon-app"},
+                "credentials": {"client_id": "sa-mon-app"},
+                "is_new": false,
+                "pending_approval": false,
+                "secret_rotated": false,
+            })),
+        ),
+    )
+    .await;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cfg = test_config(&server.uri(), &[]);
+    write_credentials_file(dir.path(), "old-cid\nold-sec\n1.2.2");
+    let registry = registry_for(cfg, dir.path());
+
+    let creds = registry
+        .register()
+        .await
+        .expect("chaîne 409 → trusted idempotent → succès");
+    assert_eq!(creds.client_id, "old-cid", "credentials mémoire conservées");
+    assert_eq!(creds.client_secret, "old-sec");
+    assert_eq!(
+        fs::read_to_string(dir.path().join(".hub_credentials")).expect("lire"),
+        "old-cid\nold-sec\n1.2.2",
+        "fichier intact (aucun save)"
+    );
+    assert_eq!(
+        received_at(&server, "/api/apps/register").await.len(),
+        2,
+        "register initial (409) + re-register trusted, rien de plus"
+    );
+    assert_eq!(
+        received_at(&server, "/api/apps/me/regenerate-secret")
+            .await
+            .len(),
+        0,
+        "aucun fallback legacy derrière un trusted idempotent"
     );
 }
 

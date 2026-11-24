@@ -53,6 +53,13 @@ pub const REGISTER_LOCK_FILE_NAME: &str = ".hub_register.lock";
 /// Cooldown entre resyncs automatiques (401) — parité `_auto_resync`.
 pub const RESYNC_COOLDOWN_SECONDS: i64 = 30;
 
+/// Marqueur idempotent envoyé sur CHAQUE POST register (valeur `"1"`) : un Hub
+/// récent répond alors `secret_rotated:false` sans ré-émettre le secret quand
+/// la preuve M2M du token SA est valide (anti-course multi-instances). Un Hub
+/// legacy ignore ce header et tourne le secret comme aujourd'hui (compat
+/// ascendante bidirectionnelle).
+pub const REGISTER_IDEMPOTENT_HEADER: &str = "X-Hub-Register-Idempotent";
+
 /// Fallback d'expiration d'un token sans `expires_at` — parité 28 min.
 pub const TOKEN_EXPIRY_FALLBACK_MINUTES: i64 = 28;
 /// Marge de renouvellement du token en cache — parité 2 min.
@@ -334,7 +341,10 @@ impl Registry {
         let Some(stored) = self.read_credentials_file() else {
             return false;
         };
-        debug!("📂 Credentials chargés depuis {}", self.credentials_path().display());
+        debug!(
+            "📂 Credentials chargés depuis {}",
+            self.credentials_path().display()
+        );
         self.set_stored(stored);
         true
     }
@@ -534,6 +544,9 @@ impl Registry {
         let mut request = self
             .http
             .post(&url)
+            // Marqueur idempotent : le Hub conserve le secret si la preuve M2M
+            // du token est valide (voir REGISTER_IDEMPOTENT_HEADER).
+            .header(REGISTER_IDEMPOTENT_HEADER, "1")
             .json(&serde_json::Value::Object(payload));
         if let Some(token) = self.stored_clone().and_then(|s| s.access_token) {
             request = request.header("Authorization", format!("Bearer {token}"));
@@ -568,6 +581,24 @@ impl Registry {
             Ok(data) => data,
             Err(err) => return Err(RegistryError::InvalidResponse(format!("register: {err}"))),
         };
+
+        // Register idempotent : le Hub confirme l'identité SANS rotation
+        // (`secret_rotated:false`, sans secret) → conserver les credentials
+        // mémoire telles quelles — AUCUN save, AUCUN recover.
+        if data.get("secret_rotated").and_then(|v| v.as_bool()) == Some(false) {
+            if let Some(stored) = self.stored_clone().filter(|s| s.has_identity()) {
+                info!(
+                    "✅ Register idempotent — secret conservé (aucune rotation, slug: {})",
+                    self.config.app_slug
+                );
+                return Ok(stored.credentials());
+            }
+            warn!(
+                "⚠️ Register idempotent sans credentials locales — \
+                 chaîne de récupération"
+            );
+        }
+
         let creds = data
             .get("credentials")
             .filter(|c| c.is_object())
@@ -811,6 +842,9 @@ impl Registry {
         let mut request = self
             .http
             .post(&url)
+            // Marqueur idempotent (chaque POST register) : un Hub récent
+            // répond sans rotation si le token SA prouve l'identité.
+            .header(REGISTER_IDEMPOTENT_HEADER, "1")
             .json(&serde_json::Value::Object(payload));
         if let Some(token) = self.stored_clone().and_then(|s| s.access_token) {
             request = request.header("Authorization", format!("Bearer {token}"));
@@ -858,6 +892,28 @@ impl Registry {
             .filter(|c| c.is_object())
             .cloned()
             .unwrap_or_else(|| data.clone());
+
+        // Register idempotent (chaîne self-heal avec preuve M2M valide) : le
+        // Hub n'a PAS fait tourner le secret → conserver les credentials
+        // mémoire — AUCUN save, aucun fallback regenerate-secret.
+        if data.get("secret_rotated").and_then(|v| v.as_bool()) == Some(false) {
+            if let Some(stored) = self.stored_clone().filter(|s| s.has_identity()) {
+                info!(
+                    "✅ Register idempotent — secret conservé (aucune rotation, slug: {})",
+                    self.config.app_slug
+                );
+                *self
+                    .last_resync_attempt
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(self.clock.now_utc());
+                return Ok(stored.credentials());
+            }
+            warn!(
+                "⚠️ Register idempotent sans credentials locales — \
+                 fallback regenerate-secret"
+            );
+        }
+
         let Some(client_secret) = creds.get("client_secret").and_then(|v| v.as_str()) else {
             warn!(
                 "⚠️ Register 200 sans client_secret (Hub legacy sans rotation) — \
