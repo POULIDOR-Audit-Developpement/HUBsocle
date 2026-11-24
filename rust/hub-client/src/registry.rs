@@ -37,6 +37,7 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use fs2::FileExt;
 use tracing::{debug, error, info, warn};
+use uuid::Uuid;
 
 use crate::config::Config;
 
@@ -361,37 +362,41 @@ impl Registry {
         let write = || -> std::io::Result<()> {
             use std::io::Write;
             use std::os::unix::fs::OpenOptionsExt;
-            // Écriture atomique : tmp `<cible>.tmp.<pid>` dans le MÊME
-            // répertoire, puis rename (remplacement POSIX atomique même FS) —
-            // un lecteur concurrent (autre instance sur le volume partagé)
-            // ne voit jamais un fichier tronqué/moitié-écrit. Parité
-            // os.open(tmp, 0o600) + os.replace(tmp, cible) du socle.
-            let mut tmp_name = path.file_name().unwrap_or_default().to_os_string();
-            tmp_name.push(format!(".tmp.{}", std::process::id()));
-            let tmp = path.with_file_name(tmp_name);
-            // mode 0600 posé DÈS la création du tmp (pas de fenêtre 0644).
-            let mut file = std::fs::OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .mode(0o600)
-                .open(&tmp)?;
-            // 3e ligne = version au moment de l'enregistrement effectif.
-            write!(
-                file,
-                "{}\n{}\n{}",
-                stored.client_id,
-                stored.client_secret,
-                stored.version.clone().unwrap_or_default()
-            )?;
-            file.sync_all().ok();
-            drop(file);
-            if let Err(err) = std::fs::rename(&tmp, &path) {
-                // Jamais de résidu tmp en cas d'échec du rename.
+            // Écriture atomique : tmp `<cible>.tmp.<pid>.<uuid4>` dans le
+            // MÊME répertoire, puis rename (remplacement POSIX atomique même
+            // FS) — un lecteur concurrent (autre instance sur le volume
+            // partagé) ne voit jamais un fichier tronqué/moitié-écrit, et un
+            // writer concurrent (pid égal inter-conteneurs) ne peut pas
+            // intercaler son contenu. Parité os.open(tmp, 0o600) +
+            // os.replace(tmp, cible) du socle Python.
+            let tmp = atomic_tmp_path(&path);
+            let write_result = (|| -> std::io::Result<()> {
+                // mode 0600 posé DÈS la création du tmp (pas de fenêtre 0644).
+                let mut file = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create(true)
+                    .truncate(true)
+                    .mode(0o600)
+                    .open(&tmp)?;
+                // 3e ligne = version au moment de l'enregistrement effectif.
+                write!(
+                    file,
+                    "{}\n{}\n{}",
+                    stored.client_id,
+                    stored.client_secret,
+                    stored.version.clone().unwrap_or_default()
+                )?;
+                file.sync_all().ok();
+                drop(file);
+                std::fs::rename(&tmp, &path)?;
+                Ok(())
+            })();
+            // Purge du tmp sur TOUT échec (ouverture, écriture, rename) —
+            // jamais de résidu (revue : purge pas seulement sur rename).
+            if write_result.is_err() {
                 let _ = std::fs::remove_file(&tmp);
-                return Err(err);
             }
-            Ok(())
+            write_result
         };
         match write() {
             Ok(()) => debug!(
@@ -1100,6 +1105,24 @@ impl Drop for RegisterLockGuard {
 // Helpers
 // ---------------------------------------------------------------------------
 
+/// Chemin tmp unique pour écriture atomique : `<cible>.tmp.<pid>.<uuid4>`.
+/// Le pid seul ne suffit PAS entre conteneurs (namespaces séparés : des pids
+/// ÉGAUX au boot simultané — précisément le scénario cible — ouvriraient le
+/// même tmp en create+truncate → contenu intercalé → rename d'un fichier
+/// déchiré) : le composant uuid4 hex 32 rend le tmp introuvable par un
+/// writer concurrent même à pid égal. Format PARITAIRE avec le socle Python
+/// (`f"{name}.tmp.{os.getpid()}.{uuid.uuid4().hex}"`) — parité
+/// `Uuid::new_v4().simple()` = 32 hex sans tirets.
+pub(crate) fn atomic_tmp_path(target: &Path) -> PathBuf {
+    let mut tmp_name = target.file_name().unwrap_or_default().to_os_string();
+    tmp_name.push(format!(
+        ".tmp.{}.{}",
+        std::process::id(),
+        Uuid::new_v4().simple()
+    ));
+    target.with_file_name(tmp_name)
+}
+
 /// Dossier storage de base : `HUB_CLIENT_STORAGE_DIR` si défini et non vide
 /// (surcharge déploiement — volume partagé multi-instances), sinon
 /// `/app/storage` (défaut conteneur inchangé). Parité
@@ -1231,6 +1254,36 @@ mod tests {
             fixed_epoch(),
         );
         assert_eq!(bad, fixed_epoch() + chrono::Duration::minutes(28));
+    }
+
+    #[test]
+    fn test_atomic_tmp_path_unique_per_call() {
+        // Revue : les PIDs peuvent être ÉGAUX entre conteneurs (namespaces
+        // séparés, boot simultané) — le suffixe tmp doit porter un composant
+        // unique supplémentaire, sinon deux writers à pid égal s'écrasent en
+        // create+truncate (contenu intercalé → rename d'un fichier déchiré).
+        let target = Path::new("/data/storage/.hub_credentials");
+        let t1 = atomic_tmp_path(target);
+        let t2 = atomic_tmp_path(target);
+        // Format <cible>.tmp.<pid>.<uuid4 hex 32> — parité Python uuid4().hex.
+        let name = t1.file_name().unwrap().to_str().unwrap();
+        assert!(
+            name.starts_with(".hub_credentials.tmp."),
+            "préfixe <cible>.tmp.<pid> attendu : {name}"
+        );
+        let suffix = &name[".hub_credentials.tmp.".len()..];
+        let mut parts = suffix.splitn(2, '.');
+        let pid = parts.next().expect("pid dans le suffixe");
+        assert!(!pid.is_empty() && pid.chars().all(|c| c.is_ascii_digit()));
+        let unique = parts.next().expect("composant unique dans le suffixe");
+        assert_eq!(unique.len(), 32, "uuid4 hex 32 (parité Python uuid4().hex)");
+        assert!(unique.chars().all(|c| c.is_ascii_hexdigit()));
+        // Même répertoire que la cible (rename atomique même filesystem).
+        assert_eq!(t1.parent(), target.parent());
+        // Unicité : pid identique dans ce process → le composant unique doit
+        // suffire ; deux appels successifs ne partagent JAMAIS de tmp.
+        assert_ne!(t1, t2);
+        assert_ne!(atomic_tmp_path(target), atomic_tmp_path(target));
     }
 
     #[test]

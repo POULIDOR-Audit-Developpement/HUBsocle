@@ -60,6 +60,8 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 
+use crate::registry::atomic_tmp_path;
+
 use axum::extract::FromRequestParts;
 use axum::http::request::Parts;
 use axum::http::{header, HeaderValue, StatusCode};
@@ -612,27 +614,27 @@ impl HubAuth {
         });
         let write = |content: String| -> std::io::Result<()> {
             use std::io::Write;
-            let mut tmp_name = self
-                .cache_path
-                .file_name()
-                .unwrap_or_default()
-                .to_os_string();
-            tmp_name.push(format!(".tmp.{}", std::process::id()));
-            let tmp = self.cache_path.with_file_name(tmp_name);
-            let mut file = std::fs::OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .open(&tmp)?;
-            file.write_all(content.as_bytes())?;
-            file.sync_all().ok();
-            drop(file);
-            if let Err(err) = std::fs::rename(&tmp, &self.cache_path) {
-                // Jamais de résidu tmp en cas d'échec du rename.
+            // tmp unique `<cible>.tmp.<pid>.<uuid4>` même répertoire (parité
+            // crate Rust / socle Python — cf. registry::atomic_tmp_path).
+            let tmp = atomic_tmp_path(&self.cache_path);
+            let write_result = (|| -> std::io::Result<()> {
+                let mut file = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create(true)
+                    .truncate(true)
+                    .open(&tmp)?;
+                file.write_all(content.as_bytes())?;
+                file.sync_all().ok();
+                drop(file);
+                std::fs::rename(&tmp, &self.cache_path)?;
+                Ok(())
+            })();
+            // Purge du tmp sur TOUT échec (ouverture, écriture, rename) —
+            // jamais de résidu (revue : purge pas seulement sur rename).
+            if write_result.is_err() {
                 let _ = std::fs::remove_file(&tmp);
-                return Err(err);
             }
-            Ok(())
+            write_result
         };
         match serde_json::to_string_pretty(&cache_data)
             .map_err(|err| std::io::Error::other(err.to_string()))
