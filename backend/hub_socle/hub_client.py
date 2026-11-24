@@ -18,6 +18,7 @@ import asyncio
 import os
 import tempfile
 import time
+import uuid
 from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import Optional, List, Dict
@@ -84,6 +85,19 @@ def _select_storage_dir(primary: Path) -> Path:
     except OSError:
         logger.warning(f"⚠️ {primary} inaccessible en écriture, fallback vers /tmp")
         return Path("/tmp")
+
+
+def _atomic_tmp_path(target: Path) -> Path:
+    """Chemin tmp unique pour écriture atomique : `<cible>.tmp.<pid>.<uuid4>`.
+
+    Le pid seul ne suffit PAS entre conteneurs (namespaces séparés : des pids
+    ÉGAUX au boot simultané — précisément le scénario cible — ouvriraient le
+    même tmp en create+truncate → contenu intercalé → rename d'un fichier
+    déchiré) : le composant uuid4 hex 32 rend le tmp introuvable par un
+    writer concurrent même à pid égal. Format PARITAIRE avec la crate Rust
+    (`Uuid::new_v4().simple()`, 32 hex sans tirets).
+    """
+    return target.with_name(f"{target.name}.tmp.{os.getpid()}.{uuid.uuid4().hex}")
 
 
 def _resolve_storage_base() -> Path:
@@ -321,7 +335,9 @@ class HubClient:
             try:
                 target = Path(CREDENTIALS_FILE)
                 target.parent.mkdir(parents=True, exist_ok=True)
-                tmp_path = target.with_name(f"{target.name}.tmp.{os.getpid()}")
+                # tmp unique `<cible>.tmp.<pid>.<uuid4>` (revue : pids égaux
+                # inter-conteneurs au boot simultané).
+                tmp_path = _atomic_tmp_path(target)
                 # Écrire avec permissions restrictives (lecture/écriture
                 # propriétaire uniquement), posées DÈS la création du tmp
                 # (pas de fenêtre 0644) — parité os.open(..., 0o600) historique.
@@ -450,8 +466,10 @@ class HubClient:
     async def _sync_state_to_hub(self) -> None:
         """Synchronise l'état déclaré de l'app au hub après un register réussi.
 
-        Appelé sur CHAQUE succès de register() (credentials en cache ou non) :
-        dépendances (depends.yaml) + état is_shared courant.
+        Appelé par register() sur chaque succès COMPLET (credentials en cache
+        ou rotation) ; SKIPPÉ sur le chemin « inchangé » (register idempotent,
+        secret conservé — aucun appel réseau superflu). Contenu : dépendances
+        (depends.yaml) + état is_shared courant.
         """
         await self._push_deps_to_hub()
         await self._push_shared_state_to_hub()
@@ -727,11 +745,17 @@ class HubClient:
         try:
             lock_file = open(REGISTER_LOCK_FILE, 'w')
             try:
+                # Essai non-bloquant : retour immédiat, pas besoin de thread.
                 fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
             except (IOError, OSError):
                 logger.info("⏳ Resync en cours par une autre instance, attente...")
                 await asyncio.sleep(2)
-                fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+                # Revue : acquisition bloquante DÉPORTÉE hors de l'event loop
+                # (asyncio.to_thread) — un LOCK_EX sync gèlerait l'API pendant
+                # toute la contention (> 2 s possible).
+                await asyncio.to_thread(
+                    fcntl.flock, lock_file.fileno(), fcntl.LOCK_EX
+                )
             return lock_file
         except (IOError, OSError) as e:
             logger.warning(f"⚠️ flock resync indisponible ({e}) — continuation sans lock")

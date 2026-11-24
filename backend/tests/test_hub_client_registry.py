@@ -20,8 +20,12 @@ Parité multi-instances hub_client ↔ crate Rust hub-client (Tasks 1-4 du plan
 Hub simulé via mock httpx (jamais de Hub réel) ; storage injecté dans
 tmp_path ; aucune attente réseau.
 """
+import asyncio
 import os
+import fcntl
+import threading
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -521,6 +525,114 @@ class TestDoRegisterIdempotent:
 # ---------------------------------------------------------------------------
 # 5. Cooldown resync (constante extraite)
 # ---------------------------------------------------------------------------
+
+
+class TestAtomicTmpPath:
+    """Revue : suffixe tmp unique inter-conteneurs — les PIDs peuvent être
+    ÉGAUX (namespaces séparés, boot simultané), le tmp doit porter un
+    composant unique (uuid4 hex 32, parité Rust `Uuid::new_v4().simple()`)."""
+
+    def test_format_contains_unique_component(self, monkeypatch):
+        """Pid forcé IDENTIQUE sur deux appels (mimique inter-conteneurs) :
+        les deux noms de tmp restent distincts, pattern
+        `<cible>.tmp.<pid>.<uuid4 hex 32>`."""
+        monkeypatch.setattr(hc.os, "getpid", lambda: 4242)
+        target = Path("/data/storage/.hub_credentials")
+
+        t1 = hc._atomic_tmp_path(target)
+        t2 = hc._atomic_tmp_path(target)
+
+        assert t1.name.startswith(".hub_credentials.tmp.4242.")
+        unique1 = t1.name.rsplit(".", 1)[1]
+        assert len(unique1) == 32, "composant unique uuid4 hex 32"
+        assert all(c in "0123456789abcdef" for c in unique1)
+        assert t1.parent == target.parent, "tmp dans le même répertoire (rename atomique)"
+        assert t1 != t2, "deux saves successifs à pid égal ne partagent pas de tmp"
+
+    def test_auth_cache_same_format(self, monkeypatch):
+        """Parité du format exact côté auth.py (cache JWKS)."""
+        monkeypatch.setattr(hc.os, "getpid", lambda: 4242)
+        target = Path("/data/storage/hub_jwks_cache.json")
+
+        t1 = auth_module._atomic_tmp_path(target)
+        t2 = auth_module._atomic_tmp_path(target)
+
+        assert t1.name.startswith("hub_jwks_cache.json.tmp.4242.")
+        assert len(t1.name.rsplit(".", 1)[1]) == 32
+        assert t1 != t2
+
+
+class TestResyncFlockContention:
+    async def test_resync_flock_does_not_block_event_loop(
+        self, tmp_path, monkeypatch
+    ):
+        """Revue : l'acquisition bloquante du flock resync doit être déportée
+        hors de l'event loop (asyncio.to_thread) — un LOCK_EX sync gèlerait
+        l'API pendant toute la contention. Calibration : un thread externe
+        tient le lock 2,6 s (au-delà du sleep(2) interne du resync) → fenêtre
+        de blocage [2,0 s ; 2,6 s] : l'event loop doit continuer à exécuter
+        des tâches PENDANT cette fenêtre."""
+        _redirect_storage(monkeypatch, tmp_path)
+        lock_path = tmp_path / ".hub_register.lock"
+        release = threading.Event()
+        holder_ready = threading.Event()
+
+        def hold_lock():
+            fd = os.open(lock_path, os.O_CREAT | os.O_RDWR)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+                holder_ready.set()
+                # Tenu 2,6 s : le resync (sleep 2 s interne) bloquera dessus
+                # entre t=2,0 s et t=2,6 s.
+                release.wait(timeout=2.6)
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            finally:
+                os.close(fd)
+
+        thread = threading.Thread(target=hold_lock, daemon=True)
+        thread.start()
+        assert holder_ready.wait(timeout=2), "lock externe posé"
+
+        try:
+            hub = HubClient()
+            hub._credentials = HubCredentials(
+                client_id="cid-a", client_secret="sec-a"
+            )
+            # Fichier partagé ≠ mémoire → adoption APRÈS le flock (aucun POST).
+            with open(tmp_path / ".hub_credentials", "w") as f:
+                f.write("cid-b\nsec-b\n1.0.0")
+
+            mock_http = MagicMock()
+            mock_http.post = AsyncMock(return_value=_fail_response())
+            hub._get_client = AsyncMock(return_value=mock_http)
+
+            t0 = asyncio.get_running_loop().time()
+            tick_times: list[float] = []
+
+            async def ticker():
+                # Battements de l'event loop pendant toute la contention.
+                while (asyncio.get_running_loop().time() - t0) < 3.0:
+                    await asyncio.sleep(0.05)
+                    tick_times.append(asyncio.get_running_loop().time() - t0)
+
+            ticker_task = asyncio.create_task(ticker())
+            ok = await hub._recover_credentials()
+            await ticker_task
+
+            assert ok is True, "resync réussit après libération du lock"
+            assert hub._credentials.client_id == "cid-b", "adoption après flock"
+            assert mock_http.post.await_count == 0, "adoption sans réseau"
+            # L'event loop a-t-elle vécu PENDANT la fenêtre de blocage ?
+            completed_in_window = [
+                t for t in tick_times if 2.15 < t < 2.55
+            ]
+            assert len(completed_in_window) >= 1, (
+                f"l'event loop doit rester vivante pendant le flock bloquant "
+                f"(ticks dans la fenêtre : {completed_in_window})"
+            )
+        finally:
+            release.set()
+            thread.join(timeout=3)
 
 
 class TestResyncCooldown:
