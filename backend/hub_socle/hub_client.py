@@ -18,6 +18,7 @@ import asyncio
 import os
 import tempfile
 import time
+import uuid
 from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import Optional, List, Dict
@@ -86,10 +87,49 @@ def _select_storage_dir(primary: Path) -> Path:
         return Path("/tmp")
 
 
-_storage_dir = _select_storage_dir(Path("/app/storage"))
+def _atomic_tmp_path(target: Path) -> Path:
+    """Chemin tmp unique pour écriture atomique : `<cible>.tmp.<pid>.<uuid4>`.
+
+    Le pid seul ne suffit PAS entre conteneurs (namespaces séparés : des pids
+    ÉGAUX au boot simultané — précisément le scénario cible — ouvriraient le
+    même tmp en create+truncate → contenu intercalé → rename d'un fichier
+    déchiré) : le composant uuid4 hex 32 rend le tmp introuvable par un
+    writer concurrent même à pid égal. Format PARITAIRE avec la crate Rust
+    (`Uuid::new_v4().simple()`, 32 hex sans tirets).
+    """
+    return target.with_name(f"{target.name}.tmp.{os.getpid()}.{uuid.uuid4().hex}")
+
+
+def _resolve_storage_base() -> Path:
+    """Dossier storage de base : HUB_CLIENT_STORAGE_DIR si défini et non vide
+    (surcharge déploiement — volume partagé multi-instances), sinon
+    /app/storage (défaut conteneur inchangé). Parité `resolve_storage_base`
+    de la crate Rust hub-client (unset OU vide → défaut). La probe
+    d'écriture + fallback /tmp restent dans _select_storage_dir.
+    """
+    raw = os.environ.get("HUB_CLIENT_STORAGE_DIR")
+    if raw:
+        logger.info(f"📁 Storage dir depuis HUB_CLIENT_STORAGE_DIR: {raw}")
+        return Path(raw)
+    return Path("/app/storage")
+
+
+_storage_dir = _select_storage_dir(_resolve_storage_base())
 
 # Nombre max de tentatives de resync automatique
 MAX_RESYNC_ATTEMPTS = 3
+
+# Marqueur idempotent envoyé sur CHAQUE POST register (valeur "1") : un Hub
+# récent répond alors `secret_rotated: false` sans ré-émettre le secret quand
+# la preuve M2M du token SA est valide (anti-course multi-instances). Un Hub
+# legacy ignore ce header et tourne le secret comme aujourd'hui (compat
+# ascendante bidirectionnelle). Parité REGISTER_IDEMPOTENT_HEADER de la crate
+# Rust hub-client.
+_REGISTER_IDEMPOTENT_HEADER = "X-Hub-Register-Idempotent"
+
+# Cooldown entre resyncs automatiques (401) — parité _auto_resync et constante
+# RESYNC_COOLDOWN_SECONDS de la crate Rust.
+_RESYNC_COOLDOWN_SECONDS = 30
 
 # Cooldown M2M après 403 persistants (incident 09-10/11/2026) : après une
 # série complète de resync en échec, on cesse TOUT appel réseau pendant un
@@ -191,6 +231,12 @@ class HubClient:
         # sync post-register tient déjà le lock fichier. Sans ce flag,
         # le register interne attend un flock posé par lui-même → deadlock.
         self._register_in_progress = False
+        # Dernier register répondu « inchangé » (secret_rotated: false —
+        # secret conservé) : register() saute alors la poussée d'état
+        # (_sync_state_to_hub), parallèle du short-circuit Rust où aucun
+        # sync automatique n'existe sur ce chemin. Reset à chaque
+        # _do_register (parité register idempotent de la crate Rust).
+        self._last_register_unchanged = False
         # Cooldown M2M après 403 persistants (voir _M2M_403_COOLDOWN_*) :
         # None = pas de cooldown ; sinon datetime UTC jusqu'auquel on ne
         # tente NI mint NI register (renvoie None sans appel réseau).
@@ -276,37 +322,77 @@ class HubClient:
         return self._credentials
     
     def _save_credentials_to_file(self) -> None:
-        """Sauvegarde les credentials dans un fichier partagé entre workers."""
+        """Sauvegarde les credentials dans un fichier partagé entre workers.
+
+        Écriture atomique : tmp `<cible>.tmp.<pid>` dans le MÊME répertoire,
+        mode 0600 posé DÈS la création, puis os.replace (remplacement POSIX
+        atomique) — un lecteur concurrent (autre instance sur le volume
+        partagé) ne voit jamais un fichier tronqué/moitié-écrit. Parité
+        save_credentials_to_file de la crate Rust hub-client.
+        """
         if self._credentials:
+            tmp_path = None
             try:
-                # Écrire avec permissions restrictives (lecture/écriture propriétaire uniquement)
-                fd = os.open(CREDENTIALS_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                target = Path(CREDENTIALS_FILE)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                # tmp unique `<cible>.tmp.<pid>.<uuid4>` (revue : pids égaux
+                # inter-conteneurs au boot simultané).
+                tmp_path = _atomic_tmp_path(target)
+                # Écrire avec permissions restrictives (lecture/écriture
+                # propriétaire uniquement), posées DÈS la création du tmp
+                # (pas de fenêtre 0644) — parité os.open(..., 0o600) historique.
+                fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
                 with os.fdopen(fd, 'w') as f:
                     # 3e ligne = version de l'app au moment de l'enregistrement :
                     # permet à register() de détecter une montée de version.
                     f.write(f"{self._credentials.client_id}\n{self._credentials.client_secret}\n{self._credentials.version or ''}")
+                    f.flush()
+                    os.fsync(f.fileno())
+                # replace = remplacement atomique même filesystem (tmp dans le
+                # même répertoire) ; le tmp est supprimé en cas d'échec
+                # (jamais de résidu).
+                os.replace(tmp_path, target)
+                tmp_path = None
                 logger.debug(f"💾 Credentials sauvegardés dans {CREDENTIALS_FILE} (mode 0600)")
             except Exception as e:
+                if tmp_path is not None:
+                    try:
+                        Path(tmp_path).unlink(missing_ok=True)
+                    except Exception:
+                        pass
                 logger.warning(f"⚠️ Impossible de sauvegarder les credentials: {e}")
     
-    def _load_credentials_from_file(self) -> bool:
-        """Charge les credentials depuis le fichier partagé."""
+    def _read_credentials_from_file(self) -> Optional[HubCredentials]:
+        """Lit le fichier partagé SANS toucher l'état mémoire.
+
+        Retourne des HubCredentials (access_token=None — un token minté avec
+        l'ancien secret n'est pas réutilisable) ou None si absent/corrompu.
+        Parité read_credentials_file de la crate Rust hub-client : utilisé par
+        _load_credentials_from_file et par l'adoption du resync multi-instances.
+        """
         try:
             if os.path.exists(CREDENTIALS_FILE):
                 with open(CREDENTIALS_FILE, 'r') as f:
                     lines = f.read().strip().split('\n')
                     if len(lines) >= 2:
-                        self._credentials = HubCredentials(
+                        return HubCredentials(
                             client_id=lines[0],
                             client_secret=lines[1],
                             # Fichier legacy (2 lignes) : version inconnue → None,
                             # ce qui déclenchera un ré-enregistrement complet.
                             version=(lines[2] or None) if len(lines) >= 3 else None,
                         )
-                        logger.info(f"📂 Credentials chargés depuis {CREDENTIALS_FILE}")
-                        return True
         except Exception as e:
             logger.debug(f"Pas de credentials en cache: {e}")
+        return None
+
+    def _load_credentials_from_file(self) -> bool:
+        """Charge les credentials depuis le fichier partagé."""
+        shared = self._read_credentials_from_file()
+        if shared is not None:
+            self._credentials = shared
+            logger.info(f"📂 Credentials chargés depuis {CREDENTIALS_FILE}")
+            return True
         return False
 
     def _load_credentials_from_env(self) -> bool:
@@ -380,8 +466,10 @@ class HubClient:
     async def _sync_state_to_hub(self) -> None:
         """Synchronise l'état déclaré de l'app au hub après un register réussi.
 
-        Appelé sur CHAQUE succès de register() (credentials en cache ou non) :
-        dépendances (depends.yaml) + état is_shared courant.
+        Appelé par register() sur chaque succès COMPLET (credentials en cache
+        ou rotation) ; SKIPPÉ sur le chemin « inchangé » (register idempotent,
+        secret conservé — aucun appel réseau superflu). Contenu : dépendances
+        (depends.yaml) + état is_shared courant.
         """
         await self._push_deps_to_hub()
         await self._push_shared_state_to_hub()
@@ -463,7 +551,10 @@ class HubClient:
 
             # Faire l'enregistrement
             reg_ok = await self._do_register()
-            if reg_ok:
+            # Chemin « inchangé » (secret conservé) : pas de poussée d'état
+            # (parallèle du short-circuit version-match Rust, qui ne
+            # synchronise pas non plus).
+            if reg_ok and not self._last_register_unchanged:
                 await self._sync_state_to_hub()
             return reg_ok
 
@@ -539,6 +630,7 @@ class HubClient:
 
     async def _do_register(self) -> bool:
         """Effectue l'enregistrement réel auprès du Hub."""
+        self._last_register_unchanged = False
         try:
             client = await self._get_client()
             # Construire le payload
@@ -569,10 +661,14 @@ class HubClient:
             # (sans token = legacy_reregistration, toléré seulement en compat).
             if self._credentials and not self._credentials.access_token:
                 await self._mint_access_token()
+            # Marqueur idempotent sur CHAQUE POST register : le Hub conserve le
+            # secret si le Bearer prouve l'identité du SA owner (voir
+            # _REGISTER_IDEMPOTENT_HEADER). Un Hub legacy l'ignore.
+            request_kwargs["headers"] = {_REGISTER_IDEMPOTENT_HEADER: "1"}
             if self._credentials and self._credentials.access_token:
-                request_kwargs["headers"] = {
-                    "Authorization": f"Bearer {self._credentials.access_token}"
-                }
+                request_kwargs["headers"]["Authorization"] = (
+                    f"Bearer {self._credentials.access_token}"
+                )
             response = await client.post(
                 f"{self.settings.hub_api_internal_url}/api/apps/register",
                 **request_kwargs,
@@ -583,6 +679,25 @@ class HubClient:
                 # Les credentials sont dans data["credentials"] ou directement dans data
                 creds = data.get("credentials", data)
                 is_new = data.get("is_new", True)
+
+                # Register idempotent (contrat Hub récent) : `secret_rotated`
+                # est TOP-LEVEL dans la réponse. False = identité prouvée
+                # SANS rotation → conserver les credentials mémoire telles
+                # quelles — AUCUN save, AUCUN recover. Les `credentials` de la
+                # réponse ne portent alors que client_id (sans secret).
+                if data.get("secret_rotated") is False:
+                    if (self._credentials and self._credentials.client_id
+                            and self._credentials.client_secret):
+                        self._last_register_unchanged = True
+                        logger.info(
+                            f"✅ Register idempotent — secret conservé "
+                            f"(aucune rotation, slug: {self.settings.APP_SLUG})"
+                        )
+                        return True
+                    logger.warning(
+                        "⚠️ Register idempotent sans credentials locales — "
+                        "chaîne de récupération"
+                    )
                 
                 # Si l'app existait déjà, le secret n'est pas retourné - il faut le régénérer
                 if not is_new and not creds.get("client_secret"):
@@ -614,6 +729,40 @@ class HubClient:
             )
             return False
     
+    async def _acquire_resync_flock(self):
+        """flock `storage/.hub_register.lock` pour le resync : sérialise les
+        régénérations des instances partageant le volume (la 2ᵉ relit le
+        fichier APRÈS la 1ʳᵉ et adopte sans réseau). Non-bloquant → attente
+        2 s → bloquant (parité register()) ; sans fcntl ou en cas d'échec →
+        None (continuation sans lock, parité HAS_FCNTL = False du Rust).
+        Retourne None aussi quand un register est DÉJÀ en cours dans ce
+        process (cascade register()→_do_register→recover) : le lock fichier
+        est alors déjà détenu par l'appelant — un second flock s'auto-
+        deadlockerait."""
+        if not HAS_FCNTL or self._register_in_progress:
+            return None
+        lock_file = None
+        try:
+            lock_file = open(REGISTER_LOCK_FILE, 'w')
+            try:
+                # Essai non-bloquant : retour immédiat, pas besoin de thread.
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except (IOError, OSError):
+                logger.info("⏳ Resync en cours par une autre instance, attente...")
+                await asyncio.sleep(2)
+                # Revue : acquisition bloquante DÉPORTÉE hors de l'event loop
+                # (asyncio.to_thread) — un LOCK_EX sync gèlerait l'API pendant
+                # toute la contention (> 2 s possible).
+                await asyncio.to_thread(
+                    fcntl.flock, lock_file.fileno(), fcntl.LOCK_EX
+                )
+            return lock_file
+        except (IOError, OSError) as e:
+            logger.warning(f"⚠️ flock resync indisponible ({e}) — continuation sans lock")
+            if lock_file:
+                lock_file.close()
+            return None
+
     async def _recover_credentials(self) -> bool:
         """
         Récupère les credentials d'une app déjà enregistrée.
@@ -625,10 +774,45 @@ class HubClient:
         self-service legacy /me/regenerate-secret (X-Slug, whitelist réseau
         Docker) via _recover_credentials_legacy().
         Utilise un lock pour éviter les régénérations concurrentes.
+
+        Anti-course multi-instances (parité crate Rust hub-client) : sous
+        _resync_lock ET après acquisition du flock fichier, RELIRE le fichier
+        credentials partagé ; si le client_secret lu diffère de celui détenu
+        en mémoire (une autre instance a resync avant nous), ADOPTER les
+        credentials du fichier sans AUCUN appel réseau (le re-register
+        ré-émettrait un secret et invaliderait l'autre instance). Sinon
+        (fichier = mémoire = secret périmé) → chaîne actuelle de rotation.
         """
         async with self._resync_lock:
             logger.debug("🔐 Lock acquis pour régénération des credentials")
+            lock_file = await self._acquire_resync_flock()
             try:
+                # Adoption sans réseau : le fichier partagé contient des
+                # credentials plus fraîches que la mémoire (autre instance a
+                # resync avant nous). Mémoire vide + fichier présent → adopte
+                # aussi (des credentials à essayer valent mieux qu'une
+                # ré-émission).
+                shared = self._read_credentials_from_file()
+                if shared is not None:
+                    differs = (
+                        self._credentials is None
+                        or shared.client_secret != self._credentials.client_secret
+                    )
+                    if differs:
+                        logger.info(
+                            f"🔁 Credentials plus récentes détectées dans le "
+                            f"fichier partagé — adoption sans appel réseau "
+                            f"(slug: {self.settings.APP_SLUG})"
+                        )
+                        self._credentials = shared
+                        self._last_resync_attempt = datetime.now(timezone.utc)
+                        self._resync_count += 1
+                        logger.info(
+                            f"✅ Credentials adoptées depuis le fichier partagé "
+                            f"pour '{self.settings.APP_SLUG}' (resync #{self._resync_count})"
+                        )
+                        return True
+                # Fichier = mémoire (ou absent) → chaîne actuelle de rotation.
                 client = await self._get_client()
                 payload = {
                     "slug": self.settings.APP_SLUG,
@@ -655,11 +839,13 @@ class HubClient:
                 # (mode compat) rotate alors le secret et renvoie des
                 # credentials frais — le cycle suivant sera authentifié.
                 await self._mint_access_token()
-                auth_headers = (
-                    {"Authorization": f"Bearer {self._credentials.access_token}"}
-                    if self._credentials and self._credentials.access_token
-                    else None
-                )
+                # Marqueur idempotent (CHAQUE POST register) : un Hub récent
+                # répond sans rotation si le Bearer prouve l'identité.
+                auth_headers = {_REGISTER_IDEMPOTENT_HEADER: "1"}
+                if self._credentials and self._credentials.access_token:
+                    auth_headers["Authorization"] = (
+                        f"Bearer {self._credentials.access_token}"
+                    )
                 response = await client.post(
                     f"{self.settings.hub_api_internal_url}/api/apps/register",
                     json=payload,
@@ -669,6 +855,24 @@ class HubClient:
                 if response.status_code == 200:
                     data = response.json()
                     creds = data.get("credentials", data)
+                    # Register idempotent (self-heal avec preuve M2M valide) :
+                    # `secret_rotated` TOP-LEVEL False → le Hub n'a PAS fait
+                    # tourner le secret → conserver les credentials mémoire —
+                    # AUCUN save, aucun fallback regenerate-secret.
+                    if data.get("secret_rotated") is False:
+                        if (self._credentials and self._credentials.client_id
+                                and self._credentials.client_secret):
+                            self._last_register_unchanged = True
+                            logger.info(
+                                f"✅ Register idempotent — secret conservé "
+                                f"(aucune rotation, slug: {self.settings.APP_SLUG})"
+                            )
+                            self._last_resync_attempt = datetime.now(timezone.utc)
+                            return True
+                        logger.warning(
+                            "⚠️ Register idempotent sans credentials locales — "
+                            "fallback regenerate-secret"
+                        )
                     if not creds.get("client_secret"):
                         logger.warning(
                             "⚠️ Register 200 sans client_secret "
@@ -710,6 +914,13 @@ class HubClient:
                 )
                 return False
             finally:
+                if lock_file:
+                    try:
+                        if HAS_FCNTL:
+                            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+                        lock_file.close()
+                    except Exception:
+                        pass
                 logger.debug("🔓 Lock libéré")
 
     async def _recover_credentials_legacy(self) -> bool:
@@ -784,7 +995,7 @@ class HubClient:
         # Protection contre les boucles de resync
         if self._last_resync_attempt:
             elapsed = (datetime.now(timezone.utc) - self._last_resync_attempt).total_seconds()
-            if elapsed < 30:
+            if elapsed < _RESYNC_COOLDOWN_SECONDS:
                 logger.warning(f"⚠️ Resync ignoré (dernier il y a {elapsed:.0f}s, cooldown 30s)")
                 return False
         

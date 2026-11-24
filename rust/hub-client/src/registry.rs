@@ -37,6 +37,7 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use fs2::FileExt;
 use tracing::{debug, error, info, warn};
+use uuid::Uuid;
 
 use crate::config::Config;
 
@@ -52,6 +53,13 @@ pub const REGISTER_LOCK_FILE_NAME: &str = ".hub_register.lock";
 
 /// Cooldown entre resyncs automatiques (401) — parité `_auto_resync`.
 pub const RESYNC_COOLDOWN_SECONDS: i64 = 30;
+
+/// Marqueur idempotent envoyé sur CHAQUE POST register (valeur `"1"`) : un Hub
+/// récent répond alors `secret_rotated:false` sans ré-émettre le secret quand
+/// la preuve M2M du token SA est valide (anti-course multi-instances). Un Hub
+/// legacy ignore ce header et tourne le secret comme aujourd'hui (compat
+/// ascendante bidirectionnelle).
+pub const REGISTER_IDEMPOTENT_HEADER: &str = "X-Hub-Register-Idempotent";
 
 /// Fallback d'expiration d'un token sans `expires_at` — parité 28 min.
 pub const TOKEN_EXPIRY_FALLBACK_MINUTES: i64 = 28;
@@ -221,7 +229,7 @@ pub struct Registry {
 
 impl Registry {
     pub fn new(config: Arc<Config>) -> Registry {
-        let storage_dir = select_storage_dir(PathBuf::from(DEFAULT_STORAGE_DIR));
+        let storage_dir = select_storage_dir(resolve_storage_base());
         Registry {
             config,
             storage_dir,
@@ -304,31 +312,41 @@ impl Registry {
 
     // -- fichier credentials (3 lignes, 0600) ------------------------------
 
-    fn load_credentials_from_file(&self) -> bool {
+    fn read_credentials_file(&self) -> Option<StoredCredentials> {
         let path = self.credentials_path();
         let Ok(content) = std::fs::read_to_string(&path) else {
-            return false;
+            return None;
         };
         // Parité : lecture().strip().split('\n'), >= 2 lignes requises.
         let mut parts = content.trim().split('\n');
         let client_id = parts.next().unwrap_or_default().to_string();
         let client_secret = parts.next().unwrap_or_default().to_string();
         if client_id.is_empty() || client_secret.is_empty() {
-            return false;
+            return None;
         }
         // Fichier legacy (2 lignes) : version inconnue → None → re-register.
         let version = parts
             .next()
             .filter(|v| !v.is_empty())
             .map(|v| v.to_string());
-        debug!("📂 Credentials chargés depuis {}", path.display());
-        self.set_stored(StoredCredentials {
+        Some(StoredCredentials {
             client_id,
             client_secret,
             version,
             access_token: None,
             token_expires_at: None,
-        });
+        })
+    }
+
+    fn load_credentials_from_file(&self) -> bool {
+        let Some(stored) = self.read_credentials_file() else {
+            return false;
+        };
+        debug!(
+            "📂 Credentials chargés depuis {}",
+            self.credentials_path().display()
+        );
+        self.set_stored(stored);
         true
     }
 
@@ -344,24 +362,41 @@ impl Registry {
         let write = || -> std::io::Result<()> {
             use std::io::Write;
             use std::os::unix::fs::OpenOptionsExt;
-            // mode 0600 posé DÈS la création (pas de fenêtre 0644) — parité
-            // os.open(..., 0o600) du socle.
-            let mut file = std::fs::OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .mode(0o600)
-                .open(&path)?;
-            // 3e ligne = version au moment de l'enregistrement effectif.
-            write!(
-                file,
-                "{}\n{}\n{}",
-                stored.client_id,
-                stored.client_secret,
-                stored.version.clone().unwrap_or_default()
-            )?;
-            file.sync_all().ok();
-            Ok(())
+            // Écriture atomique : tmp `<cible>.tmp.<pid>.<uuid4>` dans le
+            // MÊME répertoire, puis rename (remplacement POSIX atomique même
+            // FS) — un lecteur concurrent (autre instance sur le volume
+            // partagé) ne voit jamais un fichier tronqué/moitié-écrit, et un
+            // writer concurrent (pid égal inter-conteneurs) ne peut pas
+            // intercaler son contenu. Parité os.open(tmp, 0o600) +
+            // os.replace(tmp, cible) du socle Python.
+            let tmp = atomic_tmp_path(&path);
+            let write_result = (|| -> std::io::Result<()> {
+                // mode 0600 posé DÈS la création du tmp (pas de fenêtre 0644).
+                let mut file = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create(true)
+                    .truncate(true)
+                    .mode(0o600)
+                    .open(&tmp)?;
+                // 3e ligne = version au moment de l'enregistrement effectif.
+                write!(
+                    file,
+                    "{}\n{}\n{}",
+                    stored.client_id,
+                    stored.client_secret,
+                    stored.version.clone().unwrap_or_default()
+                )?;
+                file.sync_all().ok();
+                drop(file);
+                std::fs::rename(&tmp, &path)?;
+                Ok(())
+            })();
+            // Purge du tmp sur TOUT échec (ouverture, écriture, rename) —
+            // jamais de résidu (revue : purge pas seulement sur rename).
+            if write_result.is_err() {
+                let _ = std::fs::remove_file(&tmp);
+            }
+            write_result
         };
         match write() {
             Ok(()) => debug!(
@@ -514,6 +549,9 @@ impl Registry {
         let mut request = self
             .http
             .post(&url)
+            // Marqueur idempotent : le Hub conserve le secret si la preuve M2M
+            // du token est valide (voir REGISTER_IDEMPOTENT_HEADER).
+            .header(REGISTER_IDEMPOTENT_HEADER, "1")
             .json(&serde_json::Value::Object(payload));
         if let Some(token) = self.stored_clone().and_then(|s| s.access_token) {
             request = request.header("Authorization", format!("Bearer {token}"));
@@ -548,6 +586,24 @@ impl Registry {
             Ok(data) => data,
             Err(err) => return Err(RegistryError::InvalidResponse(format!("register: {err}"))),
         };
+
+        // Register idempotent : le Hub confirme l'identité SANS rotation
+        // (`secret_rotated:false`, sans secret) → conserver les credentials
+        // mémoire telles quelles — AUCUN save, AUCUN recover.
+        if data.get("secret_rotated").and_then(|v| v.as_bool()) == Some(false) {
+            if let Some(stored) = self.stored_clone().filter(|s| s.has_identity()) {
+                info!(
+                    "✅ Register idempotent — secret conservé (aucune rotation, slug: {})",
+                    self.config.app_slug
+                );
+                return Ok(stored.credentials());
+            }
+            warn!(
+                "⚠️ Register idempotent sans credentials locales — \
+                 chaîne de récupération"
+            );
+        }
+
         let creds = data
             .get("credentials")
             .filter(|c| c.is_object())
@@ -733,10 +789,55 @@ impl Registry {
     /// — le Hub fait tourner le secret si le SA existe. 200 sans secret →
     /// fallback legacy regenerate-secret ; 404 → purge + register frais.
     /// Parité `_recover_credentials`.
+    ///
+    /// Anti-course multi-instances : sous `resync_lock` ET après acquisition du
+    /// flock fichier, RELIRE le fichier credentials partagé ; si le
+    /// `client_secret` lu diffère de celui détenu en mémoire (une autre
+    /// instance a resync avant nous), ADOPTER les credentials du fichier sans
+    /// AUCUN appel réseau (le re-register ré-émettrait un secret et
+    /// invaliderait l'autre instance). Sinon (fichier = mémoire = secret
+    /// périmé) → chaîne actuelle de rotation.
     pub async fn recover_credentials(&self) -> Result<Credentials> {
         // Lock anti-régénérations concurrentes (parité _resync_lock).
         let _guard = self.resync_lock.lock().await;
         debug!("🔐 Lock acquis pour régénération des credentials");
+
+        // flock `storage/.hub_register.lock` : sérialise les resyncs des
+        // instances partageant le volume (la 2ᵉ relit le fichier APRÈS la 1ᵉʳᵉ
+        // et adopte). Skippé en cascade register()→do_register→recover : le
+        // lock fichier est déjà détenu par l'appelant (flag ré-entrance).
+        let _file_lock = if self.register_in_progress.load(Ordering::SeqCst) {
+            None
+        } else {
+            Some(self.acquire_register_lock().await)
+        };
+
+        // Adoption sans réseau : le fichier partagé contient des credentials
+        // plus fraîches que la mémoire (autre instance a resync avant nous).
+        if let Some(shared) = self.read_credentials_file() {
+            let differs = self
+                .stored_clone()
+                .map(|current| shared.client_secret != current.client_secret)
+                .unwrap_or(true);
+            if differs {
+                info!(
+                    "🔁 Credentials plus récentes détectées dans le fichier partagé \
+                     — adoption sans appel réseau (slug: {})",
+                    self.config.app_slug
+                );
+                self.set_stored(shared);
+                *self
+                    .last_resync_attempt
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(self.clock.now_utc());
+                let count = self.resync_count.fetch_add(1, Ordering::SeqCst) + 1;
+                info!(
+                    "✅ Credentials adoptées depuis le fichier partagé pour '{}' (resync #{count})",
+                    self.config.app_slug
+                );
+                return Ok(self.stored_clone().expect("état adopté").credentials());
+            }
+        }
 
         let payload = self.register_payload();
         let url = format!("{}/api/apps/register", self.config.hub_api_internal_url());
@@ -746,6 +847,9 @@ impl Registry {
         let mut request = self
             .http
             .post(&url)
+            // Marqueur idempotent (chaque POST register) : un Hub récent
+            // répond sans rotation si le token SA prouve l'identité.
+            .header(REGISTER_IDEMPOTENT_HEADER, "1")
             .json(&serde_json::Value::Object(payload));
         if let Some(token) = self.stored_clone().and_then(|s| s.access_token) {
             request = request.header("Authorization", format!("Bearer {token}"));
@@ -793,6 +897,28 @@ impl Registry {
             .filter(|c| c.is_object())
             .cloned()
             .unwrap_or_else(|| data.clone());
+
+        // Register idempotent (chaîne self-heal avec preuve M2M valide) : le
+        // Hub n'a PAS fait tourner le secret → conserver les credentials
+        // mémoire — AUCUN save, aucun fallback regenerate-secret.
+        if data.get("secret_rotated").and_then(|v| v.as_bool()) == Some(false) {
+            if let Some(stored) = self.stored_clone().filter(|s| s.has_identity()) {
+                info!(
+                    "✅ Register idempotent — secret conservé (aucune rotation, slug: {})",
+                    self.config.app_slug
+                );
+                *self
+                    .last_resync_attempt
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(self.clock.now_utc());
+                return Ok(stored.credentials());
+            }
+            warn!(
+                "⚠️ Register idempotent sans credentials locales — \
+                 fallback regenerate-secret"
+            );
+        }
+
         let Some(client_secret) = creds.get("client_secret").and_then(|v| v.as_str()) else {
             warn!(
                 "⚠️ Register 200 sans client_secret (Hub legacy sans rotation) — \
@@ -979,6 +1105,41 @@ impl Drop for RegisterLockGuard {
 // Helpers
 // ---------------------------------------------------------------------------
 
+/// Chemin tmp unique pour écriture atomique : `<cible>.tmp.<pid>.<uuid4>`.
+/// Le pid seul ne suffit PAS entre conteneurs (namespaces séparés : des pids
+/// ÉGAUX au boot simultané — précisément le scénario cible — ouvriraient le
+/// même tmp en create+truncate → contenu intercalé → rename d'un fichier
+/// déchiré) : le composant uuid4 hex 32 rend le tmp introuvable par un
+/// writer concurrent même à pid égal. Format PARITAIRE avec le socle Python
+/// (`f"{name}.tmp.{os.getpid()}.{uuid.uuid4().hex}"`) — parité
+/// `Uuid::new_v4().simple()` = 32 hex sans tirets.
+pub(crate) fn atomic_tmp_path(target: &Path) -> PathBuf {
+    let mut tmp_name = target.file_name().unwrap_or_default().to_os_string();
+    tmp_name.push(format!(
+        ".tmp.{}.{}",
+        std::process::id(),
+        Uuid::new_v4().simple()
+    ));
+    target.with_file_name(tmp_name)
+}
+
+/// Dossier storage de base : `HUB_CLIENT_STORAGE_DIR` si défini et non vide
+/// (surcharge déploiement — volume partagé multi-instances), sinon
+/// `/app/storage` (défaut conteneur inchangé). Parité
+/// `_select_storage_dir(Path(os.environ.get("HUB_CLIENT_STORAGE_DIR")
+/// or "/app/storage"))`. La probe d'écriture + fallback `/tmp` restent dans
+/// [`select_storage_dir`] — toujours passer par
+/// `select_storage_dir(resolve_storage_base())`.
+pub fn resolve_storage_base() -> PathBuf {
+    match std::env::var("HUB_CLIENT_STORAGE_DIR") {
+        Ok(dir) if !dir.is_empty() => {
+            info!("📁 Storage dir depuis HUB_CLIENT_STORAGE_DIR: {dir}");
+            PathBuf::from(dir)
+        }
+        _ => PathBuf::from(DEFAULT_STORAGE_DIR),
+    }
+}
+
 /// Dossier storage utilisable : `primary` si un fichier peut réellement y être
 /// créé, sinon `/tmp` (probe réel — mkdir seul ne détecte PAS un répertoire
 /// existant non accessible en écriture). Parité `_select_storage_dir`.
@@ -1093,6 +1254,36 @@ mod tests {
             fixed_epoch(),
         );
         assert_eq!(bad, fixed_epoch() + chrono::Duration::minutes(28));
+    }
+
+    #[test]
+    fn test_atomic_tmp_path_unique_per_call() {
+        // Revue : les PIDs peuvent être ÉGAUX entre conteneurs (namespaces
+        // séparés, boot simultané) — le suffixe tmp doit porter un composant
+        // unique supplémentaire, sinon deux writers à pid égal s'écrasent en
+        // create+truncate (contenu intercalé → rename d'un fichier déchiré).
+        let target = Path::new("/data/storage/.hub_credentials");
+        let t1 = atomic_tmp_path(target);
+        let t2 = atomic_tmp_path(target);
+        // Format <cible>.tmp.<pid>.<uuid4 hex 32> — parité Python uuid4().hex.
+        let name = t1.file_name().unwrap().to_str().unwrap();
+        assert!(
+            name.starts_with(".hub_credentials.tmp."),
+            "préfixe <cible>.tmp.<pid> attendu : {name}"
+        );
+        let suffix = &name[".hub_credentials.tmp.".len()..];
+        let mut parts = suffix.splitn(2, '.');
+        let pid = parts.next().expect("pid dans le suffixe");
+        assert!(!pid.is_empty() && pid.chars().all(|c| c.is_ascii_digit()));
+        let unique = parts.next().expect("composant unique dans le suffixe");
+        assert_eq!(unique.len(), 32, "uuid4 hex 32 (parité Python uuid4().hex)");
+        assert!(unique.chars().all(|c| c.is_ascii_hexdigit()));
+        // Même répertoire que la cible (rename atomique même filesystem).
+        assert_eq!(t1.parent(), target.parent());
+        // Unicité : pid identique dans ce process → le composant unique doit
+        // suffire ; deux appels successifs ne partagent JAMAIS de tmp.
+        assert_ne!(t1, t2);
+        assert_ne!(atomic_tmp_path(target), atomic_tmp_path(target));
     }
 
     #[test]

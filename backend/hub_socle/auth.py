@@ -24,6 +24,8 @@ from datetime import datetime, timedelta, timezone
 import logging
 import json
 import asyncio
+import os
+import uuid
 
 from cryptography.hazmat.primitives import serialization
 
@@ -148,6 +150,16 @@ class TokenPayload:
         )
 
 
+def _atomic_tmp_path(target: Path) -> Path:
+    """Chemin tmp unique pour écriture atomique : `<cible>.tmp.<pid>.<uuid4>`.
+
+    Parité exacte avec hub_client._atomic_tmp_path et la crate Rust
+    (`Uuid::new_v4().simple()`) — le pid seul ne suffit PAS entre conteneurs
+    (namespaces séparés, pids égaux au boot simultané).
+    """
+    return target.with_name(f"{target.name}.tmp.{os.getpid()}.{uuid.uuid4().hex}")
+
+
 class HubAuth:
     """
     Gestion de l'authentification via le Hub.
@@ -218,16 +230,33 @@ class HubAuth:
         try:
             # Créer le répertoire si nécessaire
             JWKS_PERSISTENT_CACHE_PATH.parent.mkdir(parents=True, exist_ok=True)
-            
+
             cache_data = {
                 "keys": keys_data,
                 "cached_at": utcnow().isoformat(),
                 "hub_url": self.settings.hub_api_internal_url,
             }
-            
-            with open(JWKS_PERSISTENT_CACHE_PATH, "w") as f:
-                json.dump(cache_data, f, indent=2)
-            
+
+            # Écriture atomique : tmp `<cible>.tmp.<pid>.<uuid4>` dans le même
+            # répertoire puis os.replace — un lecteur concurrent (autre
+            # instance sur un volume partagé) ne lit jamais un JSON déchiré,
+            # et un writer concurrent (pid égal inter-conteneurs) ne peut pas
+            # intercaler son contenu. Permissions inchangées (open "w"
+            # historique). Parité save_persistent_cache de la crate Rust.
+            tmp_path = _atomic_tmp_path(JWKS_PERSISTENT_CACHE_PATH)
+            try:
+                with open(tmp_path, "w") as f:
+                    json.dump(cache_data, f, indent=2)
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.replace(tmp_path, JWKS_PERSISTENT_CACHE_PATH)
+            except Exception:
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except Exception:
+                    pass
+                raise
+
             logger.info(f"✅ Cache JWKS persistant sauvegardé: {JWKS_PERSISTENT_CACHE_PATH}")
             return True
         except Exception as e:

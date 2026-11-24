@@ -311,6 +311,63 @@ async fn test_disk_cache_written_and_reloaded() {
     assert_eq!(payload.sub, "alice");
 }
 
+// ---------------------------------------------------------------------------
+// Task 1 (parité socle) — écriture atomique du cache JWKS (tmp+rename)
+// ---------------------------------------------------------------------------
+
+/// Inode d'un fichier (sonde « remplacement atomique » : rename → nouvelle
+/// inode, troncature en place → même inode).
+fn inode_of(path: &std::path::Path) -> u64 {
+    use std::os::unix::fs::MetadataExt;
+    fs::metadata(path).expect("metadata inode").ino()
+}
+
+#[tokio::test]
+async fn test_disk_cache_write_is_atomic_replace() {
+    // Cache JWKS réécrit par fetch → REMPLACEMENT de l'entrée (tmp+rename),
+    // jamais une troncature en place qu'un lecteur concurrent (autre instance
+    // sur le volume partagé) lirait déchirée. Sonde : l'inode change + aucun
+    // résidu .tmp.<pid>.
+    let server = MockServer::start().await;
+    let key = generate_key();
+    mount_jwks(&server, vec![public_jwk(&key, "kid-a")]).await;
+    let config = test_config(&server);
+    let dir = tempfile::tempdir().expect("tmpdir");
+    let cache_file = dir.path().join("hub_jwks_cache.json");
+
+    // Cache préexistant (périmé) : initialize fetch les JWKS puis réécrit.
+    let stale = json!({
+        "keys": [],
+        "cached_at": (Utc::now() - Duration::days(8)).to_rfc3339(),
+        "hub_url": config.hub_api_internal_url(),
+    });
+    fs::write(&cache_file, serde_json::to_string(&stale).expect("json")).expect("écriture cache");
+    let inode_before = inode_of(&cache_file);
+
+    let auth = auth_with_cache(&config, &cache_file);
+    auth.initialize()
+        .await
+        .expect("initialize best-effort, jamais d'erreur");
+
+    assert!(cache_file.exists(), "cache réécrit après fetch JWKS");
+    assert_ne!(
+        inode_of(&cache_file),
+        inode_before,
+        "remplacement atomique attendu (tmp+rename) — le cache ne doit \
+         jamais être tronqué en place"
+    );
+    let leftovers: Vec<String> = fs::read_dir(dir.path())
+        .expect("lire dir")
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .filter(|n| n.contains(".tmp."))
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "pas de fichier .tmp.<pid> résiduel : {leftovers:?}"
+    );
+}
+
 #[tokio::test]
 async fn test_disk_cache_expired_after_7_days() {
     // Cache > 7 jours → ignoré ; hub_url différent → ignoré aussi.

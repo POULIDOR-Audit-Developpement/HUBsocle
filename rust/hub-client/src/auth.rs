@@ -60,6 +60,8 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 
+use crate::registry::atomic_tmp_path;
+
 use axum::extract::FromRequestParts;
 use axum::http::request::Parts;
 use axum::http::{header, HeaderValue, StatusCode};
@@ -595,7 +597,9 @@ impl HubAuth {
     // -- cache disque ----------------------------------------------------------
 
     /// Sauvegarde `{"keys":…, "cached_at":iso, "hub_url":…}` — parité
-    /// `_save_key_to_persistent_cache`.
+    /// `_save_key_to_persistent_cache`. Écriture atomique : tmp
+    /// `<cible>.tmp.<pid>` dans le même répertoire puis rename (un lecteur
+    /// concurrent sur un volume partagé ne lit jamais un JSON déchiré).
     fn save_persistent_cache(&self, keys: &[Value]) -> bool {
         if let Some(parent) = self.cache_path.parent() {
             if let Err(err) = std::fs::create_dir_all(parent) {
@@ -608,11 +612,34 @@ impl HubAuth {
             "cached_at": self.clock.now_utc().to_rfc3339(),
             "hub_url": self.config.hub_api_internal_url(),
         });
+        let write = |content: String| -> std::io::Result<()> {
+            use std::io::Write;
+            // tmp unique `<cible>.tmp.<pid>.<uuid4>` même répertoire (parité
+            // crate Rust / socle Python — cf. registry::atomic_tmp_path).
+            let tmp = atomic_tmp_path(&self.cache_path);
+            let write_result = (|| -> std::io::Result<()> {
+                let mut file = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create(true)
+                    .truncate(true)
+                    .open(&tmp)?;
+                file.write_all(content.as_bytes())?;
+                file.sync_all().ok();
+                drop(file);
+                std::fs::rename(&tmp, &self.cache_path)?;
+                Ok(())
+            })();
+            // Purge du tmp sur TOUT échec (ouverture, écriture, rename) —
+            // jamais de résidu (revue : purge pas seulement sur rename).
+            if write_result.is_err() {
+                let _ = std::fs::remove_file(&tmp);
+            }
+            write_result
+        };
         match serde_json::to_string_pretty(&cache_data)
-            .map_err(|err| err.to_string())
-            .and_then(|content| {
-                std::fs::write(&self.cache_path, content).map_err(|e| e.to_string())
-            }) {
+            .map_err(|err| std::io::Error::other(err.to_string()))
+            .and_then(write)
+        {
             Ok(()) => {
                 info!(
                     "✅ Cache JWKS persistant sauvegardé: {}",
