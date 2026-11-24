@@ -131,6 +131,13 @@ fn write_credentials_file(storage: &Path, content: &str) -> PathBuf {
     file
 }
 
+/// Inode d'un fichier (sonde « remplacement atomique » : rename → nouvelle
+/// inode, troncature en place → même inode).
+fn inode_of(path: &Path) -> u64 {
+    use std::os::unix::fs::MetadataExt;
+    fs::metadata(path).expect("metadata inode").ino()
+}
+
 fn iso_now_plus(mock: &MockClock, minutes: i64) -> String {
     (mock.now_utc() + chrono::Duration::minutes(minutes))
         .format("%Y-%m-%dT%H:%M:%SZ")
@@ -241,6 +248,75 @@ async fn test_register_payload_with_https_port() {
     assert_eq!(keys.len(), 9, "champ frontend_https_port ajouté en dernier");
     assert_eq!(keys.last().unwrap().as_str(), "frontend_https_port");
     assert_eq!(body["frontend_https_port"], 4251);
+}
+
+// ---------------------------------------------------------------------------
+// Task 1 — écritures atomiques (tmp+rename) : credentials + aucun résidu tmp
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn test_save_credentials_atomic_0600() {
+    // Squelette du plan adapté au harness : `save_credentials_to_file` est une
+    // méthode privée de Registry → déclenchée via register() (wiremock).
+    let server = MockServer::start().await;
+    mount_register(&server, register_ok_template("cid", "sec", false)).await;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cfg = test_config(&server.uri(), &[]);
+    let registry = registry_for(cfg.clone(), dir.path());
+    registry.register().await.expect("register ok");
+
+    let path = dir.path().join(".hub_credentials");
+    assert_eq!(
+        fs::read_to_string(&path).expect("lire credentials"),
+        format!("cid\nsec\n{}", cfg.app_version()),
+        "3 lignes : client_id\\nclient_secret\\nversion"
+    );
+    #[cfg(unix)]
+    {
+        let mode = fs::metadata(&path).expect("metadata").permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+    let leftovers: Vec<String> = fs::read_dir(dir.path())
+        .expect("lire dir")
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .filter(|n| n.contains(".tmp."))
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "pas de fichier .tmp.<pid> résiduel : {leftovers:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_save_credentials_replaces_file_atomically() {
+    // Fenêtre non atomique interdite : la réécriture doit REMPLACER l'entrée
+    // (rename, nouvelle inode) et non tronquer le fichier en place — sinon un
+    // lecteur concurrent (autre instance sur le volume partagé) peut lire un
+    // contenu moitié-écrit ou déchiré.
+    let server = MockServer::start().await;
+    mount_register(&server, register_ok_template("cid-2", "sec-2", false)).await;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cfg = test_config(&server.uri(), &[]);
+    write_credentials_file(dir.path(), "old-cid\nold-sec\n1.2.2");
+    let path = dir.path().join(".hub_credentials");
+    let inode_before = inode_of(&path);
+
+    let registry = registry_for(cfg.clone(), dir.path());
+    registry.register().await.expect("re-register (version ≠)");
+
+    assert_eq!(
+        fs::read_to_string(&path).expect("lire credentials"),
+        format!("cid-2\nsec-2\n{}", cfg.app_version())
+    );
+    assert_ne!(
+        inode_of(&path),
+        inode_before,
+        "remplacement atomique attendu (tmp+rename) — le fichier ne doit \
+         jamais être tronqué en place"
+    );
 }
 
 // ---------------------------------------------------------------------------

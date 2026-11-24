@@ -595,7 +595,9 @@ impl HubAuth {
     // -- cache disque ----------------------------------------------------------
 
     /// Sauvegarde `{"keys":…, "cached_at":iso, "hub_url":…}` — parité
-    /// `_save_key_to_persistent_cache`.
+    /// `_save_key_to_persistent_cache`. Écriture atomique : tmp
+    /// `<cible>.tmp.<pid>` dans le même répertoire puis rename (un lecteur
+    /// concurrent sur un volume partagé ne lit jamais un JSON déchiré).
     fn save_persistent_cache(&self, keys: &[Value]) -> bool {
         if let Some(parent) = self.cache_path.parent() {
             if let Err(err) = std::fs::create_dir_all(parent) {
@@ -608,11 +610,34 @@ impl HubAuth {
             "cached_at": self.clock.now_utc().to_rfc3339(),
             "hub_url": self.config.hub_api_internal_url(),
         });
+        let write = |content: String| -> std::io::Result<()> {
+            use std::io::Write;
+            let mut tmp_name = self
+                .cache_path
+                .file_name()
+                .unwrap_or_default()
+                .to_os_string();
+            tmp_name.push(format!(".tmp.{}", std::process::id()));
+            let tmp = self.cache_path.with_file_name(tmp_name);
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&tmp)?;
+            file.write_all(content.as_bytes())?;
+            file.sync_all().ok();
+            drop(file);
+            if let Err(err) = std::fs::rename(&tmp, &self.cache_path) {
+                // Jamais de résidu tmp en cas d'échec du rename.
+                let _ = std::fs::remove_file(&tmp);
+                return Err(err);
+            }
+            Ok(())
+        };
         match serde_json::to_string_pretty(&cache_data)
-            .map_err(|err| err.to_string())
-            .and_then(|content| {
-                std::fs::write(&self.cache_path, content).map_err(|e| e.to_string())
-            }) {
+            .map_err(|err| std::io::Error::other(err.to_string()))
+            .and_then(write)
+        {
             Ok(()) => {
                 info!(
                     "✅ Cache JWKS persistant sauvegardé: {}",

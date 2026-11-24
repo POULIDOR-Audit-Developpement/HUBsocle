@@ -344,14 +344,21 @@ impl Registry {
         let write = || -> std::io::Result<()> {
             use std::io::Write;
             use std::os::unix::fs::OpenOptionsExt;
-            // mode 0600 posé DÈS la création (pas de fenêtre 0644) — parité
-            // os.open(..., 0o600) du socle.
+            // Écriture atomique : tmp `<cible>.tmp.<pid>` dans le MÊME
+            // répertoire, puis rename (remplacement POSIX atomique même FS) —
+            // un lecteur concurrent (autre instance sur le volume partagé)
+            // ne voit jamais un fichier tronqué/moitié-écrit. Parité
+            // os.open(tmp, 0o600) + os.replace(tmp, cible) du socle.
+            let mut tmp_name = path.file_name().unwrap_or_default().to_os_string();
+            tmp_name.push(format!(".tmp.{}", std::process::id()));
+            let tmp = path.with_file_name(tmp_name);
+            // mode 0600 posé DÈS la création du tmp (pas de fenêtre 0644).
             let mut file = std::fs::OpenOptions::new()
                 .write(true)
                 .create(true)
                 .truncate(true)
                 .mode(0o600)
-                .open(&path)?;
+                .open(&tmp)?;
             // 3e ligne = version au moment de l'enregistrement effectif.
             write!(
                 file,
@@ -361,6 +368,12 @@ impl Registry {
                 stored.version.clone().unwrap_or_default()
             )?;
             file.sync_all().ok();
+            drop(file);
+            if let Err(err) = std::fs::rename(&tmp, &path) {
+                // Jamais de résidu tmp en cas d'échec du rename.
+                let _ = std::fs::remove_file(&tmp);
+                return Err(err);
+            }
             Ok(())
         };
         match write() {
