@@ -304,31 +304,38 @@ impl Registry {
 
     // -- fichier credentials (3 lignes, 0600) ------------------------------
 
-    fn load_credentials_from_file(&self) -> bool {
+    fn read_credentials_file(&self) -> Option<StoredCredentials> {
         let path = self.credentials_path();
         let Ok(content) = std::fs::read_to_string(&path) else {
-            return false;
+            return None;
         };
         // Parité : lecture().strip().split('\n'), >= 2 lignes requises.
         let mut parts = content.trim().split('\n');
         let client_id = parts.next().unwrap_or_default().to_string();
         let client_secret = parts.next().unwrap_or_default().to_string();
         if client_id.is_empty() || client_secret.is_empty() {
-            return false;
+            return None;
         }
         // Fichier legacy (2 lignes) : version inconnue → None → re-register.
         let version = parts
             .next()
             .filter(|v| !v.is_empty())
             .map(|v| v.to_string());
-        debug!("📂 Credentials chargés depuis {}", path.display());
-        self.set_stored(StoredCredentials {
+        Some(StoredCredentials {
             client_id,
             client_secret,
             version,
             access_token: None,
             token_expires_at: None,
-        });
+        })
+    }
+
+    fn load_credentials_from_file(&self) -> bool {
+        let Some(stored) = self.read_credentials_file() else {
+            return false;
+        };
+        debug!("📂 Credentials chargés depuis {}", self.credentials_path().display());
+        self.set_stored(stored);
         true
     }
 
@@ -746,10 +753,55 @@ impl Registry {
     /// — le Hub fait tourner le secret si le SA existe. 200 sans secret →
     /// fallback legacy regenerate-secret ; 404 → purge + register frais.
     /// Parité `_recover_credentials`.
+    ///
+    /// Anti-course multi-instances : sous `resync_lock` ET après acquisition du
+    /// flock fichier, RELIRE le fichier credentials partagé ; si le
+    /// `client_secret` lu diffère de celui détenu en mémoire (une autre
+    /// instance a resync avant nous), ADOPTER les credentials du fichier sans
+    /// AUCUN appel réseau (le re-register ré-émettrait un secret et
+    /// invaliderait l'autre instance). Sinon (fichier = mémoire = secret
+    /// périmé) → chaîne actuelle de rotation.
     pub async fn recover_credentials(&self) -> Result<Credentials> {
         // Lock anti-régénérations concurrentes (parité _resync_lock).
         let _guard = self.resync_lock.lock().await;
         debug!("🔐 Lock acquis pour régénération des credentials");
+
+        // flock `storage/.hub_register.lock` : sérialise les resyncs des
+        // instances partageant le volume (la 2ᵉ relit le fichier APRÈS la 1ᵉʳᵉ
+        // et adopte). Skippé en cascade register()→do_register→recover : le
+        // lock fichier est déjà détenu par l'appelant (flag ré-entrance).
+        let _file_lock = if self.register_in_progress.load(Ordering::SeqCst) {
+            None
+        } else {
+            Some(self.acquire_register_lock().await)
+        };
+
+        // Adoption sans réseau : le fichier partagé contient des credentials
+        // plus fraîches que la mémoire (autre instance a resync avant nous).
+        if let Some(shared) = self.read_credentials_file() {
+            let differs = self
+                .stored_clone()
+                .map(|current| shared.client_secret != current.client_secret)
+                .unwrap_or(true);
+            if differs {
+                info!(
+                    "🔁 Credentials plus récentes détectées dans le fichier partagé \
+                     — adoption sans appel réseau (slug: {})",
+                    self.config.app_slug
+                );
+                self.set_stored(shared);
+                *self
+                    .last_resync_attempt
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(self.clock.now_utc());
+                let count = self.resync_count.fetch_add(1, Ordering::SeqCst) + 1;
+                info!(
+                    "✅ Credentials adoptées depuis le fichier partagé pour '{}' (resync #{count})",
+                    self.config.app_slug
+                );
+                return Ok(self.stored_clone().expect("état adopté").credentials());
+            }
+        }
 
         let payload = self.register_payload();
         let url = format!("{}/api/apps/register", self.config.hub_api_internal_url());
