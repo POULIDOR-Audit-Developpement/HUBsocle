@@ -320,6 +320,36 @@ async fn test_save_credentials_replaces_file_atomically() {
 }
 
 // ---------------------------------------------------------------------------
+// Task 2 — surcharge env HUB_CLIENT_STORAGE_DIR du dossier storage de base
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_resolve_storage_base_env_override() {
+    // Helper pur testé en séquence dans un SEUL thread (pas de serial_test) :
+    // aucun autre test ne lit cette variable, donc aucune course d'env.
+    std::env::set_var("HUB_CLIENT_STORAGE_DIR", "/tmp/hub-test-x");
+    assert_eq!(
+        hub_client::registry::resolve_storage_base(),
+        PathBuf::from("/tmp/hub-test-x"),
+        "env défini et non vide → surcharge"
+    );
+    std::env::remove_var("HUB_CLIENT_STORAGE_DIR");
+    assert_eq!(
+        hub_client::registry::resolve_storage_base(),
+        PathBuf::from("/app/storage"),
+        "env absent → défaut conteneur inchangé"
+    );
+    // Parité `or` Python : unset OU vide → défaut.
+    std::env::set_var("HUB_CLIENT_STORAGE_DIR", "");
+    assert_eq!(
+        hub_client::registry::resolve_storage_base(),
+        PathBuf::from("/app/storage"),
+        "env vide → défaut conteneur inchangé"
+    );
+    std::env::remove_var("HUB_CLIENT_STORAGE_DIR");
+}
+
+// ---------------------------------------------------------------------------
 // Self-heal : chaîne complète 409 / 200-sans-secret (I1, parité L588-604)
 // ---------------------------------------------------------------------------
 

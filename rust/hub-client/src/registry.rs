@@ -221,7 +221,7 @@ pub struct Registry {
 
 impl Registry {
     pub fn new(config: Arc<Config>) -> Registry {
-        let storage_dir = select_storage_dir(PathBuf::from(DEFAULT_STORAGE_DIR));
+        let storage_dir = select_storage_dir(resolve_storage_base());
         Registry {
             config,
             storage_dir,
@@ -991,6 +991,23 @@ impl Drop for RegisterLockGuard {
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
+
+/// Dossier storage de base : `HUB_CLIENT_STORAGE_DIR` si défini et non vide
+/// (surcharge déploiement — volume partagé multi-instances), sinon
+/// `/app/storage` (défaut conteneur inchangé). Parité
+/// `_select_storage_dir(Path(os.environ.get("HUB_CLIENT_STORAGE_DIR")
+/// or "/app/storage"))`. La probe d'écriture + fallback `/tmp` restent dans
+/// [`select_storage_dir`] — toujours passer par
+/// `select_storage_dir(resolve_storage_base())`.
+pub fn resolve_storage_base() -> PathBuf {
+    match std::env::var("HUB_CLIENT_STORAGE_DIR") {
+        Ok(dir) if !dir.is_empty() => {
+            info!("📁 Storage dir depuis HUB_CLIENT_STORAGE_DIR: {dir}");
+            PathBuf::from(dir)
+        }
+        _ => PathBuf::from(DEFAULT_STORAGE_DIR),
+    }
+}
 
 /// Dossier storage utilisable : `primary` si un fichier peut réellement y être
 /// créé, sinon `/tmp` (probe réel — mkdir seul ne détecte PAS un répertoire
