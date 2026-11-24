@@ -1,6 +1,6 @@
 {
   "name": "@poulidor/hub-socle",
-  "version": "2.39.0",
+  "version": "2.40.0",
   "description": "Socle frontend POULIDOR : contexts, hooks, composants Hub (auth, SSE, M2M)",
   "type": "module",
   "main": "src/index.js",
@@ -25,5 +25,7 @@
     "@tanstack/react-query": "^5.62.0",
     "lucide-react": "^0.460.0"
   },
-  "files": ["src"]
+  "files": [
+    "src"
+  ]
 }

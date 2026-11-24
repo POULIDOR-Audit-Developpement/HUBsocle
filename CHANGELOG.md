@@ -1,3 +1,32 @@
+## [2.40.0] - 24 novembre 2026
+
+### 📣 Pour les utilisateurs
+
+- **Corrigé** : les applications lançant plusieurs instances (API + workers) ne s'invalident plus
+  mutuellement leurs identifiants au démarrage — fini les fausses alertes d'erreur au boot.
+- **Amélioré** : la réinscription d'une application qui prouve son identité ne régénère plus son
+  secret inutilement ; les mises à jour de version/URL s'appliquent sans rotation.
+
+### ⚡ registry multi-instances : parité Rust/Python anti-course d'identité
+
+- hub-client (Rust) : écritures atomiques (tmp+rename, 0600 posé à la création) du fichier
+  credentials et du cache JWKS ; tmp unique inter-conteneurs `.tmp.<pid>.<uuid4>`, purge du
+  résidu sur tout échec (open/write/rename).
+- hub-client (Rust) : `resolve_storage_base()` + env `HUB_CLIENT_STORAGE_DIR` (défaut
+  `/app/storage` inchangé — apps mono-instance non affectées).
+- hub-client (Rust) : `recover_credentials` sous flock fichier avec adoption du fichier partagé
+  (secret fichier ≠ mémoire → adoption sans réseau ; suppression de la ré-émission croisée au
+  boot N instances) ; skip du flock en cascade register (anti auto-deadlock, flag
+  `register_in_progress`).
+- hub-client (Rust) : register idempotent — `REGISTER_IDEMPOTENT_HEADER = "X-Hub-Register-Idempotent"`
+  envoyé sur chaque POST register (y compris resync) ; réponse `secret_rotated:false` top-level
+  → conservation des credentials (aucun save, aucun recover/regenerate).
+- hub_socle (Python) : parité stricte des 5 points ci-dessus ; flock resync déporté hors event
+  loop (`asyncio.to_thread`) ; `_sync_state_to_hub` skippé sur le chemin « inchangé » ;
+  cooldown extrait `_RESYNC_COOLDOWN_SECONDS = 30` (ex-30 codé en dur).
+- Tests : 139 Rust (wiremock — inode-probe d'atomicité, contention event loop calibrée, adoption
+  fichier partagé, branches idempotentes) + 442 Python verts.
+
 ## [2.39.0] - 21 novembre 2026
 
 ### ⚡ styles.css livré avec le socle — contrat CSS explicite des composants frontend
