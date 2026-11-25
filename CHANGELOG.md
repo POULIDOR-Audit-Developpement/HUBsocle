@@ -840,7 +840,7 @@ workers absorbé sous pin `sqlalchemy>=2.0.25,<2.1` (maintenu).
 
 ### ⚡ Ajouté : socle — hub_transfert opt-in + M2M binaire (miroir template)
 
-- **Module `hub_transfert` (opt-in)** : client du service partagé `exemple-app` —
+- **Module `hub_transfert` (opt-in)** : client du service partagé de transfert de fichiers —
   `upload_file` (push flux + upload chunké au-dessus de 50 Mo), `download_file`
   (streaming), `list_flux`, `transfer_status`, `wait_transfer`. Désactivé par
   défaut (`HUB_TRANSFERT_ENABLED=false`), erreurs `HubTransfertError`/`HubTransfertDisabledError`.

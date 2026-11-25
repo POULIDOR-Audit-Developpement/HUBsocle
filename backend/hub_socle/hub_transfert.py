@@ -2,7 +2,7 @@
 # Copyright (C) 2026 POULIDOR Audit & Développement (Valérian Poulidor)
 
 """
-Client Hub Transfert (service partagé `exemple-app`) — module OPT-IN.
+Client Hub Transfert (service partagé de transfert de fichiers) — module OPT-IN.
 
 Activé par `HUB_TRANSFERT_ENABLED=true` (défaut : désactivé, pattern VPN).
 Réutilise le singleton `hub_client` : discovery du service, token M2M,
