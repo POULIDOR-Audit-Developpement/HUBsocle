@@ -29,7 +29,7 @@ WORKDIR /app
 # optent via compose (user: "0" + cap_add CHOWN/SETUID/SETGID) ; inutilisé
 # en mode par défaut.
 RUN apt-get update && apt-get install -y libpq5 curl gosu \
-      # Weasyprint (reçus PDF exemple-app) : libs système Pango/Cairo + polices
+      # Weasyprint (reçus PDF d'exemple-app) : libs système Pango/Cairo + polices
       && apt-get install -y --no-install-recommends \
            libpango-1.0-0 libpangoft2-1.0-0 libharfbuzz0b libcairo2 \
            libgdk-pixbuf-2.0-0 fontconfig fonts-dejavu-core \

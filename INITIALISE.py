@@ -6,7 +6,7 @@
 INITIALISE v2 — Générateur d'apps fines sur socle POULIDOR.
 
 Génère une application fine clé en main, conforme au pattern validé en
-production (pilote exemple-app, durci par le canari `canary-socle`,
+production (pilote `exemple-app`, durci par le canari `canary-socle`,
 socle 2.22.5) — cf. docs/REFERENCE-APP-FINE.md :
 
   - backend mince : register_settings_extra AVANT imports de routes,
@@ -102,7 +102,7 @@ ITEMS_MAX_NAME_LENGTH_DEFAULT = 120
 
 
 # ==================================================================
-# TEMPLATES EMBARQUÉS — dérivés du canari (sources : APPS/exemple-app
+# TEMPLATES EMBARQUÉS — dérivés du canari (sources : app pilote
 # + docs/REFERENCE-APP-FINE.md). Substitutions par jetons __X__ via
 # render() (jamais f-strings : les templates contiennent des braces
 # JS/CSS/Python) — tokens disponibles : __NAME__ __slug__ __DESCRIPTION__
