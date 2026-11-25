@@ -1,3 +1,10 @@
+## [2.40.1] - 25 novembre 2026
+### ⚡ Neutralisation open source : valeurs d'exemple dans le code, les tests et la documentation
+- Valeurs réelles (adresses IP, noms d'hôtes, identifiants de clients, slugs d'applications
+  privées) remplacées par des valeurs d'exemple (32 fichiers). Aucune valeur du parc ne
+  subsiste dans les fichiers suivis (garde `oss-guard` du méta-repo ; exceptions documentées
+  dans `.oss-guard-allow` pour les références fonctionnelles volontairement conservées).
+- Aucune modification fonctionnelle du runtime ; tests : 442 passed.
 ## [2.40.0] - 24 novembre 2026
 
 ### 📣 Pour les utilisateurs
