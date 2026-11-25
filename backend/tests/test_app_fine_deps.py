@@ -33,9 +33,9 @@ REQUIRED_RUNTIME_DEPS = [
     # Rendu Word des apps fines (exemple-app : document_generator.py,
     # `from docx import Document`) — vague B8.
     "python-docx",
-    # Export XLS 97-2003 (exemple-app-v3) — vague 5.
+    # Export XLS 97-2003 d'une app fine (mon-app) — vague 5.
     "xlwt",
-    # Polygones GeoJSON (exemple-app-api-v3, backend/matching/) — vague 6.
+    # Polygones GeoJSON (exemple-app, backend/matching/) — vague 6.
     "shapely",
 ]
 

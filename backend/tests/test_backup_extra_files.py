@@ -5,7 +5,7 @@
 Tests du registre register_backup_extra_files — fichiers hors DB/uploads
 embarqués dans le ZIP de backup sous extra/<arcname>.
 
-Cas d'usage : état fichier utile hors base et hors storage (ex. Nominatim
+Cas d'usage : état fichier utile hors base et hors storage (ex. exemple-app
 /app/storage/coverage_state.json). Le backup générique ne le voyait pas.
 """
 import pytest
