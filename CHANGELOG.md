@@ -63,8 +63,8 @@
 - `Header` : prop optionnelle `title` (override) et fallback
   `appName` → `appSlug` → `Hub App`, à la place du libellé template codé en
   dur (l.28 depuis la création du composant).
-- Toutes les apps fines (template, horaires, …) affichent leur nom réel sans
-  fork du composant ; les apps à Header forké (exemple-app, Nominatim) ne sont
+- Toutes les apps fines (template, mon-app, …) affichent leur nom réel sans
+  fork du composant ; les apps à Header forké (exemple-app-1, exemple-app-2) ne sont
   pas impactées.
 
 ## [2.37.2] - 18 novembre 2026
@@ -236,7 +236,7 @@ Format Keep a Changelog, versioning SemVer. VERSION = source de vérité.
 ### Added
 
 - **Deps métier apps fines (offline-first, vague 6)** — `shapely`
-  (polygones GeoJSON secteurs/communes, exemple-app-api-v3
+  (polygones GeoJSON secteurs/communes, exemple-app
   `backend/matching/` : union/intersections de périmètres). Bornes
   `>=2.0.0,<3.0` ; wheel manylinux : libgeos embarquée, aucune lib
   système ajoutée à l'image. Rappel offline-first : une app fine ne
@@ -278,7 +278,7 @@ Format Keep a Changelog, versioning SemVer. VERSION = source de vérité.
 ### Added
 
 - **Deps métier apps fines (offline-first, vague 5)** — `xlwt`
-  (export XLS Excel 97-2003, exemple-app-v3 `GET /api/employees/export`).
+  (export XLS Excel 97-2003 d'une app fine, mon-app).
   Bornes = requirements.txt qualifié de l'app fork source
   (`xlwt>=1.3.0,<2.0`, à côté de `xlrd` lecture). Rappel offline-first :
   une app fine ne fait AUCUN pip install au build — toute dep demandée par
@@ -289,7 +289,7 @@ Format Keep a Changelog, versioning SemVer. VERSION = source de vérité.
 ### Added
 
 - **Deps métier apps fines (offline-first, vague 4)** — `reportlab`
-  (génération PDF courriers devis/contrat, exemple-V2). L'app utilisait
+  (génération PDF courriers devis/contrat, exemple-app). L'app utilisait
   `PyPDF2` (obsolète) → imports migrés vers `pypdf` (déjà socle). Bornes =
   requirements.txt qualifié de l'app fork source. Rappel offline-first :
   une app fine ne fait AUCUN pip install au build — toute dep demandée par
@@ -300,10 +300,10 @@ Format Keep a Changelog, versioning SemVer. VERSION = source de vérité.
 ### Added
 
 - **Deps métier apps fines (offline-first, vague 3)** — `Pillow` +
-  `Jinja2` + `weasyprint` (reçus PDF de exemple-app ; libs système
+  `Jinja2` + `weasyprint` (reçus PDF d'exemple-app ; libs système
   Pango/Cairo/fontes ajoutées à l'image `poulidor/socle-api`) et
   `redis[hiredis]` + `deepdiff` (cache L2 partagé / SSE delta — cadrage
-  exemple-app). Bornes = requirements.txt qualifiés des apps forks
+  mon-app). Bornes = requirements.txt qualifiés des apps forks
   sources. Rappel offline-first : une app fine ne fait AUCUN pip install
   au build — toute dep demandée par une app migre en runtime du socle.
 
@@ -314,7 +314,7 @@ Format Keep a Changelog, versioning SemVer. VERSION = source de vérité.
 - **Deps métier apps fines (offline-first, vague 2)** — `numpy` +
   `scipy>=1.13,<1.18` (pin kstest du profilage) + `odfpy` (exemple-app,
   datasets & génération anonymisée) et `pypdf` (fusion PDF à l'envoi,
-  exemple-app). Bornes = requirements.txt qualifiés des apps forks
+  mon-app). Bornes = requirements.txt qualifiés des apps forks
   sources. Rappel offline-first : une app fine ne fait AUCUN pip install au
   build — toute dep demandée par une app migre en runtime du socle.
 
@@ -325,7 +325,7 @@ Format Keep a Changelog, versioning SemVer. VERSION = source de vérité.
 - **Deps métier apps fines (offline-first, vague B8)** — `extract-msg`
   (parsing des .msg pour la preview des pièces dépositoire scanner —
   exemple-app) et `lxml` (préservation de la structure DOCX au
-  remplacement de balises — exemple-app, document_generator). Bornes =
+  remplacement de balises — mon-app, document_generator). Bornes =
   requirements.txt qualifiés des apps forks sources. Rappel offline-first :
   une app fine ne fait AUCUN pip install au build — toute dep demandée par
   une app migre en runtime du socle.
@@ -375,7 +375,7 @@ Format Keep a Changelog, versioning SemVer. VERSION = source de vérité.
   `(msgData || []).filter` levait un TypeError à chaque chargement authentifié
   (`Messages: impossible de charger les messages` en console sur toutes les
   apps fines), et le bandeau `MessageBanner` ne se peuplait jamais.
-  Compat liste brute conservée. Détecté par l'E2E prod de exemple-app 1.1.2.
+  Compat liste brute conservée. Détecté par l'E2E prod d'exemple-app 1.1.2.
 
 ## [2.34.1] - 9 novembre 2026
 
@@ -387,7 +387,7 @@ Format Keep a Changelog, versioning SemVer. VERSION = source de vérité.
 
 ### Added
 
-- Dep runtime **`python-docx>=1.1.0,<2.0`** (deps métier d'apps fines, offline-first) — requis par le rendu Word de exemple-app (`document_generator.py`, `from docx import Document`), embarqué dans l'image `poulidor/socle-api` (aucun `pip install` possible au build d'une app fine)
+- Dep runtime **`python-docx>=1.1.0,<2.0`** (deps métier d'apps fines, offline-first) — requis par le rendu Word d'exemple-app (`document_generator.py`, `from docx import Document`), embarqué dans l'image `poulidor/socle-api` (aucun `pip install` possible au build d'une app fine)
 - Test garde `test_app_fine_deps.py` : `python-docx` ajouté à `REQUIRED_RUNTIME_DEPS` + test d'import fonctionnel
 
 ### Fixed
@@ -400,7 +400,7 @@ Format Keep a Changelog, versioning SemVer. VERSION = source de vérité.
 
 | Élément | Détail |
 |---------|--------|
-| **docs/code/tests** | 20 fichiers : `exemple-app`→`app-exemple`, `exemple-app`→`app-exemple-d`, `exemple-app`→`app-exemple`, `exemple-app`→`APP_EXEMPLE_E`, slugs `salarie*`→`mon-api` — commentaires, docstrings, fixtures de tests, `INITIALISE.py`, Dockerfile |
+| **docs/code/tests** | 20 fichiers : noms d'applications privées remplacés par des valeurs génériques (`app-exemple`, `app-exemple-d`, `mon-api`…) — commentaires, docstrings, fixtures de tests, `INITIALISE.py`, Dockerfile |
 | **storage/** | `hub_jwks_cache.json` détracké (cache runtime, se régénère au boot) + `storage/` gitigné |
 | **README** | renvoi spec interne neutralisé, badge/footer à jour |
 | **Community files** | `SECURITY.md` + `CONTRIBUTING.md` ajoutés |
@@ -466,7 +466,7 @@ Format Keep a Changelog, versioning SemVer. VERSION = source de vérité.
 
 - **`register_backup_extra_files([{path, arcname, required}])`** (exporté par
   `hub_socle`) : l'app déclare des fichiers utiles hors DB et hors uploads
-  (cas Nominatim : `/app/storage/coverage_state.json`). Validation stricte à
+  (cas exemple-app : `/app/storage/coverage_state.json`). Validation stricte à
   l'enregistrement : arcname sans traversal/dupliqué (`[A-Za-z0-9._-]`),
   path obligatoire — `ValueError` sinon.
 - **Backup** : chaque extra existant est streamé dans le ZIP sous
@@ -504,9 +504,9 @@ Première montée de socle testée en rollout sur l'ensemble des apps fines
 
 ## [2.30.6] - 1er novembre 2026
 
-### 📄 Docs — REX migrations exports 0.5.x + exemple-app 0.22.0 (REFERENCE-APP-FINE)
+### 📄 Docs — REX migrations exemple-app 0.5.x + mon-app 0.22.0 (REFERENCE-APP-FINE)
 
-Capitalisation des migrations app fine exports et exemple-app (vague B8) :
+Capitalisation des migrations app fine exemple-app et mon-app (vague B8) :
 
 - **§2** : pattern tâche asyncio métier (scheduler/worker/sync périodique) —
   `create_task` dans `lifespan_extra`, `cancel` + `await` au `finally`.
@@ -526,7 +526,7 @@ Capitalisation des migrations app fine exports et exemple-app (vague B8) :
 
 ### ⚡ Upstream exemple-app — CatchExceptionsMiddleware + cors_methods (pré-requis migration app fine)
 
-Porté de exemple-app 0.21.3 (upstream vague B8, avant sa migration app fine) :
+Porté d'exemple-app 0.21.3 (upstream vague B8, avant sa migration app fine) :
 
 - **`hub_socle/middlewares.py`** : `CatchExceptionsMiddleware` — une exception
   non gérée renvoie un **500 JSON** retraversé par CORS (en-têtes présents).
@@ -551,14 +551,14 @@ Les deps de test (`pytest`, `pytest-asyncio`, `pytest-cov`, `pytest-xdist`,
 (environnement fidèle à la prod), et l'offline-first interdit tout
 `pip install` au build d'une app fine. La section `dev` du `pyproject` est
 supprimée (l'install editable du socle apporte tout). Gap détecté par la
-migration `exports` — le canari avait la même cible cassée. Coût image :
+migration `exemple-app` — le canari avait la même cible cassée. Coût image :
 ~6 Mo.
 
 ## [2.30.3] - 31 octobre 2026
 
-### 📦 Upstream deps — croniter + respx + pytest-xdist (pré-requis migration exports)
+### 📦 Upstream deps — croniter + respx + pytest-xdist (pré-requis migration exemple-app)
 
-Ajout de dépendances au paquet `hub-socle` portées par l'app `exports` 0.4.2
+Ajout de dépendances au paquet `hub-socle` portées par l'app `exemple-app` 0.4.2
 (upstream vague B8, avant sa migration app fine) :
 
 - **Runtime** : `croniter>=2.0.0,<4.0` — parsing/évaluation des cron du
@@ -636,7 +636,7 @@ Capitalisation de la migration app fine exemple-app 0.17.0 (vague B8) :
 
 ## [2.29.0] - 30 octobre 2026
 
-### ⚡ Upstream des extensions téléphonie + exemple-app (pré-requis vague B8-1)
+### ⚡ Upstream des extensions d'exemple-app + mon-app (pré-requis vague B8-1)
 
 Les deux apps de la première vague de migration app fine portaient des
 correctifs/extensions génériques — elles vivent désormais au socle, chacune
@@ -646,7 +646,7 @@ avec ses tests portés (suite 323 → 342).
   en ordre topologique INVERSE avec savepoint par DELETE — un parent
   supprimé avant ses enfants ne viole plus la FK et n'abort plus la
   transaction PostgreSQL entière (bugs exemple-app 06/09 et
-  exemple-app 24/10). `fk_deps` calculé une seule fois avant le clear
+  mon-app 24/10). `fk_deps` calculé une seule fois avant le clear
   et réutilisé pour l'ordre d'import.
 - **`require_role_or_service(min_role)`** (`auth.py`) : endpoints accessibles
   aux users avec le rôle requis ET aux service accounts M2M. Fail-closed
@@ -657,7 +657,7 @@ avec ses tests portés (suite 323 → 342).
 - **`hub_client.resolve_service_slug(base_slug)`** : résolution des slugs
   suffixés par environnement (`mon-app` → `mon-app-lab` en lab),
   préférence au suffixe de APP_SLUG, cache — sans elle les syncs
-  inter-apps sont silencieusement inopérants en lab (port exemple-app).
+  inter-apps sont silencieusement inopérants en lab (port mon-app).
 - **Credentials M2M depuis l'env** (`hub_client` + `config`) : fallback
   `M2M_CLIENT_ID`/`M2M_CLIENT_SECRET` quand aucun fichier credentials —
   version inconnue → register complet au premier boot (port exemple-app).
@@ -868,7 +868,7 @@ workers absorbé sous pin `sqlalchemy>=2.0.25,<2.1` (maintenu).
   wiring `_import_table_data` vérifié par capture des params driver) ;
   suite complète **203 passed**.
 - Détecté en conditions réelles par les tests de transfert des bancs
-  (2026-09-13) sur `exemple-app`, `exemple-app`, `exemple-app`.
+  (2026-09-13) sur `exemple-app-1`, `exemple-app-2` et `exemple-app-3`.
 
 ## [2.23.3] - 12 septembre 2026
 
