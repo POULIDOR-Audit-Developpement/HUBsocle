@@ -78,7 +78,7 @@ EXCLUDED_TABLES = {
 
 # ============================================================
 # EXTRAS DE BACKUP — fichiers hors DB et hors uploads embarqués
-# sous extra/<arcname> (ex. état fichier métier : Nominatim
+# sous extra/<arcname> (ex. état fichier métier : exemple-app
 # /app/storage/coverage_state.json). L'app déclare ses fichiers au
 # boot ; le backup les stream, le restore les réécrit.
 # ============================================================

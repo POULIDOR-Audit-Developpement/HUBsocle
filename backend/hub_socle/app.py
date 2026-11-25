@@ -123,7 +123,7 @@ def create_app(
 
     cors_methods : liste allow_methods du CORSMiddleware (défaut
     GET/POST/PUT/DELETE/OPTIONS) — une app qui expose du PATCH passe sa
-    propre liste (porté de exemple-app 0.21.3).
+    propre liste (porté d'exemple-app 0.21.3).
     """
     if setup_logging:
         from hub_socle.logging_config import setup_logging as _setup_logging
@@ -230,7 +230,7 @@ def create_app(
     # CatchExceptionsMiddleware doit être PLUS INTERNE que CORS : ajouté
     # d'abord, il devient le plus proche de la route — la 500 JSON qu'il
     # produit remonte ensuite dans CORSMiddleware (plus externe) et porte
-    # les en-têtes CORS (porté de exemple-app 0.21.3 ; ordre inversé = 500
+    # les en-têtes CORS (porté d'exemple-app 0.21.3 ; ordre inversé = 500
     # sans en-têtes, masquée côté navigateur).
     from hub_socle.middlewares import CatchExceptionsMiddleware
     app.add_middleware(CatchExceptionsMiddleware)

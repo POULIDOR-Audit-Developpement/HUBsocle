@@ -17,7 +17,7 @@ class CatchExceptionsMiddleware:
     apparaît côté navigateur comme « CORS Missing Allow Origin » et masque
     la vraie panne.
 
-    Porté de exemple-app 0.21.3 (main.py) — upstream vague B8.
+    Porté d'exemple-app 0.21.3 (main.py) — upstream vague B8.
     """
 
     def __init__(self, app):

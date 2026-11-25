@@ -9,7 +9,7 @@ Réutilise le singleton `hub_client` : discovery du service, token M2M,
 client httpx partagé. N'utilise PAS `call_discovered_service` (retour
 JSON forcé, timeout 30 s) : ce module gère du binaire avec timeout dédié.
 
-Contrat dispatch HFT (routes/routes/dispatch_m2m.py) :
+Contrat dispatch M2M du service :
 - POST /api/dispatch/m2m/flux/{flux_id}/push   (multipart: file)
 - GET  /api/dispatch/m2m/flux                  (mes flux)
 - GET  /api/dispatch/m2m/transfers/{id}        (statut)
