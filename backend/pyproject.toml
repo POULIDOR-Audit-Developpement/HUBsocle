@@ -44,7 +44,7 @@ dependencies = [
     "python-dotenv>=1.0.0,<2.0",
     "aiofiles>=23.2.0,<25.0",
     "mcp>=1.0.0,<2.0",
-    # Parsing cron du scheduler métier (exports 0.4.2 — upstream vague B8)
+    # Parsing cron du scheduler métier (exemple-app 0.4.2 — upstream vague B8)
     "croniter>=2.0.0,<4.0",
     "pyyaml>=6.0,<7.0",
     # Deps métier d'apps fines migrées (app-exemple 1.60.0, vague B8) — offline-first :
@@ -54,9 +54,9 @@ dependencies = [
     "pandas>=2.2.3,<3.0",
     "openpyxl>=3.1.5,<4.0",
     "xlrd>=2.0.1,<3.0",
-    # Export XLS 97-2003 (exemple-app-v3, GET /api/employees/export) — vague 5.
+    # Export XLS 97-2003 d'une app fine (mon-app) — vague 5.
     "xlwt>=1.3.0,<2.0",
-    # Polygones GeoJSON secteurs/communes (exemple-app-api-v3, backend/matching/)
+    # Polygones GeoJSON secteurs/communes (exemple-app, backend/matching/)
     # — vague 6. Wheel manylinux : libgeos embarquée, aucune lib système requise.
     "shapely>=2.0.0,<3.0",
     "typer>=0.12.3,<1.0",
@@ -68,7 +68,7 @@ dependencies = [
     # Parsing des .msg (exemple-app : preview des pièces dépositoire
     # scanner — vague B8). Borne = requirements.txt qualifié de l'app fork.
     "extract-msg>=0.55.0,<0.56.0",
-    # Préservation de la structure DOCX au remplacement de balises (exemple-app :
+    # Préservation de la structure DOCX au remplacement de balises (mon-app :
     # services/document_generator.py — vague B8).
     "lxml>=4.9.0,<5.0",
     # Sci/data + parsing ODS (exemple-app : profilage kstest des datasets —
@@ -85,7 +85,7 @@ dependencies = [
     "Pillow>=10.0.0,<12.0",
     "Jinja2>=3.1.0,<4.0",
     "weasyprint>=61.0,<64.0",
-    # Cache L2 Redis + comparaison d'états (exemple-app : cache L2 partagé
+    # Cache L2 Redis + comparaison d'états (mon-app : cache L2 partagé
     # avec le dataplane Rust, SSE delta — cadrage vague 3).
     "redis[hiredis]>=5.0.0,<6.0",
     "deepdiff>=7.0,<9.0",
@@ -93,7 +93,7 @@ dependencies = [
     # faster-whisper — migration socle 11/11/2026). Borne = requirements.txt
     # qualifié de l'app fork ; ctranslate2 (wheel manylinux) requiert libgomp1.
     "faster-whisper>=1.0.3,<2.0",
-    # Génération PDF (exemple-V2 : courriers devis/contrat — vague 4).
+    # Génération PDF (exemple-app : courriers devis/contrat — vague 4).
     # NB : l'app utilisait PyPDF2 (obsolète) → migrée vers pypdf (déjà socle).
     "reportlab>=4.0.0,<5.0",
     # Outils de test embarqués dans l'image runtime : `make test-docker` des
@@ -103,7 +103,7 @@ dependencies = [
     "pytest-asyncio>=0.21.2,<1.0",
     "pytest-cov>=4.1.0,<6.0",
     "pytest-xdist>=3.6.0,<4.0",
-    # Mock httpx — tests des fetchers M2M (exports 0.4.2 — upstream vague B8)
+    # Mock httpx — tests des fetchers M2M (exemple-app 0.4.2 — upstream vague B8)
     "respx>=0.21.0",
 ]
 

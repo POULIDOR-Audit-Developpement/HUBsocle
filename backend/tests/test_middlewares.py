@@ -3,7 +3,7 @@
 
 """Tests des middlewares/options créés par `create_app` (socle 2.30.5).
 
-Porté du comportement exemple-app 0.21.3 (main.py) — upstream vague B8 :
+Porté du comportement d'exemple-app 0.21.3 (main.py) — upstream vague B8 :
 - `CatchExceptionsMiddleware` : une exception non gérée renvoie un 500 JSON
   retraversé par CORS (en-têtes présents) ;
 - `cors_methods` : une app qui expose du PATCH personnalise allow_methods

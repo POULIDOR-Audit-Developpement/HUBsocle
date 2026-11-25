@@ -769,7 +769,7 @@ class HubClient:
 
         Chemin de self-healing : ré-enregistrement trusted (POST /api/apps/register).
         Le Hub fait tourner le secret si le SA existe, ou le recrée s'il a
-        disparu (T1). Sur un Hub legacy sans rotation (ex: exemple pré-H9), le
+        disparu (T1). Sur un Hub legacy sans rotation (ex: hub legacy pré-H9), le
         register répond 200 sans client_secret : on retombe alors sur la voie
         self-service legacy /me/regenerate-secret (X-Slug, whitelist réseau
         Docker) via _recover_credentials_legacy().
@@ -927,7 +927,7 @@ class HubClient:
         """
         Fallback Hub legacy : POST /api/apps/me/regenerate-secret.
 
-        Les Hubs antérieurs à la rotation M2M au register (ex: exemple pré-H9)
+        Les Hubs antérieurs à la rotation M2M au register (ex: hub legacy pré-H9)
         ne retournent jamais le secret au ré-enregistrement ; leur seule voie
         de recovery est regenerate-secret avec X-Slug (ou X-Client-ID),
         autorisé par whitelist IP réseau Docker — sans token M2M.

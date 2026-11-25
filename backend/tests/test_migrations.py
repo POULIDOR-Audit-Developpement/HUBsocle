@@ -116,8 +116,8 @@ class TestCommentApostrophes:
     une chaîne fantôme dans _split_sql_statements (le split s'exécutait AVANT le
     strip des commentaires) : tous les ';' suivants sont avalés, la migration
     part en un seul statement fusionné → asyncpg 'cannot insert multiple
-    commands' → jamais marquée appliquée (bloquant fresh-install, ex. exports
-    003_create_exports / 006_create_export_requests).
+    commands' → jamais marquée appliquée (bloquant fresh-install, cas réel
+    d'une app fine : migrations 003 et 006).
     """
 
     def test_split_ignores_apostrophes_in_comments(self):

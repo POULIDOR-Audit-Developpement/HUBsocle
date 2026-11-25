@@ -106,7 +106,7 @@ def _strip_sql_comments(sql_block: str) -> str:
     commentaire (« d'ingestion ») ouvre sinon une chaîne fantôme dans le
     splitter, qui avale tous les ';' suivants et fusionne la migration entière
     en un statement → échec systématique, migration jamais appliquée
-    (bug 2.30.2 : fresh-install bloquée, ex. exports 003/006).
+    (bug 2.30.2 : fresh-install bloquée, ex. une app fine, migrations 003/006).
     """
     cleaned_lines: list[str] = []
     for line in sql_block.splitlines():
@@ -276,7 +276,7 @@ async def apply_migrations(
             # Strip des commentaires AVANT le split : une apostrophe dans un
             # commentaire (« d'ingestion ») ouvre sinon une chaîne fantôme dans
             # le splitter → tous les ';' avalés → un seul statement fusionné →
-            # migration jamais appliquée (bug 2.30.2, ex. exports 003/006).
+            # migration jamais appliquée (bug 2.30.2, ex. une app fine, migrations 003/006).
             for statement in _split_sql_statements(_strip_sql_comments(sql)):
                 statement = statement.strip()
                 if statement:

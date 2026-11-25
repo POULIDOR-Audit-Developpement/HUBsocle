@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2026 POULIDOR Audit & Développement (Valérian Poulidor)
 
-"""Tests du client hub_transfert (opt-in, endpoints dispatch HFT)."""
+"""Tests du client hub_transfert (opt-in, endpoints dispatch M2M du service)."""
 import httpx
 import pytest
 from unittest.mock import AsyncMock, MagicMock, patch

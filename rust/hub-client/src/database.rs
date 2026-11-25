@@ -90,7 +90,7 @@ pub fn connect_lazy(cfg: &Config) -> PgPool {
 /// commentaire (« d'ingestion ») ouvrirait sinon une chaîne fantôme dans le
 /// splitter, qui avalerait tous les `;` suivants et fusionnerait la migration
 /// entière en un statement → échec systématique, migration jamais appliquée
-/// (bug 2.30.2 : fresh-install bloquée, ex. exports 003/006). Parité
+/// (bug 2.30.2 : fresh-install bloquée, ex. une app fine, migrations 003/006). Parité
 /// `database.py::_strip_sql_comments`.
 pub fn strip_sql_comments(sql_block: &str) -> String {
     let mut cleaned_lines: Vec<String> = Vec::new();
@@ -339,7 +339,7 @@ pub async fn apply_migrations(pool: &PgPool, dirs: Vec<PathBuf>) -> Result<u32> 
         // Strip des commentaires AVANT le split : une apostrophe dans un
         // commentaire (« d'ingestion ») ouvrirait sinon une chaîne fantôme
         // dans le splitter → tous les ';' avalés → un seul statement fusionné
-        // → migration jamais appliquée (bug 2.30.2, ex. exports 003/006).
+        // → migration jamais appliquée (bug 2.30.2, ex. une app fine, migrations 003/006).
         for statement in split_sql_statements(&strip_sql_comments(&sql)) {
             let statement = statement.trim();
             if statement.is_empty() {

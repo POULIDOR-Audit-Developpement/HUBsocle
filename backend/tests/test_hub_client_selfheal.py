@@ -77,7 +77,7 @@ class TestRecoverCredentialsViaRegister:
 
 
 class TestRecoverCredentialsLegacyHub:
-    """Hub legacy (ex: exemple pré-H9, sans rotation T1 au register) : register
+    """Hub legacy (ex: hub legacy pré-H9, sans rotation T1 au register) : register
     répond 200 avec is_new=False et credentials SANS client_secret.
     _recover_credentials doit alors retenter via /me/regenerate-secret
     (X-Slug, voie self-service legacy whitelistée réseau Docker)."""
