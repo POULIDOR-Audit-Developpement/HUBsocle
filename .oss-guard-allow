@@ -1,0 +1,7 @@
+# Exceptions de la garde des valeurs interdites (décision du mainteneur, 25/11/2026) :
+# référence fonctionnelle conservée — slug par défaut du service de transfert (module opt-in hub_transfert).
+# Chemins exacts, un par ligne. Le contenu de ces fichiers n'est pas balayé.
+backend/hub_socle/config.py
+backend/tests/test_hub_transfert.py
+rust/hub-client/src/config.rs
+rust/hub-client/tests/test_config.rs
