@@ -655,7 +655,7 @@ avec ses tests portés (suite 323 → 342).
   étendu : type de token, claim global `service_account`, ou rôle app
   littéral `service` (port exemple-app).
 - **`hub_client.resolve_service_slug(base_slug)`** : résolution des slugs
-  suffixés par environnement (`salarie` → `salarie-exemplelab` en lab),
+  suffixés par environnement (`mon-app` → `mon-app-lab` en lab),
   préférence au suffixe de APP_SLUG, cache — sans elle les syncs
   inter-apps sont silencieusement inopérants en lab (port exemple-app).
 - **Credentials M2M depuis l'env** (`hub_client` + `config`) : fallback
