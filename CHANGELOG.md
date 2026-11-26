@@ -1,3 +1,12 @@
+## [2.40.2] - 26 novembre 2026
+### ⚡ README public mis à jour — URLs voisines vers poulidor-hub, section Mise à jour du déploiement
+- URLs des dépôts voisins vers les dépôts publics poulidor-hub (HUBapp-template, hubctl) ;
+  badge et mentions de version du README alignés sur `VERSION` (2.40.1).
+- Ajout de la section Mise à jour : la mise à jour d'un déploiement passe par la racine du
+  méta-repo POULIDOR (`git fetch upstream` + `merge --ff-only` +
+  `git submodule update --init --recursive`), ce dépôt public étant en lecture seule
+  pour les clients.
+- Aucune modification du runtime.
 ## [2.40.1] - 25 novembre 2026
 ### ⚡ Neutralisation open source : valeurs d'exemple dans le code, les tests et la documentation
 - Valeurs réelles (adresses IP, noms d'hôtes, identifiants de clients, slugs d'applications
