@@ -1,6 +1,6 @@
 # HUBsocle — Socle versionné des applications POULIDOR
 
-![version](https://img.shields.io/badge/version-2.37.1-blue)
+![version](https://img.shields.io/badge/version-2.40.1-blue)
 
 Code de base **mutualisé et versionné** des apps du parc : au lieu de forker
 indéfiniment le template, les applications s'appuient sur un socle commun — paquet pip
@@ -52,13 +52,13 @@ flowchart LR
 ```
 
 - Les **apps existantes** restent des forks de
-  [`HUBapp_TEMPLATE_base`](https://github.com/POULIDOR-Audit-Developpement/HUBapp_TEMPLATE_base)
+  [`HUBapp-template`](https://github.com/poulidor-hub/HUBapp-template)
   ; les nouvelles apps naîtront « fines » via `INITIALISE.py` v2.
 - Une app déclare sa version via `APP_SOCLE_VERSION` dans son `.env`
   (`FROM poulidor/socle-api:${APP_SOCLE_VERSION}` dans son Dockerfile).
 - `./hubctl socle status` affiche la version de socle de chaque app et signale le drift
   ; `./hubctl socle build [--force]` reconstruit les images **en local, offline-first,
-  aucun registre requis** (cf. [Hubctl](https://github.com/POULIDOR-Audit-Developpement/Hubctl)).
+  aucun registre requis** (cf. [Hubctl](https://github.com/poulidor-hub/hubctl)).
 
 ## Démarrage
 
@@ -82,6 +82,20 @@ cd backend && python -m pytest -q     # 28 fichiers de tests
 import { AuthProvider, useApiQuery, MessageBanner } from '@poulidor/hub-socle';
 ```
 
+## Mise à jour
+
+Le socle est consommé par les déploiements via le méta-repo
+[POULIDOR](https://github.com/poulidor-hub/POULIDOR) (sous-module) : la mise à jour
+d'un déploiement passe par sa racine —
+
+```bash
+git fetch upstream
+git merge --ff-only upstream/main
+git submodule update --init --recursive
+```
+
+— ce dépôt public étant en lecture seule pour les clients (GitHub le garantit).
+
 ## CI
 
 - **`test.yml`** (push/PR sur `main`) : pytest backend, build des deux images Docker,
@@ -91,7 +105,7 @@ import { AuthProvider, useApiQuery, MessageBanner } from '@poulidor/hub-socle';
 
 ## Versionnage
 
-`VERSION` fait foi (actuellement 2.36.1), synchronisée vers `hub_socle/__version.py` et
+`VERSION` fait foi (actuellement 2.40.1), synchronisée vers `hub_socle/__version.py` et
 `frontend/package.json` par `scripts/sync_version.py` (job CI `version-sync`).
 Historique : [`CHANGELOG.md`](CHANGELOG.md).
 
