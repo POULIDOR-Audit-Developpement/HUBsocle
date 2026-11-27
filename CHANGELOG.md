@@ -1,3 +1,17 @@
+## [2.40.3] - 27 novembre 2026
+### ⚡ Builds apt silencieux (DEBIAN_FRONTEND=noninteractive)
+- `images/api/Dockerfile` : `ENV DEBIAN_FRONTEND=noninteractive` dans les deux stages
+  (builder + final), chacun avant son premier `RUN apt-get` — l'ENV n'étant pas persistante
+  entre stages. Sans elle, chaque `apt-get install` du build émet des lignes
+  « debconf: unable to initialize frontend: Dialog » (27 lignes au build baseline) :
+  l'export DEBIAN_FRONTEND du script d'installation n'entre pas dans docker build
+  (convention `HUB_base/hub/Dockerfile:8-11` — HUB_base non modifié).
+- `INITIALISE.py` : même ENV dans le template `DOCKERFILE_BACKEND_RUST` (stage runtime,
+  avant le `RUN apt-get update`) ; le builder Rust (cargo) n'a pas d'apt-get. Rien sur
+  `images/web` ni les templates front (Alpine/apk, non concernés).
+- Vérifié : rebuild avec 0 ligne `debconf:` (baseline 27), image fonctionnelle (boot API OK),
+  app jetable générée via `INITIALISE.py --backend rust` porte l'ENV dans `Dockerfile.backend` ;
+  tests socle : 460 passed, 32 skipped.
 ## [2.40.2] - 26 novembre 2026
 ### ⚡ README public mis à jour — URLs voisines vers poulidor-hub, section Mise à jour du déploiement
 - URLs des dépôts voisins vers les dépôts publics poulidor-hub (HUBapp-template, hubctl) ;
