@@ -1,3 +1,13 @@
+## [2.40.4] - 27 novembre 2026
+### 📚 Doc : plancher compose ≥ 5.7.0 pour builder les apps fines (REFERENCE-APP-FINE §5)
+- `docs/REFERENCE-APP-FINE.md` §5, nouveau point 8 « Plancher toolchain » : docker ≥ 29 /
+  buildx ≥ 0.37.2 impose **compose ≥ 5.7.0** pour builder le frontend d'une app fine
+  (entitlements `fs.read` — CVE-2026-93325 / GHSA-gwr2-q96m-6682, sur les contexts
+  `socle:` et le `dockerfile:` hors contexte ; compose ≥ 5.7.0 accorde lui-même ces grants).
+- L'installeur du parc contrôle ce plancher ; remède manuel documenté :
+  `apt-get install --only-upgrade docker-compose-plugin` (repo Docker).
+- Doc seule : aucun changement du runtime, des images ni des templates.
+
 ## [2.40.3] - 27 novembre 2026
 ### ⚡ Builds apt silencieux (DEBIAN_FRONTEND=noninteractive)
 - `images/api/Dockerfile` : `ENV DEBIAN_FRONTEND=noninteractive` dans les deux stages
