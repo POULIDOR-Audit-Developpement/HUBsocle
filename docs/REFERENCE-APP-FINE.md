@@ -213,6 +213,13 @@ from hub_socle.database import Base, get_db
    bandeau de messagerie non stylés dans les apps (corrigé template
    2.39.2 + exemple-app 0.4.1 par duplication ; les vagues
    `migrate-app-template` pourront dédupliquer en important ce fichier).
+8. **Plancher toolchain (docker ≥ 29 / buildx ≥ 0.37.2)** : builder le frontend
+   d'une app fine exige **compose ≥ 5.7.0** — buildx ≥ 0.37.2 enforce les
+   entitlements `fs.read` (CVE-2026-93325 / GHSA-gwr2-q96m-6682) sur les
+   contexts `socle:` et le `dockerfile:` hors contexte, et compose ≥ 5.7.0
+   (PR #14325) est la première version à accorder lui-même ces grants.
+   L'installeur du parc contrôle ce plancher après install ; remède manuel :
+   `apt-get install --only-upgrade docker-compose-plugin` (repo Docker).
 
 ## 6. Docker compose durci
 
