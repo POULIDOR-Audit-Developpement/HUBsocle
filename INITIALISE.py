@@ -821,6 +821,11 @@ WORKDIR /app
 
 # curl : healthcheck compose (/api/health). ca-certificates : stock
 # d'autorités pour le TLS sortant vers le Hub (register / M2M / JWKS).
+# Sans frontend non interactif, chaque `apt-get install` du build émet des
+# lignes « debconf: unable to initialize frontend » — l'export DEBIAN_FRONTEND
+# du script d'installation n'entre pas dans docker build (convention
+# HUB_base/hub/Dockerfile).
+ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update \\
     && apt-get install -y --no-install-recommends curl ca-certificates \\
     && rm -rf /var/lib/apt/lists/*

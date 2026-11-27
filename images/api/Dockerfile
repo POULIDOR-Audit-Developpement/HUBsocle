@@ -4,6 +4,10 @@
 # Image de base API — socle POULIDOR (contexte de build : racine HUBsocle)
 FROM python:3.11-slim AS builder
 WORKDIR /build
+# Sans frontend non interactif, chaque `apt-get install` du build émet des lignes
+# « debconf: unable to initialize frontend » — l'export DEBIAN_FRONTEND du script
+# d'installation n'entre pas dans docker build (convention HUB_base/hub/Dockerfile).
+ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y gcc libpq-dev && rm -rf /var/lib/apt/lists/*
 # backend/ est APLATI dans /build/hub_socle_pkg/ (pyproject.toml à la racine du projet)
 COPY backend/ /build/hub_socle_pkg/
@@ -24,6 +28,10 @@ ARG SOCLE_VERSION=0.0.0
 LABEL org.opencontainers.image.title="poulidor/socle-api"
 LABEL org.opencontainers.image.version="${SOCLE_VERSION}"
 WORKDIR /app
+# Même convention que la stage builder : l'ENV n'est pas persistante entre
+# stages, chaque `apt-get install` émettrait sinon des lignes « debconf:
+# unable to initialize frontend » (cf. HUB_base/hub/Dockerfile).
+ENV DEBIAN_FRONTEND=noninteractive
 # gosu : auto-réparation des volumes root (opt-in) — l'entrypoint socle
 # gère le démarrage root (chown volumes → drop appuser) pour les apps qui
 # optent via compose (user: "0" + cap_add CHOWN/SETUID/SETGID) ; inutilisé

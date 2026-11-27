@@ -222,6 +222,9 @@ def test_rust_mode_generates_expected_tree(tmp_path, template_root):
     assert "rust:1-slim-bookworm" in dockerfile
     assert "debian:bookworm-slim" in dockerfile
     assert "EXPOSE 8000" in dockerfile
+    # Builds apt silencieux : frontend non interactif dans le Dockerfile
+    # généré (l'export du script d'installation n'entre pas dans docker build).
+    assert "ENV DEBIAN_FRONTEND=noninteractive" in dockerfile
     # Fix round 1 C-1/I-1 : WORKDIR /app AVANT l'écriture de VERSION
     # (sinon RUN echo > /app/VERSION sans dossier = build cassé) et cache
     # JWKS relatif « storage/hub_jwks_cache.json » résoluble sous /app.
