@@ -1,3 +1,26 @@
+## [2.41.0] - 28 novembre 2026
+### 🛡️ Backoff d'enregistrement Hub + log 401 unique (incident atelier zombie)
+- `hub_socle/app.py` — `hub_reconnection_loop` : le retry fixe 15 s devient un
+  backoff plafonné `_BACKOFF_STEPS = (15, 30, 60, 120, 300)` (nouvelle constante
+  module) ; le compteur d'échecs repart de zéro dès que `is_registered` redevient
+  vrai (la sortie en succès de la boucle repart donc du palier minimal).
+- `hub_socle/hub_client.py` — `_do_register` : le 401 de réinscription
+  (« Token M2M requis pour réinscrire cette application ») n'est plus loggé ERROR
+  qu'**une seule fois** (flag module `_register_401_logged`), les répétitions
+  passent en DEBUG avec le même message ; le flag est réarmé à chaque register 200.
+  Les autres statuts d'erreur conservent le log ERROR historique.
+- Contexte : incident du 28/11/2026 — un atelier recyclé (fiche fantôme au
+  registre, ni cache `storage/.hub_credentials` ni M2M_* en env) martelait
+  `POST /api/apps/register` toutes les 15 s → 3 270 401 dans l'audit Hub. Le
+  remède racine (purge registre + garde création) est côté HUB_base/hubctl ;
+  ce changement amortit tout échec résiduel (défense en profondeur, design
+  2026-11-28 §4).
+- Les apps existantes du parc prendront ce comportement aux prochaines vagues
+  de montée de socle (aucune migration d'app dans cette tâche).
+- Tests : `tests/test_register_backoff.py` (séquence de backoff + plafond,
+  reset sur succès, 401 loggé une fois, réarmement du flag) — suite socle
+  complète : 446 passed.
+
 ## [2.40.4] - 27 novembre 2026
 ### 📚 Doc : plancher compose ≥ 5.7.0 pour builder les apps fines (REFERENCE-APP-FINE §5)
 - `docs/REFERENCE-APP-FINE.md` §5, nouveau point 8 « Plancher toolchain » : docker ≥ 29 /
