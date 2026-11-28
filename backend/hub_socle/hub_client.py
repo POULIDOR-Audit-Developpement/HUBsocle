@@ -145,6 +145,12 @@ DISCOVERED_SERVICES_CACHE_TTL = 60
 REGISTER_LOCK_FILE = str(_storage_dir / ".hub_register.lock")
 # Fichier de credentials partagé entre workers
 CREDENTIALS_FILE = str(_storage_dir / ".hub_credentials")
+
+# 401 de réinscription (credentials M2M absents/invalidés, ex. atelier
+# recyclé sur fiche fantôme) : une seule ligne ERROR, les répétitions
+# passent en DEBUG (design 2026-11-28 §4 — pas de flood de logs, la
+# boucle de reconnexion backoffe désormais). Reset à chaque register 200.
+_register_401_logged = False
 # depends.yaml : en conteneur il est copié sous /app ; sur l'hôte il est
 # cherché dans le CWD (racine du dépôt app ou socle) puis via les ancres
 # package (backend/hub_socle/ puis backend/, layout historique).
@@ -630,6 +636,7 @@ class HubClient:
 
     async def _do_register(self) -> bool:
         """Effectue l'enregistrement réel auprès du Hub."""
+        global _register_401_logged
         self._last_register_unchanged = False
         try:
             client = await self._get_client()
@@ -675,6 +682,7 @@ class HubClient:
             )
             
             if response.status_code == 200:
+                _register_401_logged = False  # succès : flag 401 réarmé
                 data = response.json()
                 # Les credentials sont dans data["credentials"] ou directement dans data
                 creds = data.get("credentials", data)
@@ -717,6 +725,23 @@ class HubClient:
                 # App déjà enregistrée, récupérer les credentials existants
                 logger.info(f"Application déjà enregistrée, récupération des credentials...")
                 return await self._recover_credentials()
+            elif response.status_code == 401:
+                # Réinscription refusée : le Hub exige le token M2M du SA
+                # owner et il est absent/invalidé (ex. atelier recyclé sur
+                # fiche fantôme). Une seule ligne ERROR, les répétitions en
+                # DEBUG — la boucle de reconnexion backoffe désormais.
+                if not _register_401_logged:
+                    logger.error(
+                        "❌ Réinscription refusée par le Hub (credentials "
+                        "M2M absents/invalidés) — recréer l'atelier ou "
+                        "réapprovisionner le SA owner")
+                    _register_401_logged = True
+                else:
+                    logger.debug(
+                        "❌ Réinscription refusée par le Hub (credentials "
+                        "M2M absents/invalidés) — recréer l'atelier ou "
+                        "réapprovisionner le SA owner")
+                return False
             else:
                 logger.error(f"❌ Échec enregistrement Hub: {response.status_code} - {response.text}")
                 return False

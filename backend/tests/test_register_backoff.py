@@ -1,0 +1,207 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 POULIDOR Audit & Développement (Valérian Poulidor)
+
+"""Backoff d'enregistrement Hub + log 401 unique (design 2026-11-28 §4).
+
+Incident 28/11/2026 : un atelier recyclé (fiche fantôme au registre, ni
+cache `storage/.hub_credentials` ni M2M_* en env) rejouait
+`POST /api/apps/register` toutes les 15 s → 3 270 401 « Token M2M requis
+pour réinscrire cette application » dans l'audit. Deux défenses socle :
+
+1. `hub_reconnection_loop` : backoff plafonné 15→30→60→120→300 s entre
+   tentatives, compteur remis à zéro dès que l'app est de nouveau
+   enregistrée (`is_registered` vrai / sortie en succès de la boucle) ;
+2. `_do_register` : le 401 de réinscription n'est loggé ERROR qu'une
+   seule fois (flag module `_register_401_logged`), les répétitions
+   passent en DEBUG — flag remis à False à chaque register 200.
+"""
+import asyncio
+import logging
+from unittest.mock import AsyncMock, MagicMock
+
+import httpx
+import pytest
+
+import hub_socle.app as app_module
+import hub_socle.hub_client as hub_client_module
+from hub_socle.app import hub_reconnection_loop
+from hub_socle.hub_client import HubClient
+
+_REGISTER_401_DETAIL = "Token M2M requis pour réinscrire cette application"
+_401_MESSAGE = "Réinscription refusée par le Hub"
+
+
+# ============================================================
+# OUTILS : boucle de reconnexion (délais capturés, aucun temps réel)
+# ============================================================
+
+def _fake_sleep_recorder(delays: list, stop_after: int):
+    """asyncio.sleep factice : enregistre chaque délai puis, au
+    `stop_after`-ième, lève CancelledError — interceptée par la boucle
+    (`except asyncio.CancelledError: break`) pour en sortir proprement."""
+    async def fake_sleep(delay, *args, **kwargs):
+        delays.append(delay)
+        if len(delays) >= stop_after:
+            raise asyncio.CancelledError()
+    return fake_sleep
+
+
+def _patch_hub(monkeypatch, *, register_results=None):
+    """Remplace hub_client/hub_auth vus par hub_socle.app.
+
+    register_results : déroulé de booléens de register() ; à chaque True,
+    `is_registered` bascule (parité HubClient.is_registered = credentials
+    posées). Défaut : toujours False (échec continu).
+    jwks/hub_reachable laissés False : la boucle ne casse pas sur la
+    condition complète, on observe les sleeps jusqu'à CancelledError.
+    """
+    fake_hub = MagicMock()
+    fake_hub.is_registered = False
+    if register_results is None:
+        fake_hub.register = AsyncMock(return_value=False)
+    else:
+        async def _register():
+            ok = register_results.pop(0)
+            if ok:
+                fake_hub.is_registered = True
+            return ok
+        fake_hub.register = AsyncMock(side_effect=_register)
+    fake_hub.get_m2m_token = AsyncMock(return_value=None)
+    monkeypatch.setattr(app_module, "hub_client", fake_hub)
+
+    fake_auth = MagicMock()
+    fake_auth._jwks_available = False
+    fake_auth._hub_reachable = False
+    fake_auth.initialize = AsyncMock()
+    monkeypatch.setattr(app_module, "hub_auth", fake_auth)
+    return fake_hub
+
+
+# ============================================================
+# OUTILS : register() httpx mocké (aucun appel réseau réel)
+# ============================================================
+
+def _mk_transport(calls: list, register_statuses: list):
+    """MockTransport : /api/apps/register déroule `register_statuses` dans
+    l'ordre (dernier répété), tout autre appel → 404 (les push
+    best-effort — deps, is_shared — l'absorbent en warning)."""
+    index = {"next": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(str(request.url.path))
+        if request.url.path != "/api/apps/register":
+            return httpx.Response(404, content=b'{"detail": "nf"}', request=request)
+        i = index["next"]
+        index["next"] += 1
+        status = register_statuses[min(i, len(register_statuses) - 1)]
+        if status == 200:
+            return httpx.Response(
+                200,
+                content=(b'{"credentials": {"client_id": "sa_x", '
+                         b'"client_secret": "s"}, "is_new": true}'),
+                request=request,
+            )
+        return httpx.Response(
+            status,
+            content=f'{{"detail": "{_REGISTER_401_DETAIL}"}}'.encode(),
+            request=request,
+        )
+
+    return httpx.MockTransport(handler)
+
+
+@pytest.fixture
+def fresh_register_client(tmp_path, monkeypatch):
+    """HubClient neuf sans cache ni env : register() va toujours jusqu'au
+    POST /api/apps/register (mocké). Flag 401 module remis à zéro, puis
+    restauré (état d'avant s'il existait, sinon attribut retiré)."""
+    monkeypatch.setattr(hub_client_module, "CREDENTIALS_FILE",
+                        str(tmp_path / ".hub_credentials"))
+    hub = HubClient()
+    hub._credentials = None
+    # Court-circuit du cache fichier : le test maîtrise chaque statut HTTP.
+    hub._load_credentials_from_file = lambda: False
+    saved_flag = getattr(hub_client_module, "_register_401_logged", None)
+    hub_client_module._register_401_logged = False
+    yield hub
+    if saved_flag is None:
+        hub_client_module.__dict__.pop("_register_401_logged", None)
+    else:
+        hub_client_module._register_401_logged = saved_flag
+
+
+# ============================================================
+# S1a — backoff de hub_reconnection_loop (hub_socle.app)
+# ============================================================
+
+@pytest.mark.asyncio
+async def test_backoff_sequence_grows_and_caps(monkeypatch):
+    """Échec continu : délais 15→30→60→120→300 s puis plafond à 300 s."""
+    # Contrat plan : constante module, nom et valeurs exacts.
+    assert app_module._BACKOFF_STEPS == (15, 30, 60, 120, 300)
+    _patch_hub(monkeypatch)
+    delays: list = []
+    monkeypatch.setattr(app_module.asyncio, "sleep",
+                        _fake_sleep_recorder(delays, stop_after=6))
+    await hub_reconnection_loop()
+    assert delays == [15, 30, 60, 120, 300, 300]
+
+
+@pytest.mark.asyncio
+async def test_backoff_resets_on_success(monkeypatch):
+    """2 échecs puis ré-enregistrement réussi : le délai suivant repart
+    à 15 s (reset dès que `is_registered` redevient vrai)."""
+    _patch_hub(monkeypatch, register_results=[False, False, True])
+    delays: list = []
+    monkeypatch.setattr(app_module.asyncio, "sleep",
+                        _fake_sleep_recorder(delays, stop_after=4))
+    await hub_reconnection_loop()
+    assert delays == [15, 30, 60, 15]
+
+
+# ============================================================
+# S1b — log 401 unique dans _do_register (hub_socle.hub_client)
+# ============================================================
+
+def _error_records(caplog) -> list:
+    return [r for r in caplog.records
+            if r.levelno == logging.ERROR and _401_MESSAGE in r.getMessage()]
+
+
+def _debug_records(caplog) -> list:
+    return [r for r in caplog.records
+            if r.levelno == logging.DEBUG and _401_MESSAGE in r.getMessage()]
+
+
+@pytest.mark.asyncio
+async def test_register_401_logged_once(fresh_register_client, caplog):
+    """401 répété : 1ʳᵉ occurrence en ERROR, la suivante en DEBUG."""
+    hub = fresh_register_client
+    client = httpx.AsyncClient(transport=_mk_transport([], [401, 401]))
+    hub._get_client = AsyncMock(return_value=client)
+    with caplog.at_level(logging.DEBUG, logger="hub_socle.hub_client"):
+        assert await hub.register() is False
+        assert await hub.register() is False
+    assert len(_error_records(caplog)) == 1, (
+        "le 401 de réinscription ne doit être loggé ERROR qu'une seule fois")
+    assert len(_debug_records(caplog)) == 1, (
+        "les 401 suivants doivent passer en DEBUG")
+
+
+@pytest.mark.asyncio
+async def test_register_success_resets_401_flag(fresh_register_client, caplog):
+    """Un register 200 remet le flag à False : le 401 suivant re-logge
+    en ERROR (nouvel incident, nouveau diagnostic lisible)."""
+    hub = fresh_register_client
+    client = httpx.AsyncClient(transport=_mk_transport([], [401, 200, 401]))
+    hub._get_client = AsyncMock(return_value=client)
+    with caplog.at_level(logging.DEBUG, logger="hub_socle.hub_client"):
+        assert await hub.register() is False
+        assert hub_client_module._register_401_logged is True
+        assert await hub.register() is True
+        assert hub_client_module._register_401_logged is False, \
+            "un register réussi doit réinitialiser le flag 401"
+        assert await hub.register() is False
+        assert hub_client_module._register_401_logged is True
+    assert len(_error_records(caplog)) == 2, (
+        "après un succès, un nouveau 401 doit re-logger en ERROR")
