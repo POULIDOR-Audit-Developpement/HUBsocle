@@ -76,13 +76,26 @@ async def hub_time_sync_loop():
             logger.debug(f"Erreur boucle synchro heure Hub: {e}")
 
 
+# Backoff de reconnexion Hub : délais entre tentatives, plafonnés au
+# dernier palier (design 2026-11-28 §4 — plus de martèlement fixe 15 s,
+# cf. incident atelier zombie : 3 270 401 register en quelques heures).
+_BACKOFF_STEPS = (15, 30, 60, 120, 300)
+
+
 async def hub_reconnection_loop():
-    """Reconnexion auto au Hub (porté du template main.py, inchangé)."""
+    """Reconnexion auto au Hub, avec backoff plafonné.
+
+    Le compteur d'échecs repart de zéro dès que `is_registered` redevient
+    vrai (reset à 15 s) — la sortie en succès de la boucle repart donc
+    toujours du palier minimal.
+    """
     from hub_socle.config import get_settings as _gs
     s = _gs()
+    attempt = 0  # échecs consécutifs depuis le dernier enregistrement réussi
     while True:
         try:
-            await asyncio.sleep(15)
+            await asyncio.sleep(
+                _BACKOFF_STEPS[min(attempt, len(_BACKOFF_STEPS) - 1)])
             if not hub_client.is_registered:
                 logger.info("🔄 Hub non enregistré, tentative de reconnexion...")
                 if await hub_client.register():
@@ -95,7 +108,9 @@ async def hub_reconnection_loop():
                 await hub_auth.initialize()
             if hub_client.is_registered and hub_auth._jwks_available \
                     and hub_auth._hub_reachable and m2m_ok:
+                attempt = 0  # sortie en succès : compteur repart de zéro
                 break
+            attempt = 0 if hub_client.is_registered else attempt + 1
         except asyncio.CancelledError:
             break
         except Exception as e:
