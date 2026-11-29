@@ -1,3 +1,25 @@
+## [2.42.0] - 29 novembre 2026
+### ✨ Shell frontend généré complet — Header version/dark mode/déconnexion (parité template)
+- `INITIALISE.py` — `FRONTEND_APP_JSX` (variantes python ET rust, gabarits
+  partagés) : l'app générée embarque désormais le `Header` socle — badge
+  version (`VITE_APP_VERSION`), statut Hub (`/api/health/detailed`), toggle
+  dark mode persisté (`data-theme` + localStorage), Connexion/Déconnexion —
+  plus `MessageArchive` en flottant aux côtés de `MessageBanner` (SSE).
+  Parité avec `HUBapp_TEMPLATE_base/routes/root.jsx` ; recette canonique
+  HUBCSS `hub-shell > header > hub-container` (HOW2USE.md).
+- `FRONTEND_MAIN_JSX` : import du contrat CSS des composants socle
+  (`@poulidor/hub-socle/styles.css`, REFERENCE-APP-FINE.md §5.7) placé
+  avant le CSS applicatif — sans lui, Header/MessageBanner s'affichent nus.
+- `FRONTEND_INDEX_CSS` : barre du header global stylée app-side (hors
+  périmètre HUBCSS) — surface, ombre `--shadow-hub`, répartition,
+  empilement mobile ≤768px ; tokens `--hub-*` uniquement. Early-return
+  `config.loaded` sur la classe `.loading`.
+- Démo items : bordure de liste en `var(--hub-color-border)` (l'hex en dur
+  était invisible en dark mode).
+- Tests : `test_python_mode_unchanged` exclut consciemment les 3 fichiers
+  du shell (drift intentionnel, commentaire in situ) ; nouveau
+  `test_generated_front_shell` asserte le contrat shell complet pour les
+  deux variantes (suite : 19 passed).
 ## [2.41.0] - 28 novembre 2026
 ### 🛡️ Backoff d'enregistrement Hub + log 401 unique (incident atelier zombie)
 - `hub_socle/app.py` — `hub_reconnection_loop` : le retry fixe 15 s devient un
