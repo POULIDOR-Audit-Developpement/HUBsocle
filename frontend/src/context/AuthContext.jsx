@@ -264,12 +264,26 @@ export function AuthProvider({ children }) {
     const refreshBefore = Math.max(expiresIn - 120, 10) * 1000
     console.log(`⏰ Refresh token programmé dans ${Math.round(refreshBefore / 1000)}s (exp dans ${expiresIn}s)`)
 
+    let catchupTimer = null
     const timer = setTimeout(() => {
       console.log('🔄 Refresh proactif du token...')
-      refreshAccessToken()
+      refreshAccessToken().then((ok) => {
+        if (!ok && localStorage.getItem(config.storageKeys.accessToken)) {
+          // Rattrapage 30 s : un échec transitoire (Hub en redémarrage…) ne
+          // doit pas laisser le token expirer sans retry — c'est ce silence
+          // qui a nourri le storm 401 SSE du 29/11/2026 (714 échecs/h pendant
+          // 3 h). En échec définitif (refresh token révoqué), le refresh a
+          // déjà purgé le token : le garde ci-dessus stoppe la boucle.
+          console.warn('⚠️ Refresh proactif échoué — rattrapage dans 30s')
+          catchupTimer = setTimeout(() => refreshAccessToken(), 30000)
+        }
+      })
     }, refreshBefore)
 
-    return () => clearTimeout(timer)
+    return () => {
+      clearTimeout(timer)
+      if (catchupTimer) clearTimeout(catchupTimer)
+    }
   }, [token, refreshAccessToken])
 
   // ===== Restauration de session au boot =====
@@ -354,6 +368,10 @@ export function AuthProvider({ children }) {
     
     let eventSource = null
     let reconnectTimeout = null
+    // Garde anti-fuite : une reprise recovery asynchrone (refresh en cours
+    // pendant un logout / refresh par un autre chemin) ne doit jamais
+    // replanifier une connexion après le démontage de l'effet.
+    let recoveryAborted = false
     
     const connectSSE = () => {
       try {
@@ -425,10 +443,57 @@ export function AuthProvider({ children }) {
           }
         }
         
+        // Recovery-aware (storm 401 du 29/11/2026) : ne JAMAIS replanifier
+        // connectSSE avec le token figé dans la closure. Chaque reprise
+        // re-lecte le token STOCKÉ et le rafraîchit s'il est expiré.
+        const recover = async () => {
+          if (recoveryAborted) return
+
+          // 1. Re-lecture du token stocké (rotation possible par un autre
+          //    onglet pendant la coupure).
+          const storedToken = localStorage.getItem(config.storageKeys.accessToken)
+          if (!storedToken) {
+            // Token absent : session perdue — re-login via le Hub (les
+            // garde-fous anti-boucle SSO limitent la tentative à une fois
+            // par onglet).
+            console.warn('⚠️ SSE: token absent — re-login')
+            login()
+            return
+          }
+
+          const decoded = decodeToken(storedToken)
+          const now = Math.floor(Date.now() / 1000)
+          if (decoded?.exp && decoded.exp > now) {
+            if (storedToken === token) {
+              // Token courant encore valide → simple reconnexion planifiée.
+              reconnectTimeout = setTimeout(connectSSE, 10000)
+            } else {
+              // Adopter le token stocké (rotation par un autre onglet) :
+              // le setToken redéclenche l'effet et la connexion SSE.
+              setToken(storedToken)
+            }
+            return
+          }
+
+          // 2. Token expiré → refresh AVANT reconnexion. En cas de succès, le
+          //    setToken déclenche la reconnexion via les deps de l'effet.
+          console.warn('⚠️ SSE: token expiré — refresh avant reconnexion')
+          const refreshed = await refreshAccessToken()
+          if (refreshed || recoveryAborted) return
+
+          // 3. Refresh impossible : purge locale déjà faite (session morte,
+          //    effet démonté via `user`) — sinon Hub toujours injoignable :
+          //    nouvelle tentative recovery dans 30 s au lieu du storm 401.
+          if (localStorage.getItem(config.storageKeys.accessToken)) {
+            console.warn('⚠️ SSE: Hub injoignable — recovery dans 30s')
+            reconnectTimeout = setTimeout(recover, 30000)
+          }
+        }
+
         eventSource.onerror = () => {
-          console.warn('⚠️ SSE déconnecté, reconnexion dans 10s...')
+          console.warn('⚠️ SSE déconnecté, recovery dans 10s...')
           eventSource?.close()
-          reconnectTimeout = setTimeout(connectSSE, 10000)
+          reconnectTimeout = setTimeout(recover, 10000)
         }
         
       } catch (e) {
@@ -439,13 +504,14 @@ export function AuthProvider({ children }) {
     connectSSE()
     
     return () => {
+      recoveryAborted = true
       if (reconnectTimeout) clearTimeout(reconnectTimeout)
       if (eventSource) {
         eventSource.close()
         console.log('🔌 SSE déconnecté')
       }
     }
-  }, [user, token, hubApiUrl, refreshAccessToken, logout])
+  }, [user, token, hubApiUrl, refreshAccessToken, logout, login])
 
   // Charger les messages non-lus depuis le Hub au login
   useEffect(() => {
