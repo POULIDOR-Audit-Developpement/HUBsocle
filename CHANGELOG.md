@@ -1,3 +1,23 @@
+## [2.42.1] - 29 novembre 2026
+### 🛡️ Reconnexion SSE recovery-aware + rattrapage du refresh proactif (storm 401 incident du 29/11)
+- `frontend/src/context/AuthContext.jsx` — SSE `onerror` : ne plus replanifier
+  `connectSSE` avec le token JWT figé dans la closure (après un redémarrage
+  hub-api : 714 échecs 401/h pendant 3 h). Chaque reprise (`recover`, 10 s)
+  re-lecte le token stocké : adoption s'il a été roté par un autre onglet,
+  `refreshAccessToken()` AVANT reconnexion s'il est expiré, re-login via le
+  Hub s'il est absent, nouvelle tentative recovery 30 s tant que le Hub reste
+  injoignable (au lieu du storm 401).
+- Refresh proactif pré-expiration : le succès silencieux avalait les échecs
+  réseau — en échec transitoire, rattrapage de retry dans 30 s (l'expiration
+  sans retry alimentait le storm). En échec définitif (refresh token révoqué),
+  la purge déjà faite par le refresh stoppe la boucle de rattrapage.
+- Garde `recoveryAborted` : une reprise recovery asynchrone ne replanifie
+  jamais de connexion après démontage de l'effet (logout concurrent, refresh
+  par un autre chemin) ; dep array de l'effet SSE complétée (+`login`).
+- Copie du correctif validé côté atelier (branche `fix/sse-reconnexion`,
+  commits adb5f8e/8fbe87c) ; les apps fines ramassent le fix à leur prochain
+  build (le socle distribue ses sources via `@poulidor/hub-socle`).
+
 ## [2.42.0] - 29 novembre 2026
 ### ✨ Shell frontend généré complet — Header version/dark mode/déconnexion (parité template)
 - `INITIALISE.py` — `FRONTEND_APP_JSX` (variantes python ET rust, gabarits
