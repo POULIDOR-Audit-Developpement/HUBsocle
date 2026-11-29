@@ -671,6 +671,12 @@ import { ErrorBoundary } from '@poulidor/hub-socle'
 import { ConfigProvider } from '@poulidor/hub-socle'
 import { AuthProvider } from '@poulidor/hub-socle'
 import { queryClient } from '@poulidor/hub-socle'
+// Contrat CSS des composants socle (REFERENCE-APP-FINE.md §5.7) : les classes
+// émises par les composants du paquet (header, message-*, login-prompt, btn…)
+// ne sont PAS dans le build HUBCSS — sans cet import, Header / MessageBanner
+// s'affichent sans style. Ordre : après les liens design-system de index.html,
+// avant le CSS applicatif.
+import '@poulidor/hub-socle/styles.css'
 import './styles/index.css'
 
 // Arbre providers : ErrorBoundary > ConfigProvider > AuthProvider > QueryClientProvider
@@ -689,15 +695,27 @@ ReactDOM.createRoot(document.getElementById('root')).render(
 )
 """
 
-FRONTEND_APP_JSX = """import { useState } from 'react'
+FRONTEND_APP_JSX = """import { useEffect, useState } from 'react'
 import { useAuth, useConfig, useApiQuery, useApiMutation } from '@poulidor/hub-socle'
-import { LoginPrompt } from '@poulidor/hub-socle'
-import { MessageBanner } from '@poulidor/hub-socle'
+import { LoginPrompt, MessageBanner, MessageArchive } from '@poulidor/hub-socle'
+import Header from '@poulidor/hub-socle/components/Header.jsx'
 
 function App() {
   const config = useConfig()
   const { isAuthenticated } = useAuth()
   const [name, setName] = useState('')
+
+  // Shell — même contrat que HUBapp_TEMPLATE_base (routes/root.jsx) : thème
+  // persisté, HUBCSS bascule les tokens --hub-* sur [data-theme="dark"] ;
+  // le Header socle affiche version, statut Hub, dark mode et Déconnexion.
+  const [theme, setTheme] = useState(() => localStorage.getItem('theme') || 'light')
+
+  useEffect(() => {
+    document.documentElement.setAttribute('data-theme', theme)
+    localStorage.setItem('theme', theme)
+  }, [theme])
+
+  const toggleTheme = () => setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'))
 
   // Lecture authentifiée : Bearer injecté automatiquement, no-op si non connecté
   // (auth: true → requête désactivée sans token), refresh auto sur 401.
@@ -722,7 +740,7 @@ function App() {
 
   if (!config.loaded) {
     return (
-      <div style={{ display: 'flex', justifyContent: 'center', padding: 48 }}>
+      <div className="loading">
         <p>Chargement de la configuration...</p>
       </div>
     )
@@ -733,35 +751,42 @@ function App() {
     addItem.mutate({ name }, { onSuccess: () => setName('') })
   }
 
+  // Recette canonique HUBCSS (HOW2USE.md) : hub-shell > header global
+  // (hors périmètre HUBCSS — le composant Header socle) > hub-container.
   return (
-    <div style={{ maxWidth: 720, margin: '0 auto', padding: 24 }}>
+    <div className="hub-shell">
+      <Header theme={theme} toggleTheme={toggleTheme} />
+      <main className="hub-container">
+        {!isAuthenticated ? (
+          <LoginPrompt />
+        ) : (
+          <>
+            <h1>__NAME__</h1>
+            <form onSubmit={submitAdd} style={{ display: 'flex', gap: 8, margin: '16px 0' }}>
+              <input
+                value={name}
+                onChange={(e) => setName(e.target.value)}
+                placeholder="Nouvel item"
+                style={{ flex: 1, padding: 8 }}
+              />
+              <button type="submit" disabled={addItem.isPending}>Ajouter</button>
+            </form>
+            {error && <p role="alert">{error}</p>}
+            {itemsQuery.isLoading && <p>Chargement...</p>}
+            <ul style={{ listStyle: 'none', padding: 0 }}>
+              {items.map((i) => (
+                <li key={i.id} style={{ display: 'flex', justifyContent: 'space-between', padding: 8, borderBottom: '1px solid var(--hub-color-border)' }}>
+                  <span>{i.name}</span>
+                  <button onClick={() => removeItem.mutate({ id: i.id })}>Supprimer</button>
+                </li>
+              ))}
+            </ul>
+          </>
+        )}
+      </main>
+      {/* Messagerie Hub (SSE) — flottants, null si non authentifié */}
       <MessageBanner />
-      {!isAuthenticated ? (
-        <LoginPrompt />
-      ) : (
-        <>
-          <h1>__NAME__</h1>
-          <form onSubmit={submitAdd} style={{ display: 'flex', gap: 8, margin: '16px 0' }}>
-            <input
-              value={name}
-              onChange={(e) => setName(e.target.value)}
-              placeholder="Nouvel item"
-              style={{ flex: 1, padding: 8 }}
-            />
-            <button type="submit" disabled={addItem.isPending}>Ajouter</button>
-          </form>
-          {error && <p role="alert">{error}</p>}
-          {itemsQuery.isLoading && <p>Chargement...</p>}
-          <ul style={{ listStyle: 'none', padding: 0 }}>
-            {items.map((i) => (
-              <li key={i.id} style={{ display: 'flex', justifyContent: 'space-between', padding: 8, borderBottom: '1px solid #e2e8f0' }}>
-                <span>{i.name}</span>
-                <button onClick={() => removeItem.mutate({ id: i.id })}>Supprimer</button>
-              </li>
-            ))}
-          </ul>
-        </>
-      )}
+      <MessageArchive />
     </div>
   )
 }
@@ -771,7 +796,47 @@ export default App
 
 FRONTEND_INDEX_CSS = """/* __NAME__ — styles applicatifs.
    Le design system (HUBCSS) est servi depuis /design-system/current
-   (cf. index.html) : ne pas dupliquer de tokens ici. */
+   (cf. index.html) : ne pas dupliquer de tokens ici. Les classes
+   composants du socle (header-version, theme-toggle, status-*, btn-*,
+   message-*…) viennent de '@poulidor/hub-socle/styles.css' (main.jsx).
+
+   Shell applicatif — recette canonique HUBCSS (HOW2USE.md) : hub-shell >
+   header global > hub-container. Le header global est HORS périmètre
+   HUBCSS : sa barre (surface, ombre, répartition, empilement mobile) se
+   style ICI, en tokens --hub-* uniquement. */
+
+.loading {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  height: 100dvh;
+  font-size: 1.2rem;
+  color: var(--hub-color-muted);
+}
+
+header {
+  background: var(--hub-color-surface);
+  padding: 15px 20px;
+  box-shadow: var(--shadow-hub);
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+}
+
+header h1 {
+  font-size: var(--hub-font-size-2xl);
+  color: var(--hub-color-accent);
+}
+
+/* Mobile : les groupes du header s'empilent au lieu de déborder
+   horizontalement (le flex space-between compressait les libellés). */
+@media (max-width: 768px) {
+  header {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 10px;
+  }
+}
 """
 
 DOCKERFILE_BACKEND = '''# __NAME__ — app fine sur socle POULIDOR

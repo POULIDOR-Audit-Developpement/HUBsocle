@@ -4,7 +4,8 @@
 """Tests INITIALISE v2 `--backend rust` (génération en tmp, template fixture).
 
 - Non-régression : le mode python (défaut) produit un arbre IDENTIQUE à
-  celui d'avant l'introduction du flag (INITIALISE.py extrait de git) ;
+  celui d'avant l'introduction du flag (INITIALISE.py extrait de git),
+  SAUF le shell frontend volontairement aligné (cf. test_generated_front_shell) ;
 - Mode rust : arbre attendu (crate backend + hub-client embarqué +
   Cargo.lock), Dockerfile dataplane, compose durci inchangé, .env.example
   BACKEND_KIND/APP_HUB_CLIENT_VERSION/APP_SOCLE_TARGET sans
@@ -194,9 +195,55 @@ def test_python_mode_unchanged(tmp_path, template_root):
         key: value.replace(old_rel, new_rel)
         for key, value in old_tree.items()
     }
+    # Shell frontend volontairement mis à jour depuis le patch « UI shell »
+    # (parité Header version / dark mode / Déconnexion avec
+    # HUBapp_TEMPLATE_base/routes/root.jsx, import du contrat CSS socle
+    # §5.7, barre header app-side recette hub-shell HUBCSS) : ces trois
+    # fichiers sortent de la comparaison stricte — leur contrat NOUVEAU est
+    # asserté par test_generated_front_shell. Tout autre écart entre
+    # l'arbre pré-flag et l'arbre généré reste une régression.
+    shell_files = {
+        "frontend/src/App.jsx",
+        "frontend/src/main.jsx",
+        "frontend/src/styles/index.css",
+    }
+    old_tree = {k: v for k, v in old_tree.items() if k not in shell_files}
+    new_tree = {k: v for k, v in new_tree.items() if k not in shell_files}
     assert old_tree == new_tree, \
         f"mode python modifié : {set(old_tree) ^ set(new_tree)} / " \
         f"{[k for k in old_tree if k in new_tree and old_tree[k] != new_tree[k]]}"
+
+
+# ==================================================================
+# Shell frontend généré — contrat UI (Header version/dark mode/Déconnexion)
+# ==================================================================
+
+def test_generated_front_shell(tmp_path, template_root):
+    """Le shell frontend généré (variantes python ET rust — mêmes gabarits
+    embarqués) embarque le Header socle : version, statut Hub, dark mode,
+    Déconnexion + MessageArchive, import du contrat CSS socle (§5.7) et
+    barre header stylée app-side (recette hub-shell HUBCSS). Parité avec
+    HUBapp_TEMPLATE_base/routes/root.jsx."""
+    for backend, tag in ((None, "python"), ("rust", "rust")):
+        r, target = generate(tmp_path, template_root, backend=backend,
+                             target_override=tmp_path / f"shell_{tag}")
+        assert r.returncode == 0, r.stderr
+        main_jsx = (target / "frontend/src/main.jsx").read_text()
+        app_jsx = (target / "frontend/src/App.jsx").read_text()
+        index_css = (target / "frontend/src/styles/index.css").read_text()
+        # Contrat CSS socle : import présent et placé AVANT le CSS applicatif.
+        assert "import '@poulidor/hub-socle/styles.css'" in main_jsx, backend
+        assert main_jsx.index("hub-socle/styles.css") \
+            < main_jsx.index("./styles/index.css"), backend
+        # Header socle + thème persisté + messagerie complète.
+        assert "components/Header.jsx" in app_jsx, backend
+        assert '<Header theme={theme} toggleTheme={toggleTheme} />' in app_jsx, backend
+        assert "localStorage.getItem('theme')" in app_jsx, backend
+        assert "data-theme" in app_jsx, backend
+        assert "MessageArchive" in app_jsx, backend
+        # Barre header app-side (hors périmètre HUBCSS) + empilement mobile.
+        assert "header {" in index_css, backend
+        assert "@media (max-width: 768px)" in index_css, backend
 
 
 # ==================================================================
