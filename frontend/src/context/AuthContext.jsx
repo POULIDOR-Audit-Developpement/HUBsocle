@@ -637,7 +637,12 @@ export function AuthProvider({ children }) {
     return await refreshAccessToken()
   }, [refreshAccessToken])
 
-  const value = {
+  // Value mémoïsée : sans useMemo, un nouvel objet à chaque render du provider
+  // re-rend les 11 consommateurs de useAuth() en cascade (ex. chaque event SSE
+  // qui touche un setState). Tous les champs fonction sont des useCallback
+  // stables ; la liste de deps est EXHAUSTIVE — une dep oubliée figerait l'UI
+  // sur un state périmé.
+  const value = useMemo(() => ({
     user,
     token,
     isAuthenticated: !!user,
@@ -661,7 +666,25 @@ export function AuthProvider({ children }) {
     activeMessages,
     dismissMessage,
     dismissAllMessages,
-  }
+  }), [
+    user,
+    token,
+    restoring,
+    ssoChecking,
+    login,
+    logout,
+    authFetch,
+    getAppRole,
+    hasMinRole,
+    forceRefreshToken,
+    unreadMessages,
+    unreadCount,
+    markMessageRead,
+    markAllMessagesRead,
+    activeMessages,
+    dismissMessage,
+    dismissAllMessages,
+  ])
 
   return (
     <AuthContext.Provider value={value}>
