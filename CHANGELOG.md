@@ -1,3 +1,13 @@
+## [2.43.0] - 30 novembre 2026
+### 📣 Pour les utilisateurs
+- **Plus de re-login à l'approbation d'une application** : l'approbation d'une app par un administrateur ne provoque plus de reconnexion générale des sessions connectées.
+- **Interface plus fluide** : les mises à jour temps réel ne provoquent plus de re-rendus en cascade de l'interface (notamment sur bureaux distants/RDS).
+
+### ⚡ SSE : fin du refresh token global + mémoïsation AuthContext
+- `frontend/src/context/AuthContext.jsx` : suppression du `refreshAccessToken()` global déclenché par les événements `apps_updated` (approved/created) — il provoquait une reconnexion SSE chez tous les clients à chaque approbation d'app.
+- Mémoïsation (`useMemo`, 17 deps exhaustives vérifiées) de la `value` du provider `AuthContext` : les 11 consommateurs de `useAuth()` ne se re-rendent plus en cascade à chaque événement sans rapport.
+- API `useAuth()` inchangée (aucun changement breaking pour les apps du socle) ; branches `user_message`/`force_logout`/`user_permissions_changed` inchangées (le transport devient ciblé côté Hub — release HUB_base 3.122.0).
+
 ## [2.42.1] - 29 novembre 2026
 ### 🛡️ Reconnexion SSE recovery-aware + rattrapage du refresh proactif (storm 401 incident du 29/11)
 - `frontend/src/context/AuthContext.jsx` — SSE `onerror` : ne plus replanifier
