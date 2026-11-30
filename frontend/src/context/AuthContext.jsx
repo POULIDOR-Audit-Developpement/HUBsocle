@@ -422,14 +422,6 @@ export function AuthProvider({ children }) {
               }
             }
             
-            // Nouvelle application ajoutée/approuvée - rafraîchir pour obtenir les nouveaux accès
-            if (data.type === 'apps_updated') {
-              if (data.data?.action === 'approved' || data.data?.action === 'created') {
-                console.log('🔄 Nouvelle application disponible, rafraîchissement du token...')
-                await refreshAccessToken()
-              }
-            }
-
             // Message utilisateur reçu via SSE
             if (data.type === 'user_message') {
               console.log('📩 Nouveau message:', data.data?.title)
