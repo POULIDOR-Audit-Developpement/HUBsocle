@@ -372,6 +372,29 @@ export function AuthProvider({ children }) {
     // pendant un logout / refresh par un autre chemin) ne doit jamais
     // replanifier une connexion après le démontage de l'effet.
     let recoveryAborted = false
+
+    // Identité numérique du user courant pour les payloads SSE ciblés.
+    // La refonte du flux SSE (HUB_base 3.122.0) identifie le destinataire par
+    // user_id : plus d'username dans les payloads (assainissement, ciblage
+    // serveur). On fetch /api/auth/me une fois pour connaître cet id ; en cas
+    // d'échec, on réagit quand même aux événements ciblés — le ciblage
+    // serveur garantit déjà que l'événement concerne l'utilisateur connecté.
+    let myUserId = null
+    fetch(`${hubApiUrl}/api/auth/me`, {
+      headers: { Authorization: `Bearer ${token}` },
+    })
+      .then(res => (res.ok ? res.json() : null))
+      .then(me => {
+        if (me?.id != null) myUserId = me.id
+      })
+      .catch(() => {})
+
+    // Garde d'appartenance : l'événement est pour l'utilisateur courant si le
+    // user_id du payload correspond au sien ; si l'id local est inconnu
+    // (fetch /me échoué), le ciblage serveur est la seule source de vérité.
+    const isForCurrentUser = (payload) =>
+      myUserId == null ||
+      (payload?.user_id != null && String(payload.user_id) === String(myUserId))
     
     const connectSSE = () => {
       try {
@@ -396,7 +419,7 @@ export function AuthProvider({ children }) {
             
             // Changement de permissions de l'utilisateur courant
             if (data.type === 'user_permissions_changed') {
-              if (data.data?.username === user.sub) {
+              if (isForCurrentUser(data.data)) {
                 console.log('🔄 Vos permissions ont changé, rafraîchissement du token...')
                 const refreshed = await refreshAccessToken()
                 if (refreshed) {
@@ -407,7 +430,7 @@ export function AuthProvider({ children }) {
             
             // Déconnexion forcée par l'admin
             if (data.type === 'force_logout') {
-              if (data.data?.username === user.sub) {
+              if (isForCurrentUser(data.data)) {
                 console.log('Déconnexion forcée par l\'administrateur')
                 // Notification via MessageBanner (pas d'alert() bloquant),
                 // puis déconnexion après un court délai pour laisser le message lu.
