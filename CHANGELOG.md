@@ -1,3 +1,10 @@
+## [2.43.1] - 30 novembre 2026
+### 📣 Pour les utilisateurs
+- **Déconnexion forcée et changements de permissions à nouveau effectifs** : depuis la refonte du flux SSE côté Hub (3.122.0), les applications du socle recevaient bien les événements `force_logout` et `user_permissions_changed` mais ne réagissaient plus — les payloads identifient désormais le destinataire par `user_id` (fin de l'username dans les payloads, assainissement). La session d'un utilisateur désactivé/renommé est de nouveau fermée automatiquement, et le token est rafraîchi quand ses permissions changent.
+
+### ⚡ Technique
+- `frontend/src/context/AuthContext.jsx` : les gardes `data.data?.username === user.sub` (mortes depuis la refonte — le JWT `sub` est l'username, le payload ne porte plus que le `user_id` numérique) sont remplacées par une garde d'appartenance `isForCurrentUser()` : comparaison du `user_id` du payload avec l'id renvoyé par `/api/auth/me` du Hub (fetch une fois au montage de l'effet SSE). Fallback permissif si l'id local est inconnu (fetch échoué) : le ciblage serveur `send_to_user` reste la source de vérité, l'événement reçu ne peut concerner que l'utilisateur du stream.
+
 ## [2.43.0] - 30 novembre 2026
 ### 📣 Pour les utilisateurs
 - **Plus de re-login à l'approbation d'une application** : l'approbation d'une app par un administrateur ne provoque plus de reconnexion générale des sessions connectées.
