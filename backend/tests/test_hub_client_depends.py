@@ -2,7 +2,9 @@
 # Copyright (C) 2026 POULIDOR Audit & Développement (Valérian Poulidor)
 
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
+
+import logging
 
 import pytest
 
@@ -147,6 +149,41 @@ async def test_register_sends_deps_even_with_cached_credentials(monkeypatch, tmp
         {"slug": "APP_EXEMPLE"},
         {"slug": "APP_EXEMPLE_E"},
     ]
+
+
+def _records(caplog, level: int, needle: str) -> list:
+    """Records du logger hub_client, au niveau `level`, contenant `needle`."""
+    return [r for r in caplog.records
+            if r.name == "hub_socle.hub_client"
+            and r.levelno == level and needle in r.getMessage()]
+
+
+@pytest.mark.asyncio
+async def test_push_deps_does_not_log_success_when_call_fails(monkeypatch, caplog):
+    """call_hub_endpoint renvoie None (mint refusé, réseau en erreur) : pas de
+    ligne « Dépendances envoyées » — un WARNING à la place."""
+    client = HubClient()
+    monkeypatch.setattr(client, "_load_depends_yaml", lambda: [{"slug": "x", "note": "n"}])
+    monkeypatch.setattr(client, "call_hub_endpoint", AsyncMock(return_value=None))
+
+    with caplog.at_level(logging.INFO, logger="hub_socle.hub_client"):
+        await client._push_deps_to_hub()
+
+    assert _records(caplog, logging.INFO, "Dépendances envoyées") == [], (
+        "aucun succès ne doit être loggé quand l'envoi échoue")
+    assert len(_records(caplog, logging.WARNING, "épendances")) == 1
+
+
+@pytest.mark.asyncio
+async def test_push_deps_logs_success_when_call_succeeds(monkeypatch, caplog):
+    client = HubClient()
+    monkeypatch.setattr(client, "_load_depends_yaml", lambda: [{"slug": "x", "note": "n"}])
+    monkeypatch.setattr(client, "call_hub_endpoint", AsyncMock(return_value={"dependencies": 1}))
+
+    with caplog.at_level(logging.INFO, logger="hub_socle.hub_client"):
+        await client._push_deps_to_hub()
+
+    assert len(_records(caplog, logging.INFO, "Dépendances envoyées")) == 1
 
 
 @pytest.mark.asyncio

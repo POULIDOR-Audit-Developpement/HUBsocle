@@ -456,16 +456,24 @@ class HubClient:
 
         Appelé à chaque succès de register() — que l'enregistrement soit
         nouveau ou que les credentials aient déjà été en cache.
+
+        call_hub_endpoint renvoie None sans lever quand le mint M2M est
+        refusé (app pending sur Hub strict) ou sur erreur réseau : le succès
+        n'est loggé que sur une réponse effective (même motif que
+        _push_shared_state_to_hub).
         """
         deps = self._load_depends_yaml()
         if deps:
             try:
-                await self.call_hub_endpoint(
+                result = await self.call_hub_endpoint(
                     "/api/apps/dependencies",
                     method="POST",
                     json={"depends_on": deps},
                 )
-                logger.info(f"📦 Dépendances envoyées au hub ({len(deps)} entrées)")
+                if result and "error" not in result:
+                    logger.info(f"📦 Dépendances envoyées au hub ({len(deps)} entrées)")
+                else:
+                    logger.warning(f"⚠️ Envoi dépendances au hub échoué: {result}")
             except Exception as e:
                 logger.warning(f"⚠️ Envoi dépendances au hub échoué: {e}")
 
