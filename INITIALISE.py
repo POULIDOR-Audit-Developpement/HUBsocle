@@ -21,10 +21,12 @@ socle 2.22.5) — cf. docs/REFERENCE-APP-FINE.md :
     volumes slug-based, subnet épinglé, ssl/.gitkeep, contexte de build =
     racine de l'app (les deux backends — parité template) ;
   - infra copiée depuis HUBapp_TEMPLATE_base (Makefile, scripts, ACTIONS,
-    hub_mcp, docs, .opencode, nginx) — JAMAIS les wrappers INITIALISE.* ni
-    init_new_app.* (relancer le INITIALISE du template sur une app v2 la
-    re-transforme en pattern gras) ; fichiers optionnels ignorés avec
-    warning, template JAMAIS modifié ;
+    hub_mcp, docs, .opencode, nginx, docker-compose.https.yml — chargé par
+    la cible `up` du Makefile dès que HTTPS_ENABLED != false — et
+    frontend/scripts — `make lint-classes`, classes HUBCSS « fantômes »)
+    — JAMAIS les wrappers INITIALISE.* ni init_new_app.* (relancer le
+    INITIALISE du template sur une app v2 la re-transforme en pattern gras) ;
+    fichiers optionnels ignorés avec warning, template JAMAIS modifié ;
   - manifestes Hub à la racine (les deux backends) : hub-app.yaml (schéma
     hub.poulidor/v1 — catalogue « Apps GitHub » / ajout par l'UI Hub ;
     metadata.repository renseigné si --github ORG) + depends.yaml
@@ -65,8 +67,17 @@ SOCLE_ROOT = Path(__file__).resolve().parent
 # Infra copiée depuis le template (READ-ONLY) — entrées optionnelles :
 # absent => warning + skip. Le template n'est JAMAIS modifié.
 # NB : backend/ et frontend/ du template (ancien pattern "gras") ne sont
-# PAS copiés — seuls pytest.ini, docker-entrypoint.sh et public/design-system
-# (HUBCSS) le sont ; le code métier est embarqué ci-dessous, dérivé du canari.
+# PAS copiés — seuls pytest.ini, docker-entrypoint.sh, public/design-system
+# (HUBCSS) et frontend/scripts (outils lint-classes.mjs / verify-ui.mjs,
+# zéro code métier) le sont ; le code métier est embarqué ci-dessous, dérivé
+# du canari.
+# docker-compose.https.yml : override chargé par la cible `up` du Makefile
+# copié (`-f docker-compose.yml -f docker-compose.https.yml`) dès que
+# HTTPS_ENABLED != false — absent, `make up` casse à la première activation
+# HTTPS. frontend/scripts : `make lint-classes` = `cd frontend && npm run
+# lint:classes` → scripts/lint-classes.mjs (script npm de
+# FRONTEND_PACKAGE_JSON, chemin relatif à frontend/) ; verify-ui.mjs
+# (Playwright, config à fournir par l'app) voyage avec, sans effet de bord.
 # JAMAIS les wrappers INITIALISE.* (racine, ACTIONS/*) ni init_new_app.* :
 # relancer le INITIALISE du template sur une app v2 la re-transforme en
 # pattern gras. Ni les tests test_init_* du template, qui importent ce
@@ -80,6 +91,7 @@ INFRA_FILES = [
     "nginx.conf",
     "nginx-ssl.conf",
     "security-headers.conf",
+    "docker-compose.https.yml",
     ".dockerignore",
     ".gitignore",
     "opencode.json",
@@ -97,6 +109,7 @@ INFRA_DIRS = [
     ".github/instructions",
     ".opencode",
     "frontend/public/design-system",
+    "frontend/scripts",
 ]
 COPY_EXCLUDE = shutil.ignore_patterns(
     ".git", ".worktrees", "__pycache__", ".pytest_cache",
@@ -606,7 +619,8 @@ FRONTEND_PACKAGE_JSON = '''{
   "scripts": {
     "dev": "vite",
     "build": "vite build",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "lint:classes": "node scripts/lint-classes.mjs"
   },
   "dependencies": {
     "@poulidor/hub-socle": "file:../socle/frontend",
@@ -2090,9 +2104,10 @@ def copy_infra(template_root: Path, target: Path, warnings: list[str],
     """Copie l'infra du template (READ-ONLY) — entrées optionnelles :
     absent => warning + skip. JAMAIS de backend/frontend métier du template
     (ancien pattern gras) : seuls pytest.ini (python seulement),
-    docker-entrypoint.sh et public/design-system sont repris. JAMAIS les
-    wrappers INITIALISE.* ni init_new_app.*, ni les tests test_init_* du
-    template qui importent INITIALISE (COPY_EXCLUDE)."""
+    docker-entrypoint.sh, public/design-system et scripts (outils
+    lint-classes / verify-ui) sont repris. JAMAIS les wrappers INITIALISE.*
+    ni init_new_app.*, ni les tests test_init_* du template qui importent
+    INITIALISE (COPY_EXCLUDE)."""
     if not template_root.is_dir():
         warnings.append(f"template introuvable : {template_root} — infra non copiée")
         return

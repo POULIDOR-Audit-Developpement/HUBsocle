@@ -29,6 +29,7 @@ mon-app/
 │                                # APP_SOCLE_VERSION, champs métier (ex ITEMS_MAX_NAME_LENGTH)
 ├── docker-compose.yml           # durci (cf. §6) — additional_contexts socle, volumes slug-based,
 │                                #   contexte de build = racine de l'app (les deux backends)
+├── docker-compose.https.yml     # verbatim template — chargé par `make up` dès que HTTPS_ENABLED != false
 ├── Dockerfile.backend           # FROM poulidor/socle-api:${SOCLE_VERSION} + COPY backend/ + VERSION + depends.yaml
 ├── Dockerfile.frontend          # COPY --from=socle /frontend /socle/frontend AVANT npm install
 ├── nginx.conf / nginx-ssl.conf / security-headers.conf / Makefile / opencode.json
@@ -54,6 +55,7 @@ mon-app/
     ├── vite.config.js           # preserveSymlinks: true, proxy /api + /hub
     ├── index.html               # 3 liens /design-system/current (HUBCSS)
     ├── docker-entrypoint.sh     # verbatim template
+    ├── scripts/                 # verbatim template — lint-classes.mjs (`make lint-classes`, script npm lint:classes), verify-ui.mjs
     ├── public/design-system/current/   # copié du template (HUBCSS)
     └── src/{main.jsx, App.jsx, styles/index.css}
 ```
