@@ -10,6 +10,25 @@ Matrice de compatibilité (socle Python ↔ hub-client Rust) :
 |---|---|
 | socle 2.36.x | hub-client 0.1.0 |
 
+## [Unreleased]
+
+### Fixed
+- `hub-client::m2m` : mint M2M refusé en `403 « Service account désactivé »` (app
+  `pending` sur Hub strict, ou SA suspendu) — les credentials sont désormais
+  **conservées** et aucune réinscription n'est tentée (le Hub répondait `401
+  « Token M2M requis pour réinscrire cette application »` : deadlock, canal M2M
+  mort même après approbation admin). Cooldown exponentiel `60·2^(n-1)` (cap
+  1800 s) posé dès le premier refus, levé au premier mint 200. Nouveau
+  `M2M::is_m2m_unavailable()` (posé sur 403/401, levé sur 200).
+- `hub-client::core` : `/api/health` (`hub_connected`) et `/api/health/detailed`
+  (`status`, `hub.connected`) = enregistré ET canal M2M non refusé — fin du
+  faux vert d'une app enregistrée dont le mint est refusé.
+- `hub-client::app` : après un register réussi, `M2M::wait_until_ready` re-sonde
+  le mint à cadence constante 15 s (`M2M_REPROBE_INTERVAL_S`, parité
+  `hub_reconnection_loop`) jusqu'au premier 200 — rétablissement automatique
+  après approbation ; mint et sleep abortés immédiatement au shutdown
+  (`M2mError::Shutdown`). Parité stricte `hub_socle` (même correctif Python).
+
 ## [0.1.0] - 2026-11-15
 
 ### Fixed
@@ -53,7 +72,8 @@ Matrice de compatibilité (socle Python ↔ hub-client Rust) :
   (`storage/.hub_register.lock`), credentials `storage/.hub_credentials`
   3 lignes mode 0600, re-register complet si la version de l'app a changé
   (rotation M2M), override `M2M_CLIENT_ID`/`M2M_CLIENT_SECRET`, self-heal
-  401/403/404 (resync + re-register avec cooldowns), push `depends.yaml`
+  401/404 (resync + re-register avec cooldowns) ; 403 « SA désactivé » →
+  credentials conservées + cooldown (voir [Unreleased]), push `depends.yaml`
   (no-op si absent), support bootstrap token strict (parité `hub_client.py`).
 - `hub-client::auth` : `HubAuth` — JWKS fetch + cache (30 min mémoire →
   7 j disque, fallback PEM 1 h), validation RS256 + `exp` uniquement (parité :
@@ -65,6 +85,7 @@ Matrice de compatibilité (socle Python ↔ hub-client Rust) :
   `RoleGuard`/`ServiceAccountGuard` fail-closed (parité `auth.py`).
 - `hub-client::m2m` : mint `client_credentials` + cache (marge 2 min,
   fallback d'expiration 28 min), 401 → resync + retry backoff `2^n`,
+  403 « SA désactivé » → credentials conservées + cooldown (voir [Unreleased]),
   discovery + `call_discovered_service`, piggyback token utilisateur,
   garantie outbox via `GuaranteeSink` (parité `hub_client.py` +
   `m2m_share.py`).
@@ -84,8 +105,9 @@ Matrice de compatibilité (socle Python ↔ hub-client Rust) :
   littéral), `/api/health/detailed`, `/api/version`, `/api/config`, `/api/me`,
   routes M2M/discovery/outbox/migrations admin ; `app` assemble le routeur
   (ordre de montage socle, CORS + CatchPanic JSON) et le lifespan (register
-  en fond, serve immédiat, time-sync, SIGTERM propre, workers `APP_WORKERS`)
-  — parité `routes/core.py` + `app.py::create_app` (hors `cert_sync`, v1).
+  en fond, serve immédiat, time-sync, SIGTERM propre, workers `APP_WORKERS`),
+  re-sonde M2M après register (voir [Unreleased]) — parité `routes/core.py` +
+  `app.py::create_app` (hors `cert_sync`, v1).
 
 > **Filet de parité** : la suite de contrat backend-agnostique
 > `HUBsocle/tests/contract/` (cible `make test-contract`, HTTP noir contre
