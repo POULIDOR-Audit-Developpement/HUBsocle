@@ -3,19 +3,19 @@
 
 """Tests INITIALISE v2 `--backend rust` (génération en tmp, template fixture).
 
-- Non-régression : le mode python (défaut) produit un arbre IDENTIQUE à
-  celui d'avant l'introduction du flag (INITIALISE.py extrait de git),
-  SAUF le shell frontend volontairement aligné (cf. test_generated_front_shell) ;
+- Mode python (défaut) : contrat des fichiers clés de l'arbre généré
+  (test_python_tree_cles — remplace la comparaison stricte à l'historique
+  git, cassée par conception dès que la sortie python évolue) ;
 - Mode rust : arbre attendu (crate backend + hub-client embarqué +
-  Cargo.lock), Dockerfile dataplane, compose durci inchangé, .env.example
+  Cargo.lock), Dockerfile dataplane, compose durci inchangé (contexte de
+  build = racine de l'app, parité template), .env.example
   BACKEND_KIND/APP_HUB_CLIENT_VERSION/APP_SOCLE_TARGET sans
   APP_SOCLE_VERSION, Makefile patché, tests backend absents du généré ;
+- Image : `COPY depends.yaml /app/depends.yaml` dans les DEUX Dockerfiles ;
 - scripts/sync_hub_client.py : aligne le .env sur la crate embarquée.
 """
 import importlib.util
-import os
 import re
-import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -69,14 +69,15 @@ test-cov: ## Lancer les tests avec couverture (hôte)
 @pytest.fixture
 def template_root(tmp_path):
     """Arbre template minimal : les fichiers que le générateur copie. Le
-    Makefile porte les VRAIS motifs du template (patch rust testables)."""
+    Makefile porte les VRAIS motifs du template (patch rust testables).
+    backend/pytest.ini y figure : copié en python seulement (sa présence
+    en rust est une régression)."""
     t = tmp_path / "template"
     for rel in ["scripts/update_env.py", "ACTIONS/PYTHON/INITIALISE.py",
                 "hub_mcp/__init__.py", ".opencode/skills/verify-feature/SKILL.md",
                 "docs/HUB_MCP.md", ".github/instructions/x.instructions.md",
-                ".dockerignore", ".gitignore", "opencode.json", "INITIALISE.py",
-                "nginx.conf", "nginx-ssl.conf", "MAJ.sh", "backend/entrypoint.sh",
-                "backend/pytest.ini"]:
+                ".dockerignore", ".gitignore", "opencode.json",
+                "nginx.conf", "nginx-ssl.conf", "backend/pytest.ini"]:
         f = t / rel
         f.parent.mkdir(parents=True, exist_ok=True)
         f.write_text("# template stub\n")
@@ -104,114 +105,26 @@ def generate(tmp_path, template_root, slug="testgen", symlink=False,
     return r, target
 
 
-def _tree(root: Path) -> dict[str, str]:
-    """Arbre plat {chemin relatif: contenu} — .git exclu (métadonnées de
-    commit non comparables), symlinks représentés par leur cible."""
-    out: dict[str, str] = {}
-    for path in sorted(root.rglob("*")):
-        rel = path.relative_to(root)
-        if ".git" in rel.parts:
-            continue
-        if path.is_symlink():
-            out[str(rel)] = f"symlink:{os.readlink(path)}"
-        elif path.is_file():
-            out[str(rel)] = path.read_text(encoding="utf-8", errors="replace")
-    return out
-
-
-def _extract_pre_patch_initialise(tmp_path) -> Path | None:
-    """Extrait INITIALISE.py tel qu'AVANT l'introduction de `--backend`
-    (parent du plus ancien commit touchant la chaîne), pour comparer les
-    arbres générés avant/après patch. None si indéterminable (pytest.skip
-    côté test — jamais de faux vert)."""
-    def git(*args: str) -> subprocess.CompletedProcess:
-        return subprocess.run(["git", "-C", str(SOCLE_ROOT), *args],
-                              capture_output=True, text=True)
-
-    if not (SOCLE_ROOT / ".git").exists():
-        return None
-    head = git("show", "HEAD:INITIALISE.py")
-    if head.returncode != 0:
-        return None
-    if '"--backend", choices' not in head.stdout:
-        # HEAD est antérieur au flag : référence directe.
-        source, commit = head.stdout, "HEAD"
-    else:
-        log = git("log", "--format=%H", "--reverse", "-S",
-                  '"--backend", choices', "--", "INITIALISE.py")
-        if log.returncode != 0 or not log.stdout.strip():
-            return None
-        first = log.stdout.split()[0]
-        parent = git("rev-parse", f"{first}^")
-        if parent.returncode != 0:
-            return None  # le flag est là dès le commit racine : pas d'état avant
-        src = git("show", f"{parent.stdout.strip()}:INITIALISE.py")
-        if src.returncode != 0:
-            return None
-        source, commit = src.stdout, parent.stdout.strip()
-    # L'ancien script résout SOCLE_ROOT = son propre dossier : reproduire la
-    # structure minimale (VERSION) pour un run équivalent.
-    socle_old = tmp_path / "socle_old"
-    socle_old.mkdir(exist_ok=True)
-    shutil.copy2(SOCLE_ROOT / "VERSION", socle_old / "VERSION")
-    old_py = socle_old / "INITIALISE.py"
-    old_py.write_text(source, encoding="utf-8")
-    print(f"référence pré-patch : {commit}")
-    return old_py
-
-
 # ==================================================================
-# Non-régression — mode python : arbre identique avant/après patch
+# Mode python (défaut) — contrat des fichiers clés de l'arbre généré
 # ==================================================================
 
-def test_python_mode_unchanged(tmp_path, template_root):
-    """Le mode python (défaut) génère EXACTEMENT le même arbre qu'avant
-    l'introduction du flag `--backend` (aucun changement comportemental)."""
-    old_py = _extract_pre_patch_initialise(tmp_path)
-    assert old_py is not None, \
-        "référence pré-patch indéterminable — investiguer l'historique git"
-    old_target = tmp_path / "gen_old"
-    r_old = subprocess.run(
-        [sys.executable, str(old_py), "--name", "Test Gen", "--slug", "treeold",
-         "--description", "desc", "--target", str(old_target),
-         "--template-root", str(template_root), "--api-port", "46990",
-         "--frontend-port", "46991", "--subnet", "10.50.90.0/24", "--no-symlink"],
-        capture_output=True, text=True, cwd=tmp_path)
-    assert r_old.returncode == 0, r_old.stderr
+def test_python_tree_cles(tmp_path, template_root):
+    """Le mode python (défaut) produit l'arbre attendu : manifestes Hub à la
+    racine (hub-app.yaml + depends.yaml), backend Python (main.py +
+    pytest.ini, JAMAIS de crate Cargo), Dockerfile.backend à la racine de
+    l'app, et un .dockerignore racine sans entrée Cargo (backend/target/ est
+    un artefact du backend Rust uniquement)."""
+    r, target = generate(tmp_path, template_root)
+    assert r.returncode == 0, r.stderr
 
-    # MÊME slug (tous les fichiers tokenisés en dépendent), cibles distinctes.
-    r_new, new_target = generate(
-        tmp_path, template_root, slug="treeold", target_override=tmp_path / "gen_new")
-    assert r_new.returncode == 0, r_new.stderr
-
-    old_tree = _tree(old_target)
-    new_tree = _tree(new_target)
-    # __SOCLE_RELPATH__ (dev symlink du compose) dépend de l'EMPLACEMENT du
-    # générateur — l'ancien script tourne depuis sa copie tmp ; ce n'est pas
-    # un changement de comportement, on normalise le chemin.
-    old_rel = os.path.relpath(old_py.parent, old_target)
-    new_rel = os.path.relpath(SOCLE_ROOT, new_target)
-    old_tree = {
-        key: value.replace(old_rel, new_rel)
-        for key, value in old_tree.items()
-    }
-    # Shell frontend volontairement mis à jour depuis le patch « UI shell »
-    # (parité Header version / dark mode / Déconnexion avec
-    # HUBapp_TEMPLATE_base/routes/root.jsx, import du contrat CSS socle
-    # §5.7, barre header app-side recette hub-shell HUBCSS) : ces trois
-    # fichiers sortent de la comparaison stricte — leur contrat NOUVEAU est
-    # asserté par test_generated_front_shell. Tout autre écart entre
-    # l'arbre pré-flag et l'arbre généré reste une régression.
-    shell_files = {
-        "frontend/src/App.jsx",
-        "frontend/src/main.jsx",
-        "frontend/src/styles/index.css",
-    }
-    old_tree = {k: v for k, v in old_tree.items() if k not in shell_files}
-    new_tree = {k: v for k, v in new_tree.items() if k not in shell_files}
-    assert old_tree == new_tree, \
-        f"mode python modifié : {set(old_tree) ^ set(new_tree)} / " \
-        f"{[k for k in old_tree if k in new_tree and old_tree[k] != new_tree[k]]}"
+    for rel in ["hub-app.yaml", "depends.yaml", "backend/main.py",
+                "backend/pytest.ini", "Dockerfile.backend", "docker-compose.yml",
+                "Makefile", ".dockerignore"]:
+        assert (target / rel).exists(), rel
+    assert not (target / "backend/Cargo.toml").exists()
+    dockerignore = (target / ".dockerignore").read_text()
+    assert "backend/target/" not in dockerignore, dockerignore
 
 
 # ==================================================================
@@ -258,11 +171,15 @@ def test_rust_mode_generates_expected_tree(tmp_path, template_root):
                 "backend/src/items.rs", "backend/migrations/001_create_items.sql",
                 "backend/hub-client/Cargo.toml", "backend/hub-client/src/lib.rs",
                 "backend/hub-client/src/config.rs", "backend/Cargo.lock",
-                "backend/.dockerignore", "Dockerfile.backend", "Dockerfile.frontend",
+                "hub-app.yaml", "depends.yaml",
+                "Dockerfile.backend", "Dockerfile.frontend",
                 "docker-compose.yml", ".env.example", "VERSION", "CHANGELOG.md",
                 "scripts/sync_hub_client.py", "ssl/.gitkeep", "Makefile",
                 "frontend/package.json"]:
         assert (target / rel).exists(), rel
+    # Contexte de build = racine : plus de backend/.dockerignore (mort).
+    assert not (target / "backend/.dockerignore").exists()
+    assert not (target / "backend/pytest.ini").exists()
 
     # Dockerfile = pattern dataplane (builder rust + runtime slim + curl).
     dockerfile = (target / "Dockerfile.backend").read_text()
@@ -279,14 +196,24 @@ def test_rust_mode_generates_expected_tree(tmp_path, template_root):
     version_pos = dockerfile.index('RUN echo "${APP_VERSION}" > VERSION')
     assert workdir_pos < version_pos, "WORKDIR /app doit précéder l'écriture de VERSION"
 
-    # Compose : api construite depuis ./backend, healthcheck /api/health,
-    # durcissement inchangé.
+    # Compose : contexte de build = RACINE de l'app (parité template —
+    # depends.yaml, à la racine, voyage dans l'image), Dockerfile.backend
+    # à la racine ; healthcheck /api/health et durcissement inchangés. Seul
+    # le bloc api est regardé : le frontend a aussi `context: .`.
     compose = (target / "docker-compose.yml").read_text()
-    assert "context: ./backend" in compose
+    api_block = compose.split("# === API BACKEND", 1)[1].split("# === FRONTEND", 1)[0]
+    assert re.search(r"^\s+context: \.\s*$", api_block, re.M), api_block
+    assert re.search(r"^\s+dockerfile: Dockerfile\.backend\s*$", api_block, re.M), api_block
     assert "curl -sf http://localhost:8000/api/health" in compose
     assert "no-new-privileges:true" in compose
     assert "cap_drop:" in compose
     assert "condition: service_healthy" in compose
+
+    # .dockerignore RACINE (contexte de build) : exclut les artefacts Cargo
+    # locaux de l'app (backend/target/ — sinon `cargo test` local envoie des
+    # Go au daemon).
+    dockerignore = (target / ".dockerignore").read_text()
+    assert "backend/target/" in dockerignore.splitlines(), dockerignore
 
     # .env.example : rust + hub-client + cible socle, SANS APP_SOCLE_VERSION.
     env = (target / ".env.example").read_text()
@@ -306,6 +233,52 @@ def test_rust_mode_generates_expected_tree(tmp_path, template_root):
 
     # Tests backend absents du généré (ils vivent dans HUBsocle/rust).
     assert not (target / "backend/tests").exists()
+
+
+# ==================================================================
+# Image — depends.yaml embarqué + contexte de build = racine (les 2 backends)
+# ==================================================================
+
+@pytest.mark.parametrize("backend", [None, "rust"])
+def test_dockerfiles_incluent_depends_yaml(tmp_path, template_root, backend):
+    """`COPY depends.yaml /app/depends.yaml` dans Dockerfile.backend des
+    DEUX backends : le socle (backend/ puis racine /app) et la crate
+    hub-client (CWD /app) le lisent au register pour pousser les
+    dépendances inter-apps au Hub."""
+    r, target = generate(tmp_path, template_root, backend=backend,
+                         target_override=tmp_path / f"gen_{backend or 'python'}")
+    assert r.returncode == 0, r.stderr
+    dockerfile = (target / "Dockerfile.backend").read_text()
+    assert "COPY depends.yaml /app/depends.yaml" in dockerfile, dockerfile
+
+
+def test_rust_dockerfile_copies_prefixees_backend(tmp_path, template_root):
+    """Contexte de build Rust = racine de l'app : toute source COPY du
+    contexte part de backend/ (sauf --from= et depends.yaml, à la racine).
+    Une COPY non préfixée cherche ses sources à la racine → build cassé."""
+    r, target = generate(tmp_path, template_root, backend="rust")
+    assert r.returncode == 0, r.stderr
+    dockerfile = (target / "Dockerfile.backend").read_text()
+    copies = [line for line in dockerfile.splitlines()
+              if line.startswith("COPY ") and "--from=" not in line
+              and "depends.yaml" not in line]
+    assert len(copies) == 6, copies
+    for line in copies:
+        assert line.startswith("COPY backend/"), \
+            f"source hors backend/ (contexte = racine) : {line}"
+
+
+def test_dockerignore_rust_append_isole_par_saut_de_ligne(tmp_path, template_root):
+    """L'append .dockerignore (rust) commence par un saut de ligne : collé à
+    un .dockerignore de template SANS newline final, il fusionnerait avec la
+    dernière règle (ex. `ssl/` → `ssl/# Artefacts…` : règle perdue)."""
+    (template_root / ".dockerignore").write_text("# dernière règle du template")
+    r, target = generate(tmp_path, template_root, backend="rust")
+    assert r.returncode == 0, r.stderr
+    lines = (target / ".dockerignore").read_text().splitlines()
+    assert "# dernière règle du template" in lines, lines
+    assert "backend/target/" in lines, lines
+    assert any(l.startswith("# Artefacts Cargo locaux") for l in lines), lines
 
 
 # ==================================================================
@@ -399,11 +372,14 @@ def test_rust_tokens_substituted(tmp_path, template_root):
             content = path.read_text(encoding="utf-8", errors="replace")
             if "__NAME__" in content or "__slug__" in content:
                 leftovers.append(str(path.relative_to(target)))
-    for path in [target / "Dockerfile.backend", target / "docker-compose.yml",
-                 target / ".env.example", target / "CHANGELOG.md"]:
+    for path in [target / "hub-app.yaml", target / "Dockerfile.backend",
+                 target / "docker-compose.yml", target / ".env.example",
+                 target / "CHANGELOG.md"]:
         content = path.read_text(encoding="utf-8")
-        assert "__NAME__" not in content, path
-        assert "__slug__" not in content, path
+        # Tokens d'identité + tokens du manifeste Hub (__MANIFEST_*__,
+        # __REPOSITORY_LINE__) : aucun résidu dans les fichiers racine.
+        for token in ("__NAME__", "__slug__", "__MANIFEST", "__REPOSITORY__"):
+            assert token not in content, f"{path} : token non substitué {token}"
     assert leftovers == [], f"tokens non substitués : {leftovers}"
     assert 'mon-rust' in (target / "Dockerfile.backend").read_text()
     # Self-reference du squelette : la crate générée ne doit PLUS référencer

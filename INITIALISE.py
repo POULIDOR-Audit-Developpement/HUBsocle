@@ -18,10 +18,17 @@ socle 2.22.5) — cf. docs/REFERENCE-APP-FINE.md :
     QueryClientProvider, design HUBCSS /design-system/current ;
   - docker durci : FROM poulidor/socle-api:${APP_SOCLE_VERSION:?},
     additional_contexts socle (chemin CALCULÉ, jamais deviné),
-    volumes slug-based, subnet épinglé, ssl/.gitkeep ;
+    volumes slug-based, subnet épinglé, ssl/.gitkeep, contexte de build =
+    racine de l'app (les deux backends — parité template) ;
   - infra copiée depuis HUBapp_TEMPLATE_base (Makefile, scripts, ACTIONS,
-    hub_mcp, docs, .opencode, nginx, MAJ.sh) — fichiers optionnels ignorés
-    avec warning, template JAMAIS modifié ;
+    hub_mcp, docs, .opencode, nginx) — JAMAIS les wrappers INITIALISE.* ni
+    init_new_app.* (relancer le INITIALISE du template sur une app v2 la
+    re-transforme en pattern gras) ; fichiers optionnels ignorés avec
+    warning, template JAMAIS modifié ;
+  - manifestes Hub à la racine (les deux backends) : hub-app.yaml (schéma
+    hub.poulidor/v1 — catalogue « Apps GitHub » / ajout par l'UI Hub ;
+    metadata.repository renseigné si --github ORG) + depends.yaml
+    (dépendances inter-apps, embarqué dans l'image : COPY /app/depends.yaml) ;
   - git init -b main + commit 0.1.0 ;
   - ZÉRO réseau au scaffold (aucun pip/npm/docker pull ; docker est
     uniquement interrogé localement si --subnet est absent).
@@ -29,16 +36,21 @@ socle 2.22.5) — cf. docs/REFERENCE-APP-FINE.md :
 Usage :
   python3 INITIALISE.py --name "Mon App" --slug mon-app [--description "Desc"] \
       [--backend {python,rust}] [--target DIR] [--template-root DIR] \
-      [--api-port P] [--frontend-port P] [--subnet 10.50.N.0/24] [--no-symlink]
+      [--api-port P] [--frontend-port P] [--subnet 10.50.N.0/24] [--no-symlink] \
+      [--github ORG]
+
+Point d'entrée recommandé (méta-repo POULIDOR) :
+  bash scripts/create_app.sh <slug> [--backend rust] [--name "Nom affiché"]
 
 --description est optionnel (défaut : le nom).
 --backend rust génère un backend Rust (crate __slug__ + hub-client embarqué,
-miroir HUBsocle/rust/app-skeleton — Dockerfile dataplane, compose durci
-inchangé, Makefile patché sync-env/test) ; python (défaut) = socle FastAPI,
-comportement historique inchangé.
+miroir HUBsocle/rust/app-skeleton — Dockerfile dataplane, Makefile patché
+sync-env/test) ; python (défaut) = socle FastAPI. Mêmes manifestes Hub,
+même infra et même compose durci (contexte de build = racine) pour les deux.
 """
 import argparse
 import datetime as _dt
+import json
 import os
 import re
 import shutil
@@ -53,25 +65,29 @@ SOCLE_ROOT = Path(__file__).resolve().parent
 # Infra copiée depuis le template (READ-ONLY) — entrées optionnelles :
 # absent => warning + skip. Le template n'est JAMAIS modifié.
 # NB : backend/ et frontend/ du template (ancien pattern "gras") ne sont
-# PAS copiés — seuls entrypoint.sh, pytest.ini, docker-entrypoint.sh et
-# public/design-system (HUBCSS) le sont ; le code métier est embarqué
-# ci-dessous, dérivé du canari.
+# PAS copiés — seuls pytest.ini, docker-entrypoint.sh et public/design-system
+# (HUBCSS) le sont ; le code métier est embarqué ci-dessous, dérivé du canari.
+# JAMAIS les wrappers INITIALISE.* (racine, ACTIONS/*) ni init_new_app.* :
+# relancer le INITIALISE du template sur une app v2 la re-transforme en
+# pattern gras. Ni les tests test_init_* du template, qui importent ce
+# module : orphelins dans une app v2, ils cassent la collecte de tout pytest
+# lancé à la racine de l'app (ModuleNotFoundError: INITIALISE).
+# Chaque entrée listée DOIT exister dans le vrai template
+# (une entrée fantôme = un warning à chaque génération).
 # ------------------------------------------------------------------
 INFRA_FILES = [
     "Makefile",
-    "MAJ.sh",
     "nginx.conf",
     "nginx-ssl.conf",
     "security-headers.conf",
     ".dockerignore",
     ".gitignore",
     "opencode.json",
-    "INITIALISE.py",
-    "INITIALISE.sh",
-    "INITIALISE.bat",
-    "backend/entrypoint.sh",
-    "backend/pytest.ini",
     "frontend/docker-entrypoint.sh",
+]
+# Copiés en python seulement (pas de reste Python dans un backend Rust).
+INFRA_FILES_PYTHON_ONLY = [
+    "backend/pytest.ini",
 ]
 INFRA_DIRS = [
     "scripts",
@@ -85,16 +101,21 @@ INFRA_DIRS = [
 COPY_EXCLUDE = shutil.ignore_patterns(
     ".git", ".worktrees", "__pycache__", ".pytest_cache",
     "node_modules", "dist", ".superpowers",
+    "INITIALISE.*", "init_new_app.*", "test_init_*",
 )
 EXEC_FILES = [
-    "MAJ.sh", "INITIALISE.sh", "backend/entrypoint.sh",
     "frontend/docker-entrypoint.sh",
     "scripts/generate-ssl.sh", "scripts/install-hooks.sh",
     "scripts/git-hooks/pre-commit",
 ]
 
-API_PORT_RANGE = (46900, 46949)
-FRONT_PORT_RANGE = (46950, 46999)
+# Plages de détection = POOL D'ALLOCATION DU HUB (HUB_base/hub/app/config.py :
+# app_port_api_start/end, app_port_frontend_start/end ; frontend par pas de 2 =
+# port + HTTPS). Hors pool ⇒ `make sync-env` répond 409 « conflit d'allocation »
+# et n'écrit pas le .env — l'app ne démarre pas (template ≥ 2.40.4 réconcilie les
+# ports du .env auprès du Hub ; labo 03/12/2026).
+API_PORT_RANGE = (9000, 9499)
+FRONT_PORT_RANGE = (4200, 4699)
 SUBNET_SWEEP = range(1, 100)          # 10.50.1.0/24 .. 10.50.99.0/24
 SUBNET_FALLBACK = "10.50.40.0/24"
 SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
@@ -107,7 +128,9 @@ ITEMS_MAX_NAME_LENGTH_DEFAULT = 120
 # render() (jamais f-strings : les templates contiennent des braces
 # JS/CSS/Python) — tokens disponibles : __NAME__ __slug__ __DESCRIPTION__
 # __API_PORT__ __FRONTEND_PORT__ __FRONTEND_HTTPS_PORT__ __SUBNET__
-# __SOCLE_VERSION__ __SOCLE_RELPATH__ __ITEMS_MAX_NAME_LENGTH__ __DATE__.
+# __SOCLE_VERSION__ __SOCLE_RELPATH__ __ITEMS_MAX_NAME_LENGTH__ __DATE__
+# + manifeste Hub : __MANIFEST_NAME__ __MANIFEST_DESCRIPTION__
+# __REPOSITORY_LINE__ (scalaires déjà quotés, jamais de render brut).
 # ==================================================================
 
 BACKEND_MAIN = '''"""__NAME__ — app fine sur socle hub-socle."""
@@ -845,13 +868,16 @@ ARG SOCLE_VERSION
 FROM poulidor/socle-api:${SOCLE_VERSION}
 COPY backend/ /app/
 COPY VERSION /app/VERSION
+COPY depends.yaml /app/depends.yaml
 '''
 
 DOCKERFILE_BACKEND_RUST = '''# __NAME__ — backend Rust (crate __slug__, hub-client embarqué)
 # Pattern dataplane (exemple-app) : build multi-stage — la couche des
 # dépendances est mise en cache Docker tant que Cargo.toml / Cargo.lock ne
 # changent pas ; runtime debian:bookworm-slim minimal + curl (healthcheck
-# compose). Contexte de build = ./backend (cf. docker-compose.yml).
+# compose). Contexte de build = racine de l'app (cf. docker-compose.yml) :
+# les sources COPY sont préfixées backend/, depends.yaml vit à la racine
+# (parité template).
 # NB : PAS d'image socle — le contrat Hub est la crate hub-client embarquée
 # (parité avec le socle Python ; matrice : HUBsocle/rust/CHANGELOG.md).
 
@@ -862,8 +888,8 @@ WORKDIR /build
 # Manifestes seuls d'abord : l'astuce du src fictif (dummy main/lib) force
 # cargo à ne compiler QUE les dépendances — couche cache tant que les
 # manifestes ne changent pas.
-COPY Cargo.toml Cargo.lock ./
-COPY hub-client ./hub-client
+COPY backend/Cargo.toml backend/Cargo.lock ./
+COPY backend/hub-client ./hub-client
 RUN mkdir src \\
     && echo "fn main() {}" > src/main.rs \\
     && echo "" > src/lib.rs \\
@@ -871,8 +897,8 @@ RUN mkdir src \\
     && rm -rf src
 
 # Vrai code : seul le crate __slug__ est recompilé (déps déjà en cache).
-COPY src ./src
-COPY migrations ./migrations
+COPY backend/src ./src
+COPY backend/migrations ./migrations
 RUN touch src/main.rs src/lib.rs && cargo build --release
 
 # ─── Stage 2 : runtime ───
@@ -896,8 +922,8 @@ RUN apt-get update \\
     && rm -rf /var/lib/apt/lists/*
 
 # Version exposée par /api/health (hub_client.config.app_version lit
-# /app/VERSION). APP_VERSION vient de docker-compose : le contexte de
-# build est ./backend, le VERSION de l'app vit à la racine.
+# /app/VERSION). APP_VERSION vient de docker-compose (ARG) : la version
+# exposée suit le .env de l'app. Contexte de build = racine de l'app.
 ARG APP_VERSION=0.0.0
 RUN echo "${APP_VERSION}" > VERSION
 
@@ -905,9 +931,11 @@ RUN echo "${APP_VERSION}" > VERSION
 # HUB_CLIENT_MIGRATIONS_DIR — CARGO_MANIFEST_DIR est un chemin de BUILD,
 # absent du conteneur (pointeur G4). Migrations app (001-08x) en
 # /app/migrations (dossier fusionné standard de run_lifespan).
-COPY hub-client/migrations /app/hub-client-migrations
+COPY backend/hub-client/migrations /app/hub-client-migrations
 ENV HUB_CLIENT_MIGRATIONS_DIR=/app/hub-client-migrations
-COPY migrations /app/migrations
+COPY backend/migrations /app/migrations
+# Dépendances inter-apps : lues au register (CWD /app) et poussées au Hub.
+COPY depends.yaml /app/depends.yaml
 
 COPY --from=builder /build/target/release/__slug__ /usr/local/bin/__slug__
 
@@ -1227,15 +1255,16 @@ networks:
 # Service api VARIANTE RUST — substitué au bloc api python par compose_rust()
 # (marqueurs stables « # === API BACKEND === » / « # === FRONTEND === »).
 # Postgres et frontend : IDENTIQUES au compose python (durcissement inchangé).
-# Différences : build = crate ./backend (Dockerfile.backend dataplane,
-# APP_VERSION en ARG — pas d'image socle), le reste (healthcheck /api/health,
-# 512M, cap_drop ALL, no-new-privileges, depends postgres healthy, volumes,
-# ports) inchangé.
+# Différences : build depuis la RACINE de l'app (context: ., Dockerfile.backend
+# dataplane — COPY préfixées backend/, depends.yaml embarqué ; parité
+# template), APP_VERSION en ARG — pas d'image socle ; le reste (healthcheck
+# /api/health, 512M, cap_drop ALL, no-new-privileges, depends postgres
+# healthy, volumes, ports) inchangé.
 COMPOSE_API_SERVICE_RUST = '''  # === API BACKEND (Rust — crate __slug__, hub-client embarqué) ===
   api:
     build:
-      context: ./backend
-      dockerfile: ../Dockerfile.backend
+      context: .
+      dockerfile: Dockerfile.backend
       args:
         - APP_VERSION=${APP_VERSION:-0.0.0}
     container_name: ${APP_SLUG:-__slug__}-api
@@ -1551,12 +1580,6 @@ lto = "thin"
 strip = true
 '''
 
-# Contexte de build Docker = ./backend (docker-compose.yml) : exclure les
-# artefacts locaux Cargo (le build compile ses propres couches cache).
-BACKEND_RUST_DOCKERIGNORE = '''# Artefacts Cargo locaux (contexte Docker = ./backend)
-target/
-'''
-
 # scripts/sync_hub_client.py — miroir scripts/sync_socle_version.py (apps
 # python) : aligne APP_HUB_CLIENT_VERSION sur la crate hub-client embarquée.
 SYNC_HUB_CLIENT_SCRIPT = '''#!/usr/bin/env python3
@@ -1714,6 +1737,15 @@ def gitignore_append(backend: str) -> str:
     return text
 
 
+def dockerignore_append(backend: str) -> str:
+    """Append .dockerignore (contexte de build = racine de l'app, les deux
+    backends) : backend/target/ en mode rust — un `cargo test` local ne doit
+    pas envoyer des Go d'artefacts au daemon. Rien en python."""
+    if backend == "rust":
+        return "\n# Artefacts Cargo locaux (contexte Docker = racine de l'app)\nbackend/target/\n"
+    return ""
+
+
 def embedded_hub_client_version() -> str:
     """Version de la crate hub-client embarquée (source : rust/hub-client/
     Cargo.toml — la copie backend/hub-client porte la même). Drift → la
@@ -1738,7 +1770,6 @@ def rust_backend_files(tokens: dict[str, str], warnings: list[str]) -> dict[str,
     slug = tokens["__slug__"]
     files: dict[str, str] = {
         "backend/Cargo.toml": render(BACKEND_RUST_CARGO_TOML, tokens),
-        "backend/.dockerignore": BACKEND_RUST_DOCKERIGNORE,
         "scripts/sync_hub_client.py": SYNC_HUB_CLIENT_SCRIPT,
     }
     for rel in ["src/main.rs", "src/lib.rs", "src/items.rs",
@@ -1775,6 +1806,66 @@ curl http://localhost:__API_PORT__/api/health
 ```
 
 Référence du pattern : `HUBsocle/docs/REFERENCE-APP-FINE.md`.
+'''
+
+# Certificat Hub (schéma hub.poulidor/v1 — HUB_base/hub/app/hub_app_manifest.py) :
+# sans lui l'app est invisible du catalogue « Apps GitHub » du Hub et refusée à
+# l'ajout par l'UI (422). Contrat : metadata.name 1-100, slug ^[a-z0-9-]+$,
+# description ≤ 300, spec.type ∈ business|infra|tool. Parité avec le manifeste
+# du INITIALISE du template (update_hub_app_manifest). Les scalaires name /
+# description arrivent déjà quotés (json.dumps → double quotes YAML) : un nom
+# contenant `:` / `#` / guillemets ne peut pas casser le YAML.
+HUB_APP_MANIFEST = '''# ─────────────────────────────────────────────────────────────
+# Certificat Hub — déclare ce projet comme application Hub.
+#
+# Requis pour apparaître dans le catalogue « Apps GitHub » du Hub et pouvoir
+# y être déployé (schéma hub.poulidor/v1). Généré par INITIALISE v2 ;
+# le champ repository (optionnel) est cross-checké par le Hub avec l'URL du
+# dépôt — le renseigner après création du dépôt GitHub s'il est commenté.
+# ─────────────────────────────────────────────────────────────
+apiVersion: hub.poulidor/v1
+kind: HubApp
+metadata:
+  name: __MANIFEST_NAME__
+  slug: __slug__
+  description: __MANIFEST_DESCRIPTION__
+  __REPOSITORY_LINE__
+spec:
+  type: business
+  healthCheck: /api/health
+'''
+
+# Dépendances inter-apps — copie FIDÈLE de HUBapp_TEMPLATE_base/depends.yaml
+# (en-tête documenté + `depends_on: []`). Constante inline plutôt que copie du
+# template : le fichier existe TOUJOURS (un `COPY depends.yaml` Docker dont la
+# source manque fait échouer le build). Le socle le cherche dans backend/ puis
+# à la racine /app ; la crate hub-client le lit au CWD (/app).
+DEPENDS_YAML = '''# ============================================================
+# Dépendances inter-apps de cette application
+# ============================================================
+# Déclaré au Hub à chaque register par le socle
+# (hub_client._push_deps_to_hub, best-effort) — alimente le
+# dashboard dépendances du Hub (table app_dependencies).
+#
+# ⚠️ Voyage avec git ET doit être dans l'image : le Dockerfile.backend
+# fait `COPY depends.yaml /app/depends.yaml` (le socle le cherche dans
+# backend/ puis à la racine /app).
+#
+# ⚠️ Slugs : TOUJOURS le slug RÉEL au registre du Hub (vérifier par
+# discovery dans le conteneur : hub_client.discover_services()).
+# La résolution par préfixe du socle (resolve_service_slug) ne retient
+# que les candidats « {base}- » tiret inclus — ex. « exemple-app » ne
+# peut jamais résoudre vers « exemple-apps ». Règle : le slug de base
+# déclaré ici = le slug exact partagé ; resolve_service_slug ne sert
+# qu'aux suffixes d'environnement (-ws en atelier).
+#
+# Format :
+# depends_on:
+#   - slug: mon-app               # slug exact partagé par l'app cible
+#     note: "Ce que l'app en fait (endpoint(s) appelé(s), usage)"
+#
+# Cette app démo n'appelle aucun autre service :
+depends_on: []
 '''
 
 GIT_COMMIT_MSG = "feat: __slug__ 0.1.0 — app fine sur socle __SOCLE_VERSION__ (INITIALISE v2)"
@@ -1831,7 +1922,15 @@ def find_free_port(start: int, end: int, block: int = 1,
     entre le sweep et le docker compose up) — la vérification finale reste
     le bind réel du conteneur."""
     taken = taken or set()
-    for port in range(start, end + 2 - block):
+    # block=2 (frontend : port + HTTPS) : candidats PAIRS seulement, au pas
+    # de 2 — les mêmes que l'allocateur du Hub (pas de 2 depuis 4200 ; un
+    # souhait impair = PortAllocationConflict → 409 au make sync-env), et
+    # dernier candidat + 1 ≤ end. Borne basse impaire (appel direct) : le
+    # premier candidat est rendu pair.
+    if block == 2 and start % 2:
+        start += 1
+    step = 2 if block == 2 else 1
+    for port in range(start, end + 2 - block, step):
         if any(p in taken for p in range(port, port + block)):
             continue
         if all(_bindable(p) for p in range(port, port + block)):
@@ -1840,20 +1939,28 @@ def find_free_port(start: int, end: int, block: int = 1,
 
 
 def declared_app_ports(apps_root: Path) -> set[int]:
-    """Ports déclarés dans les .env des apps existantes (APPS/*/.env) :
-    API_PORT, FRONTEND_PORT, FRONTEND_HTTPS_PORT. Une valeur vide ou absente
-    est ignorée. Ces ports sont réservés pour le sweep même s'ils sont
+    """Ports déclarés par les apps existantes — APPS/*/.env ET
+    APPS/*/.env.example (une app v2 fraîche ne porte que .env.example, le
+    .env naît au make sync-env) : API_PORT, FRONTEND_PORT,
+    FRONTEND_HTTPS_PORT. Une valeur vide ou absente est ignorée. Un
+    FRONTEND_PORT dont le HTTPS n'est pas déclaré réserve aussi P+1 (le
+    compose bindera frontend+1). Chaque fichier est lu une fois, l'union est
+    dédupliquée. Ces ports sont réservés pour le sweep même s'ils sont
     libres au bind socket (app arrêtée)."""
     ports: set[int] = set()
     if not apps_root.is_dir():
         return ports
-    for env in sorted(apps_root.glob("*/.env")):
+    for env in sorted(apps_root.glob("*/.env")) + sorted(apps_root.glob("*/.env.example")):
+        declared: dict[str, int] = {}
         for line in env.read_text(encoding="utf-8", errors="replace").splitlines():
             m = re.match(
                 r"^(API_PORT|FRONTEND_PORT|FRONTEND_HTTPS_PORT)=(\d+)\s*$",
                 line.strip())
             if m:
-                ports.add(int(m.group(2)))
+                declared[m.group(1)] = int(m.group(2))
+        ports.update(declared.values())
+        if "FRONTEND_PORT" in declared and "FRONTEND_HTTPS_PORT" not in declared:
+            ports.add(declared["FRONTEND_PORT"] + 1)
     return ports
 
 
@@ -1933,6 +2040,8 @@ def build_files(tokens: dict[str, str], backend: str = "python",
             "README.md": readme_rust(tokens),
             ".env.example": env_example_rust(tokens),
             "docker-compose.yml": compose_rust(tokens),
+            "hub-app.yaml": render(HUB_APP_MANIFEST, tokens),
+            "depends.yaml": DEPENDS_YAML,
             "Dockerfile.backend": render(DOCKERFILE_BACKEND_RUST, tokens),
             "Dockerfile.frontend": render(DOCKERFILE_FRONTEND, tokens),
             "frontend/package.json": render(FRONTEND_PACKAGE_JSON, tokens),
@@ -1952,6 +2061,8 @@ def build_files(tokens: dict[str, str], backend: str = "python",
         "README.md": render(README, tokens),
         ".env.example": render(ENV_EXAMPLE, tokens),
         "docker-compose.yml": render(DOCKER_COMPOSE, tokens),
+        "hub-app.yaml": render(HUB_APP_MANIFEST, tokens),
+        "depends.yaml": DEPENDS_YAML,
         "Dockerfile.backend": render(DOCKERFILE_BACKEND, tokens),
         "Dockerfile.frontend": render(DOCKERFILE_FRONTEND, tokens),
         "backend/main.py": render(BACKEND_MAIN, tokens),
@@ -1974,16 +2085,22 @@ def build_files(tokens: dict[str, str], backend: str = "python",
     }
 
 
-def copy_infra(template_root: Path, target: Path, warnings: list[str]) -> None:
+def copy_infra(template_root: Path, target: Path, warnings: list[str],
+               backend: str = "python") -> None:
     """Copie l'infra du template (READ-ONLY) — entrées optionnelles :
     absent => warning + skip. JAMAIS de backend/frontend métier du template
-    (ancien pattern gras) : seuls entrypoint.sh, pytest.ini,
-    docker-entrypoint.sh et public/design-system sont repris."""
+    (ancien pattern gras) : seuls pytest.ini (python seulement),
+    docker-entrypoint.sh et public/design-system sont repris. JAMAIS les
+    wrappers INITIALISE.* ni init_new_app.*, ni les tests test_init_* du
+    template qui importent INITIALISE (COPY_EXCLUDE)."""
     if not template_root.is_dir():
         warnings.append(f"template introuvable : {template_root} — infra non copiée")
         return
 
-    for rel in INFRA_FILES:
+    infra_files = list(INFRA_FILES)
+    if backend == "python":
+        infra_files += INFRA_FILES_PYTHON_ONLY
+    for rel in infra_files:
         src = template_root / rel
         if not src.is_file():
             warnings.append(f"fichier template absent (ignoré) : {rel}")
@@ -2097,6 +2214,16 @@ def main(argv=None) -> None:
     if not SLUG_RE.match(args.slug):
         fail(f"slug invalide : '{args.slug}' (attendu : minuscules/chiffres/tirets, ex: mon-app)", 2)
 
+    # Bornes du contrat hub-app.yaml (HubAppMetadata : name ≤ 100,
+    # description ≤ 300) : refus explicite AVANT tout effet de bord — jamais
+    # un manifeste que le Hub rejetterait (422) après génération.
+    if not args.name:
+        fail("--name requis : 1 à 100 caractères (contrat hub-app.yaml)", 2)
+    if len(args.name) > 100:
+        fail("--name : 100 caractères max (contrat hub-app.yaml)", 2)
+    if len(args.description or "") > 300:
+        fail("--description : 300 caractères max (contrat hub-app.yaml)", 2)
+
     socle_version = (SOCLE_ROOT / "VERSION").read_text(encoding="utf-8").strip()
 
     # --- cible ---
@@ -2150,6 +2277,21 @@ def main(argv=None) -> None:
         "__SOCLE_RELPATH__": yaml_scalar(socle_relpath),
         "__ITEMS_MAX_NAME_LENGTH__": str(ITEMS_MAX_NAME_LENGTH_DEFAULT),
         "__DATE__": fr_date(_dt.date.today()),
+        # Manifeste Hub : name/description en double quotes YAML
+        # systématiques (json.dumps = sous-ensemble YAML pour les chaînes) —
+        # `:` / `#` / guillemets ne peuvent pas casser le fichier. repository
+        # (optionnel, cross-checké par le Hub avec l'URL du dépôt) : renseigné
+        # seulement avec --github ORG, sinon commenté + marche à suivre.
+        # NB : slug en clair (jamais le jeton __slug__ dans une VALEUR —
+        # render() passe __slug__ avant __REPOSITORY_LINE__ : résidu).
+        "__MANIFEST_NAME__": json.dumps(args.name, ensure_ascii=False),
+        "__MANIFEST_DESCRIPTION__": json.dumps(args.description or args.name,
+                                               ensure_ascii=False),
+        "__REPOSITORY_LINE__": (
+            f"repository: https://github.com/{args.github}/{args.slug}.git"
+            if args.github
+            else f"# repository: https://github.com/ORGANISATION/{args.slug}.git"
+        ),
     }
     if args.backend == "rust":
         tokens["__HUB_CLIENT_VERSION__"] = embedded_hub_client_version()
@@ -2167,7 +2309,7 @@ def main(argv=None) -> None:
         path.write_text(content, encoding="utf-8")
 
     # --- infra du template (optionnelle, warnings) ---
-    copy_infra(template_root, target, warnings)
+    copy_infra(template_root, target, warnings, args.backend)
 
     # --- backend rust : crate hub-client embarquée + patch Makefile ---
     if args.backend == "rust":
@@ -2181,6 +2323,13 @@ def main(argv=None) -> None:
     gitignore = target / ".gitignore"
     base = gitignore.read_text(encoding="utf-8") if gitignore.is_file() else ""
     gitignore.write_text(base + gitignore_append(args.backend), encoding="utf-8")
+
+    # --- .dockerignore final : même discipline, APRÈS copy_infra. Contexte
+    # de build = racine de l'app pour les deux backends : les artefacts
+    # Cargo locaux (backend/target/) ne doivent pas partir au daemon.
+    dockerignore = target / ".dockerignore"
+    base = dockerignore.read_text(encoding="utf-8") if dockerignore.is_file() else ""
+    dockerignore.write_text(base + dockerignore_append(args.backend), encoding="utf-8")
 
     # --- symlink dev socle (chemin CALCULÉ, jamais deviné) ---
     if not args.no_symlink:
@@ -2248,13 +2397,14 @@ def main(argv=None) -> None:
 
 NEXT STEPS :
   cd {target}
-  cd frontend && npm install && npm run build && cd ..
-  printf 'APP_VERSION=0.1.0\\n' > .env && python3 scripts/update_env.py
-  docker compose config && docker compose build && docker compose up -d
-  curl http://localhost:{api_port}/api/health
+  make sync-env && make up        # .env créé depuis .env.example, ports/subnet, build, démarrage
+  make health                     # GET /api/health
   # Hub : l'app s'auto-enregistre au boot (approval_status pending) puis :
-  #   POST /api/apps/{args.slug}/approve  {{"approve": true}}
+  #   POST /api/apps/{args.slug}/approve  {{"approve": true}}   → rétablissement M2M automatique
   #   POST /api/users/1/apps  {{"assignments": [{{"app_id": <id>, "role": "admin"}}]}}
+  # hub-app.yaml : certificat Hub (catalogue « Apps GitHub ») — renseigner
+  #   metadata.repository après création du dépôt GitHub, puis pousser sur main.
+  # depends.yaml : déclarer les apps appelées (poussé au Hub à l'enregistrement).
   # {tests_note}
 """)
 
