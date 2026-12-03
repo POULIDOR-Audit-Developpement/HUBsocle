@@ -25,7 +25,11 @@ logger = logging.getLogger(__name__)
 
 @router.get("/api/health", tags=["Public"])
 async def health_check(request: Request):
-    hub_registered = getattr(request.app.state, "is_registered", False)
+    # Santé véridique : enregistrée (flag lifespan, figé au boot) ET canal
+    # M2M disponible. Un mint refusé (403 SA désactivé — app pending sur Hub
+    # strict — ou 401) laissait is_registered=True alors que l'app ne peut
+    # pas parler au Hub : faux vert.
+    hub_connected = getattr(request.app.state, "is_registered", False) and not hub_client.is_m2m_unavailable
     startup_time = getattr(request.app.state, "startup_time", None)
     uptime = (datetime.now(timezone.utc) - startup_time).total_seconds() if startup_time else None
     return {
@@ -35,7 +39,7 @@ async def health_check(request: Request):
         "socle_version": getattr(request.app.state, "socle_version", None),
         "timestamp": datetime.now(timezone.utc).isoformat(),
         "uptime_seconds": uptime,
-        "hub_connected": hub_registered,
+        "hub_connected": hub_connected,
     }
 
 
@@ -51,6 +55,9 @@ async def health_check_detailed(request: Request):
 
     # État de la connexion Hub
     hub_registered = hub_client.is_registered
+    # Santé véridique (parité /api/health) : enregistrée ET canal M2M
+    # disponible — un mint refusé (403/401) ne doit pas reporter un faux vert.
+    hub_connected = hub_registered and not hub_client.is_m2m_unavailable
     hub_can_authenticate = bool(hub_auth._jwks_available)
     m2m_token_available = None
     if settings.IS_SHARED and hub_registered:
@@ -86,7 +93,7 @@ async def health_check_detailed(request: Request):
     outbox_stats = await outbox_service.get_stats()
 
     return {
-        "status": "healthy" if hub_registered else "degraded",
+        "status": "healthy" if hub_connected else "degraded",
         "app": {
             "slug": settings.APP_SLUG,
             "name": settings.APP_NAME,
@@ -95,7 +102,7 @@ async def health_check_detailed(request: Request):
         "timestamp": now.isoformat(),
         "uptime_seconds": uptime_seconds,
         "hub": {
-            "connected": hub_registered,
+            "connected": hub_connected,
             "can_authenticate": hub_can_authenticate,
             "m2m_token_available": m2m_token_available,
             "api_url": settings.hub_api_url,
