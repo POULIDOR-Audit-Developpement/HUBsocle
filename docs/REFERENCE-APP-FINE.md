@@ -307,8 +307,9 @@ python HUBsocle/INITIALISE.py --name "Mon Outil" --slug mon-outil \
   server JWKS, aucun flux d'auth réécrit.
 - **Contrat Hub** (crate `hub-client`, parité stricte `hub_socle`) :
   register (lock fichier flock, credentials 0600, self-heal 401/404, 403
-  « SA désactivé » → credentials conservées + cooldown + re-sonde M2M
-  (cadence 15 s) jusqu'au premier 200,
+  « SA désactivé » → credentials conservées + cooldown (plafond 300 s) +
+  re-sonde M2M (cadence 15 s) jusqu'au premier 200, puis re-poussée de
+  l'état déclaré (is_shared, dépendances, découverte),
   bootstrap token strict, push `depends.yaml` — no-op si absent), validation
   JWT RS256 + `exp` avec les messages 401/403 Python exacts, M2M (mint +
   cache, discovery, piggyback), outbox (worker livraison garantie),
