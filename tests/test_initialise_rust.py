@@ -159,6 +159,111 @@ def test_generated_front_shell(tmp_path, template_root):
         assert "@media (max-width: 768px)" in index_css, backend
 
 
+def test_front_shell_hubcss(tmp_path, template_root):
+    """Zone authentifiée de la coquille générée (python ET rust — mêmes
+    gabarits embarqués) conforme à la recette canonique HUBCSS (HOW2USE
+    § Canonical Recipe : hub-container > PageHeader > un seul hub-toolbar >
+    hub-panel hub-panel--padded), en classes du design system uniquement.
+
+    Constat labo (app générée, utilisateur connecté) : le Header socle était
+    stylé, mais <h1>, <input>, <button>, <ul> et <p role="alert"> nus
+    rendaient une zone authentifiée sans panneau ni bouton — le build HUBCSS
+    remet les éléments à zéro (font-size inherit, fond transparent, pas de
+    bordure). `make lint-classes` restait vert : il prouve seulement que les
+    classes existent, pas que la page est composée.
+
+    Contrat : aucun style en ligne ; classes de la recette et atomes du DS ;
+    règles 1 (pas de retour : page racine) et 2 (un seul hub-toolbar, premier
+    enfant du panneau) ; titre de page en <span> portant hub-page-header-title
+    — le Header socle rend déjà le <h1> de l'app (Header.jsx) : jamais de
+    second h1 ; tableau enveloppé d'un défilement horizontal (classe
+    réellement livrée dans le build : overflow-x-auto, cf. exemple
+    minimal-react du DS — hub-table-scroll n'existe pas) ; plus aucun
+    contrôle ni liste nus. L'existence de chaque classe dans le build est
+    prouvée par test_lint_classes_fonctionne_sur_app_generee (v2)."""
+    for backend, tag in ((None, "python"), ("rust", "rust")):
+        r, target = generate(tmp_path, template_root, backend=backend,
+                             target_override=tmp_path / f"hubcss_{tag}")
+        assert r.returncode == 0, r.stderr
+        app_jsx = (target / "frontend/src/App.jsx").read_text()
+
+        # Aucun style en ligne nulle part dans la coquille (texte brut).
+        assert "style={{" not in app_jsx, f"{backend} : style en ligne résiduel"
+
+        # Markup réel : les commentaires JSX ({/* … */}) ne produisent aucun
+        # nœud — retirés avant les assertions de structure.
+        markup = re.sub(r"\{/\*.*?\*/\}", "", app_jsx, flags=re.S)
+
+        # Classes de la recette + atomes du design system (jetons des
+        # attributs className), combinaisons sur un même élément.
+        class_attrs = re.findall(r'className="([^"]*)"', markup)
+        used = {tok for attr in class_attrs for tok in attr.split()}
+        for cls in ("hub-page-header", "hub-page-header-title", "hub-page-header-meta",
+                    "hub-panel", "hub-panel--padded", "hub-toolbar", "hub-input",
+                    "hub-button", "hub-button-secondary", "hub-button--sm",
+                    "hub-alert", "hub-alert-danger", "hub-skeleton", "hub-empty-state",
+                    "hub-table", "hub-table--bordered", "overflow-x-auto"):
+            assert cls in used, f"{backend} : classe absente {cls}"
+        for combo in ("hub-panel hub-panel--padded", "hub-alert hub-alert-danger",
+                      "hub-button hub-button-secondary hub-button--sm"):
+            assert any(combo in attr for attr in class_attrs), f"{backend} : {combo}"
+
+        # Règle 1 — page racine : pas de retour ; jamais de second <h1>
+        # (celui de l'app vient du Header socle) ni de titre nu.
+        assert "<h1" not in markup, backend
+        assert "hub-page-header-back" not in markup, backend
+        assert '<span className="hub-page-header-title">Test Gen</span>' in markup, backend
+
+        # Règle 2 — un seul hub-toolbar, premier enfant du panneau de contenu.
+        assert len(re.findall(r'className="[^"]*\bhub-toolbar\b', markup)) == 1, backend
+        assert re.search(
+            r'<section className="hub-panel hub-panel--padded[^"]*">\s*'
+            r'<form className="hub-toolbar"', markup), backend
+
+        # Tableau : défilement horizontal autorisé par une classe du build ;
+        # colonne « Nom » en w-full (utilitaire livré) pour que la colonne
+        # action se réduise à son contenu — sinon le layout auto répartit la
+        # largeur entre les deux colonnes et les boutons flottent au milieu.
+        assert re.search(
+            r'<div className="overflow-x-auto[^"]*">\s*'
+            r'<table className="hub-table hub-table--bordered">', markup), backend
+        assert '<th scope="col" className="w-full">Nom</th>' in markup, backend
+
+        # Chargement : structure du DS (SkeletonText) — conteneur
+        # hub-skeleton-text, lignes hub-skeleton, écart par utilitaire.
+        assert re.search(
+            r'<div className="hub-skeleton-text[^"]*"[^>]*role="status"[^>]*>\s*'
+            r'(?:<div className="hub-skeleton" aria-hidden="true" />\s*)+</div>', markup), \
+            f"{backend} : squelette de chargement hors structure SkeletonText"
+
+        # Erreur = alerte du DS (pas un <p role="alert"> nu).
+        assert re.search(r'<div className="hub-alert hub-alert-danger[^"]*" role="alert">', markup), backend
+
+        # Plus aucun contrôle ni liste nus.
+        for tag_open in _open_control_tags(markup):
+            assert 'className="hub-' in tag_open, \
+                f"{backend} : contrôle sans classe du design system : {tag_open}"
+        assert len(_open_control_tags(markup)) == 3, backend  # input, Ajouter, Supprimer
+        for bare in ("<ul", "<li", 'role="alert">{error}</p>', "Chargement...</p>"):
+            assert bare not in markup, f"{backend} : markup nu résiduel {bare!r}"
+
+
+def _open_control_tags(markup: str) -> list[str]:
+    """Balises ouvrantes <button …> / <input …> d'un source JSX. La fin de
+    balise est le premier « > » qui n'est pas celui d'une flèche de fonction
+    (onClick={() => …}) ni d'un opérateur (>=) : une regex `[^>]*>` tronquerait
+    la balise au `=>` du onClick, et une regex à lookahead négatif l'omettrait
+    silencieusement — dans les deux cas le contrôle « pas de bouton nu »
+    passerait à côté du bouton Supprimer."""
+    tags = []
+    for m in re.finditer(r"<(?:button|input)\b", markup):
+        end = m.end()
+        while markup[end] != ">" or markup[end - 1] == "=":
+            end += 1
+        tags.append(markup[m.start():end + 1])
+    return tags
+
+
 # ==================================================================
 # Mode rust — arbre attendu
 # ==================================================================

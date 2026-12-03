@@ -789,7 +789,13 @@ function App() {
   }
 
   // Recette canonique HUBCSS (HOW2USE.md) : hub-shell > header global
-  // (hors périmètre HUBCSS — le composant Header socle) > hub-container.
+  // (hors périmètre HUBCSS — le composant Header socle) > hub-container >
+  // en-tête de page > un seul hub-toolbar (premier enfant du panneau) >
+  // hub-panel hub-panel--padded. Zéro style en ligne : le build HUBCSS
+  // remet les éléments à zéro (font-size inherit, fond transparent, sans
+  // bordure) — nus, h1 / input / button / ul rendent une page déstylée.
+  // Seules les classes du DS habillent la page (utilitaires livrés dans le
+  // build : mt-*, space-y-*, gap-3, w-full, overflow-x-auto).
   return (
     <div className="hub-shell">
       <Header theme={theme} toggleTheme={toggleTheme} />
@@ -798,26 +804,81 @@ function App() {
           <LoginPrompt />
         ) : (
           <>
-            <h1>__NAME__</h1>
-            <form onSubmit={submitAdd} style={{ display: 'flex', gap: 8, margin: '16px 0' }}>
-              <input
-                value={name}
-                onChange={(e) => setName(e.target.value)}
-                placeholder="Nouvel item"
-                style={{ flex: 1, padding: 8 }}
-              />
-              <button type="submit" disabled={addItem.isPending}>Ajouter</button>
-            </form>
-            {error && <p role="alert">{error}</p>}
-            {itemsQuery.isLoading && <p>Chargement...</p>}
-            <ul style={{ listStyle: 'none', padding: 0 }}>
-              {items.map((i) => (
-                <li key={i.id} style={{ display: 'flex', justifyContent: 'space-between', padding: 8, borderBottom: '1px solid var(--hub-color-border)' }}>
-                  <span>{i.name}</span>
-                  <button onClick={() => removeItem.mutate({ id: i.id })}>Supprimer</button>
-                </li>
-              ))}
-            </ul>
+            {/* En-tête de page (PageHeader HUBCSS). Page racine : pas de
+                retour (règle 1). Titre en span portant la classe du DS : le
+                h1 de l'app est celui du Header socle — jamais de second h1. */}
+            <div className="hub-page-header mt-5">
+              <div className="hub-page-header-heading">
+                <div className="hub-page-header-titlerow">
+                  <span className="hub-page-header-title">__NAME__</span>
+                </div>
+                <div className="hub-page-header-meta">Items</div>
+              </div>
+            </div>
+            {/* Règle 2 : le formulaire d'ajout EST l'unique toolbar, premier
+                enfant du panneau (hub-toolbar = conteneur flex du DS). */}
+            <section className="hub-panel hub-panel--padded space-y-4 mt-4">
+              <form className="hub-toolbar" onSubmit={submitAdd}>
+                <input
+                  className="hub-input"
+                  value={name}
+                  onChange={(e) => setName(e.target.value)}
+                  placeholder="Nouvel item"
+                  aria-label="Nouvel item"
+                />
+                <button type="submit" className="hub-button" disabled={addItem.isPending}>
+                  Ajouter
+                </button>
+              </form>
+              {error && (
+                <div className="hub-alert hub-alert-danger" role="alert">{error}</div>
+              )}
+              {itemsQuery.isLoading && (
+                // Squelette du DS (SkeletonText) : conteneur + lignes, écart
+                // par l'utilitaire gap-3 livré dans le build (0,75rem).
+                <div className="hub-skeleton-text gap-3" role="status" aria-label="Chargement">
+                  <div className="hub-skeleton" aria-hidden="true" />
+                  <div className="hub-skeleton" aria-hidden="true" />
+                  <div className="hub-skeleton" aria-hidden="true" />
+                </div>
+              )}
+              {itemsQuery.isSuccess && items.length === 0 && (
+                <div className="hub-empty-state">
+                  <p className="hub-empty-state-title">Aucun item</p>
+                  <p className="hub-empty-state-description">Ajoutez votre premier item ci-dessus.</p>
+                </div>
+              )}
+              {items.length > 0 && (
+                <div className="overflow-x-auto">
+                  <table className="hub-table hub-table--bordered">
+                    <thead>
+                      <tr>
+                        {/* w-full : la colonne action se réduit à son contenu. */}
+                        <th scope="col" className="w-full">Nom</th>
+                        <th scope="col" aria-label="Actions" />
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {items.map((i) => (
+                        <tr key={i.id}>
+                          <td>{i.name}</td>
+                          <td>
+                            <button
+                              type="button"
+                              className="hub-button hub-button-secondary hub-button--sm"
+                              onClick={() => removeItem.mutate({ id: i.id })}
+                              aria-label={`Supprimer ${i.name}`}
+                            >
+                              Supprimer
+                            </button>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </section>
           </>
         )}
       </main>
