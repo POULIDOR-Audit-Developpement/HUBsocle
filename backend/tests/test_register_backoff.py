@@ -159,6 +159,19 @@ async def test_backoff_resets_on_success(monkeypatch):
     assert delays == [15, 30, 60, 15]
 
 
+@pytest.mark.asyncio
+async def test_reconnection_loop_probes_m2m_even_when_not_shared(monkeypatch):
+    """App enregistrée (IS_SHARED=false, défaut) dont le mint est refusé (app
+    pending Hub strict) : la boucle re-sonde le M2M à chaque tour."""
+    hub = _patch_hub(monkeypatch, register_results=[True])
+    hub.get_m2m_token = AsyncMock(return_value=None)
+    delays: list = []
+    monkeypatch.setattr(app_module.asyncio, "sleep", _fake_sleep_recorder(delays, stop_after=4))
+    await hub_reconnection_loop()
+    assert hub.get_m2m_token.await_count == 3, "la sonde M2M de la boucle ne doit pas dépendre de IS_SHARED"
+    assert delays == [15, 15, 15, 15], "app enregistrée : compteur d'échecs au palier minimal"
+
+
 # ============================================================
 # S1b — log 401 unique dans _do_register (hub_socle.hub_client)
 # ============================================================

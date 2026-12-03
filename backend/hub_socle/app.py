@@ -88,9 +88,14 @@ async def hub_reconnection_loop():
     Le compteur d'échecs repart de zéro dès que `is_registered` redevient
     vrai (reset à 15 s) — la sortie en succès de la boucle repart donc
     toujours du palier minimal.
+
+    Une fois enregistrée, l'app re-sonde le canal M2M à chaque tour, sans
+    condition IS_SHARED : app `pending` sur Hub strict (mint 403, credentials
+    conservées — voir HubClient.get_m2m_token), la boucle re-mint après
+    l'approbation admin jusqu'au premier 200. Le cooldown M2M posé par le
+    client borne les appels réseau réels. Parité M2M::wait_until_ready de la
+    crate Rust hub-client.
     """
-    from hub_socle.config import get_settings as _gs
-    s = _gs()
     attempt = 0  # échecs consécutifs depuis le dernier enregistrement réussi
     while True:
         try:
@@ -101,7 +106,7 @@ async def hub_reconnection_loop():
                 if await hub_client.register():
                     await hub_auth.initialize()
             m2m_ok = True
-            if s.IS_SHARED and hub_client.is_registered:
+            if hub_client.is_registered:
                 token = await hub_client.get_m2m_token()
                 m2m_ok = token is not None
             if not hub_auth._jwks_available or not hub_auth._hub_reachable:
@@ -115,6 +120,30 @@ async def hub_reconnection_loop():
             break
         except Exception as e:
             logger.debug(f"Erreur boucle reconnexion: {e}")
+
+
+async def _boot_m2m_probe(*, registered: bool, is_shared: bool) -> tuple[int, bool]:
+    """Sonde M2M au boot : renvoie `(discovered_count, m2m_ok)`.
+
+    App non enregistrée → (0, False), aucun appel. Sinon, en IS_SHARED,
+    découverte des services puis — TOUJOURS — mint d'un token : une app
+    `pending` sur Hub strict s'enregistre en 200 mais son mint est refusé
+    (403 SA désactivé, credentials conservées). Ce mint pose
+    `is_m2m_unavailable` (santé véridique) et `m2m_ok=False` déclenche
+    `hub_reconnection_loop`, qui re-sonde jusqu'au premier 200 — la reprise
+    après approbation est automatique.
+    """
+    if not registered:
+        return 0, False
+    discovered_count = 0
+    try:
+        if is_shared:
+            discovered_count = len(await hub_client.discover_services())
+        m2m_ok = await hub_client.get_m2m_token() is not None
+    except Exception as e:
+        logger.warning(f"⚠️ Erreur découverte services: {e}")
+        return discovered_count, False
+    return discovered_count, m2m_ok
 
 
 def create_app(
@@ -179,15 +208,8 @@ def create_app(
             logger.info("✅ Base de données initialisée")
         except Exception as e:
             logger.error(f"❌ Erreur init DB: {e}")
-        discovered_count = 0
-        m2m_ok = not settings.IS_SHARED
-        if registered and settings.IS_SHARED:
-            try:
-                services = await hub_client.discover_services()
-                discovered_count = len(services)
-                m2m_ok = discovered_count > 0 or (await hub_client.get_m2m_token() is not None)
-            except Exception as e:
-                logger.warning(f"⚠️ Erreur découverte services: {e}")
+        discovered_count, m2m_ok = await _boot_m2m_probe(
+            registered=registered, is_shared=settings.IS_SHARED)
         app.state.startup_time = startup_time
         app.state.is_registered = registered
         app.state.discovered_services_count = discovered_count
