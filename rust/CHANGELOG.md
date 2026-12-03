@@ -18,8 +18,13 @@ Matrice de compatibilité (socle Python ↔ hub-client Rust) :
   **conservées** et aucune réinscription n'est tentée (le Hub répondait `401
   « Token M2M requis pour réinscrire cette application »` : deadlock, canal M2M
   mort même après approbation admin). Cooldown exponentiel `60·2^(n-1)` (cap
-  1800 s) posé dès le premier refus, levé au premier mint 200. Nouveau
-  `M2M::is_m2m_unavailable()` (posé sur 403/401, levé sur 200).
+  300 s — rétablissement ≤ 5 min après une approbation différée, 1 mint / 5 min
+  par app en attente) posé dès le premier refus, levé au premier mint 200.
+  Nouveau `M2M::is_m2m_unavailable()` (posé sur 403/401, levé sur 200).
+- `hub-client::app` : après rétablissement M2M (`wait_until_ready` →
+  `(token, recovered = true)`), l'état déclaré est repoussé — `is_shared`,
+  dépendances, découverte si `IS_SHARED` : il avait échoué au register parce
+  que le mint était refusé.
 - `hub-client::core` : `/api/health` (`hub_connected`) et `/api/health/detailed`
   (`status`, `hub.connected`) = enregistré ET canal M2M non refusé — fin du
   faux vert d'une app enregistrée dont le mint est refusé.
