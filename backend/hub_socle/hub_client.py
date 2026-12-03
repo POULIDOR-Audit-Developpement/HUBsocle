@@ -137,8 +137,14 @@ _RESYNC_COOLDOWN_SECONDS = 30
 # secret est valide mais inactif côté Hub (app pending / SA suspendu), le
 # réinscrire ne ferait qu'obtenir 401 « Token M2M requis » et perdre le
 # secret. Levé au premier mint 200.
+# Plafond 300 s (et non 1800, atteint en 30 min) : une approbation différée
+# (app pending toute la nuit) doit se rétablir ≤ 300 s de cooldown + une
+# cadence de boucle (15 s), pas une demi-heure plus tard. Charge induite
+# négligeable : 1 mint / 5 min / app en attente, très en-deçà du rate-limit
+# Hub (20 mint/min par client_id). Parité M2M_403_COOLDOWN_MAX_S de la crate
+# Rust hub-client.
 _M2M_403_COOLDOWN_BASE_S = 60
-_M2M_403_COOLDOWN_MAX_S = 1800
+_M2M_403_COOLDOWN_MAX_S = 300
 
 # Durée de cache pour les services découverts (en secondes)
 DISCOVERED_SERVICES_CACHE_TTL = 60
@@ -1079,7 +1085,7 @@ class HubClient:
         if self._m2m_cooldown_until and now_utc < self._m2m_cooldown_until:
             logger.debug(
                 f"⏸️ Cooldown M2M actif jusqu'à {self._m2m_cooldown_until.isoformat()} "
-                f"(403 persistants) — pas de tentative")
+                f"(403 SA désactivé) — pas de tentative")
             return None
         
         # Vérifier si le token actuel est encore valide (marge de 2 min)

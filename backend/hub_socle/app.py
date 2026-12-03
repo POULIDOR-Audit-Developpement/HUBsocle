@@ -141,7 +141,7 @@ async def _boot_m2m_probe(*, registered: bool, is_shared: bool) -> tuple[int, bo
             discovered_count = len(await hub_client.discover_services())
         m2m_ok = await hub_client.get_m2m_token() is not None
     except Exception as e:
-        logger.warning(f"⚠️ Erreur découverte services: {e}")
+        logger.warning(f"⚠️ Erreur sonde M2M au boot: {e}")
         return discovered_count, False
     return discovered_count, m2m_ok
 

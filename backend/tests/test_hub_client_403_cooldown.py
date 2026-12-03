@@ -21,13 +21,14 @@ Deux incidents :
 La règle : un 403 « SA désactivé » (app pending ou SA suspendu) signifie
 que le secret est VALIDE mais inactif côté Hub — il ne tourne pas à
 l'approbation. On pose donc le cooldown exponentiel 60·2^(n-1) (plafonné
-1800 s) dès le premier refus, sans aucun appel réseau pendant le cooldown
+300 s) dès le premier refus, sans aucun appel réseau pendant le cooldown
 ni suppression des credentials ; le premier mint 200 lève le cooldown.
 Le flag `is_m2m_unavailable` (posé sur 403/401, levé sur 200) alimente la
 santé (`hub_connected`) — cf. tests/test_health_m2m_unavailable.py.
 """
 import pytest
 import httpx
+from datetime import datetime, timezone
 from unittest.mock import AsyncMock, patch
 
 import hub_socle.hub_client as hub_client_module
@@ -129,3 +130,20 @@ async def test_401_invalid_secret_flags_m2m_unavailable(fresh_client):
     with _with_transport(_mk_strict_transport(calls, [401])):
         assert await hub_client.get_m2m_token() is None
     assert hub_client.is_m2m_unavailable is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(30)
+async def test_403_cooldown_caps_at_300s(fresh_client):
+    """App en attente des heures : le plafond du cooldown garantit un
+    rétablissement ≤ 300 s après une approbation différée."""
+    calls: list = []
+    durations: list = []
+    with _with_transport(_mk_strict_transport(calls, [403])):
+        for _ in range(8):
+            assert await hub_client.get_m2m_token() is None
+            durations.append((hub_client._m2m_cooldown_until - datetime.now(timezone.utc)).total_seconds())
+            hub_client._m2m_cooldown_until = None   # le temps passe : cycle suivant
+    assert durations[:3] == pytest.approx([60, 120, 240], abs=1), durations
+    assert all(d <= 300.5 for d in durations), durations
+    assert durations[-1] >= 299, durations
