@@ -10,6 +10,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -170,6 +171,7 @@ struct Setup {
     m2m: Arc<M2M>,
     clock: Arc<MockClock>,
     sink: MockSink,
+    dir: PathBuf,
     _dir: tempfile::TempDir,
 }
 
@@ -199,6 +201,7 @@ async fn setup(server: &MockServer) -> Setup {
         m2m,
         clock,
         sink,
+        dir: dir.path().to_path_buf(),
         _dir: dir,
     }
 }
@@ -360,9 +363,12 @@ async fn test_401_triggers_resync_then_retry() {
 }
 
 // ---------------------------------------------------------------------------
-// 403 → purge + re-register ×3 puis cooldown 60·2^(n-1) cap 1800 s
+// 403 « SA désactivé » (Hub strict, app pending) : credentials conservées,
+// zéro réinscription, cooldown 60·2^(n-1) cap 1800 s dès le premier refus
 // ---------------------------------------------------------------------------
 
+// 403 « SA désactivé » (Hub strict, app pending) : credentials CONSERVÉES, zéro
+// réinscription (le Hub répondrait 401 « jeton absent »), cooldown 60·2^(n-1) cap 1800 s.
 #[tokio::test]
 async fn test_m2m_403_cooldown_bounded() {
     let server = MockServer::start().await;
@@ -380,52 +386,146 @@ async fn test_m2m_403_cooldown_bounded() {
         "/api/apps/register",
         SeqResponder::new(
             vec![],
-            ResponseTemplate::new(200).set_body_json(json!({
-                "is_new": false,
-                "credentials": {"client_id": "cid-re", "client_secret": "sec-re"},
-            })),
+            ResponseTemplate::new(401).set_body_json(
+                json!({"detail": "Token M2M requis pour réinscrire cette application"}),
+            ),
         ),
     )
     .await;
 
-    // Série 1 : 3×(purge + register) puis strike 1 → cooldown 60 s.
     let err = s.m2m.get_token().await.expect_err("403 série 1");
     assert!(matches!(err, M2mError::CooldownUntil { .. }), "{err:?}");
     assert_eq!(
         received_at(&server, "/api/apps/register").await.len(),
-        3,
-        "registre interrogé à chaque tour de la série (purge + re-register)"
+        0,
+        "403 SA désactivé : aucune réinscription"
     );
-
-    // Série 2 après cooldown : strike 2 → 120 s.
-    s.clock.advance(Duration::from_secs(61));
-    let err2 = s.m2m.get_token().await.expect_err("403 série 2");
+    assert_eq!(
+        received_at(&server, "/api/auth/token").await.len(),
+        1,
+        "un seul mint par cycle"
+    );
     assert!(
-        matches!(err2, M2mError::CooldownUntil { until: u2 } if u2 > match err { M2mError::CooldownUntil { until: u1 } => u1, _ => unreachable!() })
+        s.dir.join(".hub_credentials").exists(),
+        "credentials conservées sur 403"
     );
-    assert_eq!(received_at(&server, "/api/apps/register").await.len(), 6);
+    assert!(
+        s.m2m.is_m2m_unavailable(),
+        "mint refusé → la santé doit le refléter"
+    );
 
-    // Série 3 : strike 3 → 240 s.
-    s.clock.advance(Duration::from_secs(121));
-    let err3 = s.m2m.get_token().await.expect_err("403 série 3");
-    assert!(matches!(err3, M2mError::CooldownUntil { .. }));
-    assert_eq!(received_at(&server, "/api/apps/register").await.len(), 9);
+    s.clock.advance(Duration::from_secs(61)); // strike 2 → 120 s
+    assert!(matches!(
+        s.m2m.get_token().await.expect_err("403 série 2"),
+        M2mError::CooldownUntil { .. }
+    ));
+    s.clock.advance(Duration::from_secs(121)); // strike 3 → 240 s
+    assert!(matches!(
+        s.m2m.get_token().await.expect_err("403 série 3"),
+        M2mError::CooldownUntil { .. }
+    ));
+    s.clock.advance(Duration::from_secs(241)); // strike 4 → 480 s
+    assert!(matches!(
+        s.m2m.get_token().await.expect_err("403 série 4"),
+        M2mError::CooldownUntil { .. }
+    ));
+    assert_eq!(received_at(&server, "/api/auth/token").await.len(), 4);
+    assert_eq!(received_at(&server, "/api/apps/register").await.len(), 0);
+    assert!(
+        s.clock.recorded_sleeps().is_empty(),
+        "plus de backoff intra-série : {:?}",
+        s.clock.recorded_sleeps()
+    );
+}
 
-    // Série 4 : strike 4 → 480 s (< cap 1800 ; plafond vérifié par unit test).
-    s.clock.advance(Duration::from_secs(241));
-    let err4 = s.m2m.get_token().await.expect_err("403 série 4");
-    assert!(matches!(err4, M2mError::CooldownUntil { .. }));
-    assert_eq!(received_at(&server, "/api/apps/register").await.len(), 12);
+#[tokio::test]
+async fn test_403_then_approval_recovers_token() {
+    let server = MockServer::start().await;
+    let s = setup(&server).await;
+    let before = fs::read_to_string(s.dir.join(".hub_credentials")).unwrap();
+    // 1 refus (app pending) puis approbation : 200 indéfini (même corps que test_token_cached_until_margin).
+    mount_seq(
+        &server,
+        "POST",
+        "/api/auth/token",
+        SeqResponder::new(
+            vec![ResponseTemplate::new(403)],
+            ResponseTemplate::new(200).set_body_json(json!({"access_token": "tok-ok"})),
+        ),
+    )
+    .await;
+    mount_seq(
+        &server,
+        "POST",
+        "/api/apps/register",
+        SeqResponder::new(vec![], ResponseTemplate::new(401)),
+    )
+    .await;
 
-    // Cooldowns 60/120/240/480 (croissance 2^n plafonnée) — via les sleeps
-    // enregistrés : chaque série avance 1+2+4 = 7 s virtuelles.
-    let sleeps: Vec<u64> = s
-        .clock
-        .recorded_sleeps()
-        .iter()
-        .map(|d| d.as_secs())
-        .collect();
-    assert_eq!(sleeps, vec![1, 2, 4, 1, 2, 4, 1, 2, 4, 1, 2, 4]);
+    assert!(matches!(
+        s.m2m.get_token().await.expect_err("app pending"),
+        M2mError::CooldownUntil { .. }
+    ));
+    assert!(s.m2m.is_m2m_unavailable());
+    s.clock.advance(Duration::from_secs(61)); // approbation admin + fin du cooldown
+    assert_eq!(
+        s.m2m
+            .get_token()
+            .await
+            .expect("app approuvée : le secret conservé doit minter"),
+        "tok-ok"
+    );
+    assert!(!s.m2m.is_m2m_unavailable());
+    assert_eq!(received_at(&server, "/api/apps/register").await.len(), 0);
+    assert_eq!(
+        fs::read_to_string(s.dir.join(".hub_credentials")).unwrap(),
+        before,
+        "fichier credentials intact"
+    );
+}
+
+#[tokio::test]
+async fn test_401_invalid_secret_flags_m2m_unavailable() {
+    // Mêmes répondeurs que test_401_triggers_resync_then_retry (token 401,
+    // register 200 de récupération) : 1er mint OK, puis chaîne 401 bornée.
+    let server = MockServer::start().await;
+    let s = setup(&server).await;
+    mount_seq(
+        &server,
+        "POST",
+        "/api/auth/token",
+        SeqResponder::new(
+            vec![
+                token_ok(&s.clock, "tok-a", 1),
+                ResponseTemplate::new(401),
+                token_ok(&s.clock, "tok-recover", 1),
+            ],
+            ResponseTemplate::new(401),
+        ),
+    )
+    .await;
+    let recovered = ResponseTemplate::new(200).set_body_json(json!({
+        "is_new": false,
+        "credentials": {"client_id": "cid-healed", "client_secret": "sec-healed"},
+    }));
+    mount_seq(
+        &server,
+        "POST",
+        "/api/apps/register",
+        SeqResponder::new(vec![recovered.clone()], recovered),
+    )
+    .await;
+
+    assert_eq!(s.m2m.get_token().await.expect("token initial"), "tok-a");
+    assert!(
+        !s.m2m.is_m2m_unavailable(),
+        "mint 200 → canal M2M disponible"
+    );
+    let _ = s.m2m.get_token().await;
+    assert!(
+        s.m2m.is_m2m_unavailable(),
+        "secret invalide → canal M2M indisponible"
+    );
 }
 
 // ---------------------------------------------------------------------------

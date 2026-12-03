@@ -8,9 +8,13 @@
 //!   2 min / fallback d'expiration 28 min ;
 //! - 401 → resync (cooldown 30 s, via [`Registry::auto_resync`]) + retry
 //!   backoff `2^n` (1/2/4 s), max [`MAX_RESYNC_ATTEMPTS`] ;
-//! - 403 → purge credentials + re-register + cooldown long
-//!   `60·2^(n-1)` plafonné 1800 s (incident 09-10/11/2026), levé au premier
-//!   mint 200 ;
+//! - 403 « Service account désactivé » (app `pending` sur Hub strict, ou SA
+//!   suspendu) → credentials CONSERVÉES, aucune réinscription (le Hub
+//!   répondrait 401 « Token M2M requis pour réinscrire » → perte définitive,
+//!   deadlock post-approbation) + cooldown long `60·2^(n-1)` plafonné 1800 s
+//!   dès le premier refus (incident 09-10/11/2026), levé au premier mint 200 ;
+//!   flag `m2m_unavailable` posé sur 403/401, levé sur 200 (santé véridique,
+//!   cf. [`M2M::is_m2m_unavailable`]) ;
 //! - `call_hub_endpoint` : ordre d'authentification token explicite >
 //!   `user_token_context` (équivalent ContextVar `HUB_USER_TOKEN`) > M2M ;
 //!   5xx/erreur réseau → outbox pour les écritures uniquement (GET exclus) ;
@@ -23,7 +27,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
@@ -396,6 +400,9 @@ pub struct M2M {
     /// `_m2m_cooldown_until`.
     cooldown_until: Mutex<Option<DateTime<Utc>>>,
     m2m_403_strikes: AtomicU32,
+    /// Canal M2M indisponible : posé sur mint refusé (403/401), levé au mint
+    /// 200 — lu par la santé (`hub_connected` véridique).
+    m2m_unavailable: AtomicBool,
     /// Cache discovery : (fetched_at, services).
     discovered: Mutex<Option<(DateTime<Utc>, Vec<Service>)>>,
 }
@@ -411,6 +418,7 @@ impl M2M {
             token: Mutex::new(None),
             cooldown_until: Mutex::new(None),
             m2m_403_strikes: AtomicU32::new(0),
+            m2m_unavailable: AtomicBool::new(false),
             discovered: Mutex::new(None),
         }
     }
@@ -444,6 +452,13 @@ impl M2M {
     pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> M2M {
         self.clock = clock;
         self
+    }
+
+    /// Canal M2M indisponible (dernier mint refusé en 403/401) — parité
+    /// `is_m2m_unavailable` : la santé ne doit pas se dire « connectée » au
+    /// Hub tant que le mint n'est pas revenu en 200.
+    pub fn is_m2m_unavailable(&self) -> bool {
+        self.m2m_unavailable.load(Ordering::Relaxed)
     }
 
     fn lock_token(&self) -> MutexGuard<'_, Option<TokenState>> {
@@ -483,8 +498,9 @@ impl M2M {
     // -- mint ---------------------------------------------------------------
 
     /// Obtient un token M2M : cache (marge 2 min) → mint client_credentials.
-    /// Gère le resync 401 (cooldown 30 s, backoff 2^n, max 3) et le
-    /// réenregistrement 403 (purge + register, puis cooldown long borné).
+    /// Gère le resync 401 (cooldown 30 s, backoff 2^n, max 3) et le 403 SA
+    /// désactivé (credentials conservées, AUCUNE réinscription, cooldown long
+    /// borné dès le premier refus).
     /// Parité `get_m2m_token`.
     pub async fn get_token(&self) -> Result<String> {
         self.get_token_attempt(0).await
@@ -562,9 +578,11 @@ impl M2M {
                 access_token: access_token.clone(),
                 expires_at,
             });
-            // Mint réussi → rétablissement : cooldown et strikes remis à zéro.
+            // Mint réussi → rétablissement : cooldown, strikes et flag « canal
+            // M2M indisponible » remis à zéro.
             *self.lock_cooldown() = None;
             self.m2m_403_strikes.store(0, Ordering::SeqCst);
+            self.m2m_unavailable.store(false, Ordering::Relaxed);
             info!("✅ Token M2M obtenu (expire: {expires_at})");
             return Ok(access_token);
         }
@@ -585,52 +603,33 @@ impl M2M {
                     return Box::pin(self.get_token_attempt(retry_count + 1)).await;
                 }
                 error!("❌ Resync échoué");
+                self.m2m_unavailable.store(true, Ordering::Relaxed);
                 return Err(M2mError::ResyncFailed(
                     "resync ignoré (cooldown 30 s) ou échec".to_string(),
                 ));
             }
             error!("❌ Max tentatives atteint ({MAX_RESYNC_ATTEMPTS}), abandon");
+            self.m2m_unavailable.store(true, Ordering::Relaxed);
             return Err(M2mError::MaxResyncAttempts(retry_count));
         }
 
         if status == 403 {
-            // Service account désactivé → réenregistrement complet.
-            if retry_count < MAX_RESYNC_ATTEMPTS {
-                warn!(
-                    "⚠️ Erreur 403 - SA désactivé (tentative {}/{}), réenregistrement…",
-                    retry_count + 1,
-                    MAX_RESYNC_ATTEMPTS
-                );
-                // Invalider les credentials locales pour forcer un nouvel
-                // enregistrement (purge mémoire + fichier).
-                self.registry.clear_credentials();
-                self.invalidate_token_cache();
-                return match self.registry.register().await {
-                    Ok(_) => {
-                        let backoff = 1u64 << retry_count;
-                        info!("🔄 Retry après réenregistrement (backoff {backoff}s)…");
-                        self.clock.sleep(Duration::from_secs(backoff)).await;
-                        return Box::pin(self.get_token_attempt(retry_count + 1)).await;
-                    }
-                    Err(err) => {
-                        error!("❌ Réenregistrement échoué ({err})");
-                        Err(M2mError::NotRegistered(format!(
-                            "réenregistrement échoué : {err}"
-                        )))
-                    }
-                };
-            }
-            // Série complète en échec → cooldown LONG entre cycles applicatifs
-            // (sinon chaque cycle refait register×3 + mint×4 → martèlement du
-            // hub). Levé au premier mint 200.
+            // Service account désactivé (app « pending » sur Hub strict, ou SA
+            // suspendu) : le secret est VALIDE et le Hub ne le fait pas tourner
+            // à l'approbation → credentials CONSERVÉES, AUCUNE réinscription
+            // (sur Hub strict elle serait refusée en 401 « Token M2M requis
+            // pour réinscrire » → perte définitive, deadlock post-approbation).
+            // Cooldown LONG entre cycles applicatifs (60·2^(n-1) plafonné
+            // 1800 s), posé dès le premier refus — levé au premier mint 200.
             let strikes = self.m2m_403_strikes.fetch_add(1, Ordering::SeqCst) + 1;
             let cooldown_s = cooldown_seconds(strikes);
             let until = self.clock.now_utc() + chrono::Duration::seconds(cooldown_s as i64);
             *self.lock_cooldown() = Some(until);
-            error!(
-                "❌ Max tentatives atteint ({MAX_RESYNC_ATTEMPTS}), abandon — \
-                 cooldown M2M {cooldown_s}s (strike #{strikes}) : l'app approuvée \
-                 entre-temps rétablira au premier mint 200"
+            self.m2m_unavailable.store(true, Ordering::Relaxed);
+            warn!(
+                "⏸️ Mint M2M refusé : 403 SA désactivé (strike #{strikes}) — app en \
+                 attente d'approbation ou SA suspendu côté Hub ; credentials \
+                 conservées, nouvelle tentative dans {cooldown_s}s"
             );
             return Err(M2mError::CooldownUntil { until });
         }

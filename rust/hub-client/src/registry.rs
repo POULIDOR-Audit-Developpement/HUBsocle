@@ -218,8 +218,10 @@ pub struct Registry {
     clock: Arc<dyn Clock>,
     http: reqwest::Client,
     state: Mutex<Option<StoredCredentials>>,
-    /// Ré-entrance : register() imbriqué (cascade 403 → register) saute le
-    /// lock fichier — parité `_register_in_progress`.
+    /// Ré-entrance : `register()` imbriqué saute le lock fichier — parité
+    /// `_register_in_progress`. Sert aux chaînes 401/409/404 uniquement : la
+    /// cascade 403 → register n'existe plus (403 SA désactivé = attente
+    /// d'approbation, credentials conservées — cf. `m2m`).
     register_in_progress: AtomicBool,
     /// Lock des régénérations concurrentes — parité `_resync_lock`.
     resync_lock: tokio::sync::Mutex<()>,
@@ -289,7 +291,9 @@ impl Registry {
     }
 
     /// Supprime les credentials locales devenues invalides (mémoire + fichier).
-    /// Parité `_clear_cached_credentials`. Utilisé par `m2m` sur 403.
+    /// Parité `_clear_cached_credentials`. Utilisé par le self-heal sur 404
+    /// (app supprimée côté Hub) — JAMAIS sur 403 : SA désactivé = secret
+    /// valide, credentials conservées (cf. `m2m`).
     pub fn clear_credentials(&self) {
         *self.lock_state() = None;
         if let Err(err) = std::fs::remove_file(self.credentials_path()) {
@@ -433,14 +437,15 @@ impl Registry {
     /// Auto-enregistrement auprès du Hub. À appeler au démarrage de l'app.
     ///
     /// Ordre de résolution (parité `register()`) :
-    /// 1. ré-entrance (cascade 403) → recharger le fichier / register direct ;
+    /// 1. ré-entrance → recharger le fichier / register direct ;
     /// 2. credentials fichier partagé — version ≠ → re-register complet,
     ///    version = → réutilisation sans appel réseau ;
     /// 3. override env `M2M_CLIENT_ID`/`M2M_CLIENT_SECRET` ;
     /// 4. lock fichier flock (attente d'un autre worker éventuel) puis
     ///    enregistrement réel [`Registry::do_register`].
     pub async fn register(&self) -> Result<Credentials> {
-        // Appel ré-entrant (cascade 403 → réenregistrement) : pas de lock.
+        // Appel ré-entrant : pas de lock (chaînes 401/409/404 — la cascade 403
+        // → réenregistrement n'existe plus).
         if self.register_in_progress.load(Ordering::SeqCst) {
             if self.load_credentials_from_file() {
                 if let Some(stored) = self.stored_clone() {
