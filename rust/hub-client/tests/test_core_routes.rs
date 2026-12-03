@@ -12,6 +12,8 @@
 //! - create_router : extra métier monté, CORS + CatchPanicLayer actifs.
 
 use std::collections::BTreeMap;
+use std::fs;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use axum::body::Body;
@@ -344,6 +346,57 @@ async fn test_health_detailed_hub_block() {
     assert!(body["outbox"].get("total").is_some());
     assert!(body["jwks_cache"].is_object());
     assert_eq!(body["config"], json!({"is_shared": false, "debug": false}));
+}
+
+/// Santé véridique : app enregistrée + mint refusé (403 SA désactivé) → hub_connected false.
+#[tokio::test]
+async fn test_health_hub_connected_false_while_m2m_unavailable() {
+    let server = MockServer::start().await;
+    // Hub strict, app « pending » : tout mint est refusé en 403 (SA inactif).
+    Mock::given(method("POST"))
+        .and(path("/api/auth/token"))
+        .respond_with(ResponseTemplate::new(403))
+        .mount(&server)
+        .await;
+    // State isolé (pas simple_state : le storage doit être en tempdir) +
+    // credentials pré-chargées (fichier version courante → cache-hit register).
+    let tmp = tempfile::tempdir().expect("tmpdir").keep();
+    let storage = tmp.join("storage");
+    fs::create_dir_all(&storage).expect("dossier storage");
+    let cfg = Arc::new(Config::from_map(&test_config(&server)));
+    let pool = hub_client::database::connect_lazy(&cfg);
+    let state =
+        AppState::with_pool_isolated(cfg.clone(), pool, storage.clone(), tmp.join("jwks.json"));
+    fs::write(
+        storage.join(".hub_credentials"),
+        format!("cid-1\nsec-1\n{}", cfg.app_version()),
+    )
+    .expect("credentials préchargées");
+    state.is_registered.store(true, Ordering::Relaxed);
+    assert!(
+        state.m2m.get_token().await.is_err(),
+        "app pending : le mint est refusé"
+    );
+
+    let (_, health) = serve(
+        create_router(state.clone(), Router::new()),
+        get_req("/api/health", None),
+    )
+    .await;
+    assert_eq!(
+        health["hub_connected"], false,
+        "mint refusé → hub_connected faux (faux vert Hub strict)"
+    );
+    let (_, detailed) = serve(
+        create_router(state.clone(), Router::new()),
+        get_req("/api/health/detailed", None),
+    )
+    .await;
+    assert_eq!(detailed["hub"]["connected"], false);
+    assert_eq!(
+        detailed["status"], "degraded",
+        "contrat : status healthy ssi hub.connected"
+    );
 }
 
 #[tokio::test]

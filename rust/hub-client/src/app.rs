@@ -13,8 +13,12 @@
 //!   serveur démarre toujours, `is_registered` flippé au succès) → sync
 //!   heure initiale si déjà enregistré → auth.initialize → apply_migrations
 //!   → discovery si IS_SHARED (si déjà enregistré) → démarrage worker
-//!   outbox → boucle time-sync, puis retour immédiat ; (cert_sync hors
-//!   périmètre v1, reconnexion Hub déléguée à HubAuth).
+//!   outbox → boucle time-sync, puis retour immédiat ; la même tâche de
+//!   register enchaîne sur la **boucle de re-sonde M2M**
+//!   ([`crate::m2m::M2M::wait_until_ready`], parité `hub_reconnection_loop`)
+//!   jusqu'au premier mint 200, puis rejoue l'état déclaré si un mint avait
+//!   été refusé au passage (parité `sync_declared_state`) ; (cert_sync hors
+//!   périmètre v1, reconnexion JWKS déléguée à HubAuth).
 //! - [`stop_lifespan`] : arrêt des boucles, stop worker, purge outbox
 //!   best-effort, fermeture du pool (parité shutdown create_app).
 //!
@@ -146,8 +150,10 @@ pub async fn run_lifespan(
     //    lifespan (parité « l'app reste up » spec §6 ; Python fait une
     //    tentative bloquante + reconnexion fond app.py:151,181, ici la
     //    tentative entière est détachée). La tâche pose `is_registered` au
-    //    succès puis pousse l'état déclaré (deps + is_shared, ledger G2) et
-    //    aligne l'horloge ; le shutdown watch l'abort immédiatement.
+    //    succès puis pousse l'état déclaré (deps + is_shared, ledger G2),
+    //    aligne l'horloge, re-sonde le M2M jusqu'au premier mint 200 (parité
+    //    `hub_reconnection_loop`) et rejoue l'état déclaré si un mint avait
+    //    été refusé ; le shutdown watch l'abort immédiatement.
     let register_handle = tokio::spawn(register_task(state.clone(), shutdown.clone()));
 
     // 2. Alignement initial de l'horloge — SEULEMENT si déjà enregistré
@@ -206,7 +212,22 @@ pub async fn run_lifespan(
 /// ou shutdown ; le `select` garantit l'abort IMMÉDIAT même pendant une
 /// tentative réseau en cours. Au succès : pose `is_registered`, pousse
 /// l'état déclaré (deps + is_shared — parité `_sync_state_to_hub`) et
-/// aligne l'horloge (parité post-register de app.py:151-157).
+/// aligne l'horloge (parité post-register de app.py:151-157), puis boucle de
+/// re-sonde M2M ([`crate::m2m::M2M::wait_until_ready`] — parité
+/// `hub_reconnection_loop`) : retente le mint jusqu'au premier 200 (app
+/// `pending` approuvée entretemps, SA réactivé, Hub revenu). Elle vit dans
+/// cette tâche, sans `JoinHandle` supplémentaire ; arrêtée par le shutdown.
+///
+/// Si un mint a été refusé avant ce 200 (`recovered`), la poussée faite au
+/// register était partie sans token : l'état déclaré (deps + is_shared) est
+/// **rejoué**, suivi de la découverte si IS_SHARED — parité de
+/// `sync_declared_state()` à la transition refus → succès. Limite : `recovered`
+/// ne reflète que les refus vus par la boucle (403/401 y reportent leur échec
+/// via le cooldown) ; un échec transient de la première poussée (5xx, Hub
+/// injoignable) réparé avant le premier essai de la boucle ne rejoue rien.
+/// NB : ce rejoué n'est pas couvert par un test unitaire (`AppState` a une
+/// horloge réelle : le cooldown 403 y dure 60 s) ; il est validé en labo
+/// (plan, Task 8).
 async fn register_task(state: Arc<AppState>, mut shutdown: tokio::sync::watch::Receiver<bool>) {
     tokio::select! {
         _ = state.registry.run_register_loop(shutdown.clone()) => {}
@@ -226,6 +247,34 @@ async fn register_task(state: Arc<AppState>, mut shutdown: tokio::sync::watch::R
         }
         sync_state_to_hub(&state).await;
         sync_hub_time(&state).await;
+        // Boucle de re-sonde M2M (parité hub_reconnection_loop) : retente le
+        // mint jusqu'au premier 200 — dans cette tâche, aucune JoinHandle
+        // supplémentaire ; arrêtée par le shutdown.
+        let mut shutdown_after = shutdown.clone();
+        match state.m2m.wait_until_ready(shutdown).await {
+            Ok((_, true)) => {
+                // Rétablissement après ≥ 1 mint refusé : la poussée faite au
+                // register est partie sans token — depends.yaml + is_shared
+                // n'ont jamais été déclarés au Hub. On rejoue l'état déclaré
+                // (parité sync_declared_state, transition refus → succès).
+                // App en cours d'arrêt : aucune poussée réseau supplémentaire.
+                if *shutdown_after.borrow_and_update() {
+                    return;
+                }
+                sync_state_to_hub(&state).await;
+                if state.cfg.is_shared {
+                    let count = state.m2m.discover().await.len() as u32;
+                    info!("🔍 {count} service(s) découvert(s) après rétablissement M2M");
+                    state
+                        .discovered_services_count
+                        .store(count, Ordering::Relaxed);
+                }
+                info!("🔁 État déclaré repoussé après rétablissement M2M");
+            }
+            // Premier mint 200 d'emblée : l'état a été poussé au register.
+            Ok((_, false)) => {}
+            Err(err) => debug!("Boucle de re-sonde M2M interrompue : {err}"),
+        }
     } else {
         warn!("⚠️ Enregistrement Hub impossible. Mode dégradé.");
     }

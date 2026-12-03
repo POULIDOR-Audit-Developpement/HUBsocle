@@ -306,7 +306,10 @@ python HUBsocle/INITIALISE.py --name "Mon Outil" --slug mon-outil \
   AuthContext, SSE via proxy `/hub/`) — le backend Rust est un resource
   server JWKS, aucun flux d'auth réécrit.
 - **Contrat Hub** (crate `hub-client`, parité stricte `hub_socle`) :
-  register (lock fichier flock, credentials 0600, self-heal 401/403/404,
+  register (lock fichier flock, credentials 0600, self-heal 401/404, 403
+  « SA désactivé » → credentials conservées + cooldown (plafond 300 s) +
+  re-sonde M2M (cadence 15 s) jusqu'au premier 200, puis re-poussée de
+  l'état déclaré (is_shared, dépendances, découverte),
   bootstrap token strict, push `depends.yaml` — no-op si absent), validation
   JWT RS256 + `exp` avec les messages 401/403 Python exacts, M2M (mint +
   cache, discovery, piggyback), outbox (worker livraison garantie),
@@ -327,7 +330,8 @@ python HUBsocle/INITIALISE.py --name "Mon Outil" --slug mon-outil \
 ### Différences et limites v1
 
 - **Pas de `cert_sync`** : la boucle `hub_socle.cert_sync` du socle Python
-  n'a pas d'équivalent Rust (lifespan : register en fond, time-sync, outbox).
+  n'a pas d'équivalent Rust (lifespan : register en fond, re-sonde M2M après
+  register, time-sync, outbox).
 - **Pas de runner de validation canari** : le module `validation/` du canari
   (20 checks + banc E2E) n'existe pas côté Rust — la vérification passe par
   la suite de contrat (ci-dessous) et `verify-feature`.
@@ -351,7 +355,7 @@ make test-contract
 
 Sans env, la cible skippe gracieusement (exit 0 + procédure d'acquisition
 des jetons affichée). Alignement socle ↔ hub-client : matrice de
-compatibilité `HUBsocle/rust/CHANGELOG.md` (`socle 2.36.x ↔ hub-client
-0.1.0`) — **relancer la suite de contrat à chaque release socle**. La mise à
+compatibilité `HUBsocle/rust/CHANGELOG.md` (`socle 2.44.x ↔ hub-client
+0.2.0`) — **relancer la suite de contrat à chaque release socle**. La mise à
 jour d'une app Rust ne passe pas par `migrate-app-to-socle` (exclusion
 non-Python conservée) mais par `scripts/sync_hub_client.py` + matrice.
