@@ -1,3 +1,14 @@
+## [2.45.0] - 3 décembre 2026
+
+### ⚡ INITIALISE v2 : apps déployables via l'UI Hub (`hub-app.yaml` + `depends.yaml`) et démarrables par `make sync-env`
+- **Constat** (audit templates du 03/12/2026, labo VM) : les apps générées par v2 (python **et** rust) naissaient sans `hub-app.yaml` (invisibles du catalogue « Apps GitHub », ajout refusé 422 par le Hub) ni `depends.yaml` (dépendances jamais déclarées) ; `make sync-env` échouait en **409** (ports détectés hors du pool d'allocation du Hub depuis le template 2.40.4) ; la sortie embarquait les wrappers `INITIALISE.*` du template (piège), un `MAJ.sh` fantôme et des restes Python dans un backend Rust.
+- `hub-app.yaml` généré à la racine (schéma `hub.poulidor/v1`, name/description entre guillemets doubles YAML, `spec.type: business`, `healthCheck: /api/health`) ; `metadata.repository` renseigné quand `--github ORG` crée le dépôt. Bornes du contrat Hub : `--name` 1-100, `--description` ≤ 300 caractères — refus avant tout effet de bord.
+- `depends.yaml` généré (copie fidèle du template) et **dans l'image** : `COPY depends.yaml /app/depends.yaml` dans les deux Dockerfiles. Contexte de build Rust passé de `./backend` à la racine de l'app (parité template) : `COPY` sources préfixées `backend/`, `.dockerignore` racine complété avec `backend/target/`.
+- Plages de détection des ports dans le **pool d'allocation du Hub** : API 9000-9499, frontend 4200-4698 **pairs uniquement** (l'allocateur du Hub refuse un souhait impair), HTTPS = port + 1 ; ports déclarés par les apps voisines lus dans `APPS/*/.env` **et** `.env.example` (deux apps générées d'affilée recevaient les mêmes ports) — fin du 409 au `make sync-env`.
+- Sortie propre : plus de wrappers `INITIALISE.*` / `ACTIONS/*/INITIALISE.*` / `scripts/init_new_app.*`, ni des tests orphelins `test_init_*` qui l'importent ; `backend/pytest.ini` copié en python seulement ; NEXT STEPS → `make sync-env && make up`. `test_python_mode_unchanged` (comparaison stricte à l'historique git) remplacé par des assertions ciblées.
+- Point d'entrée côté parc : `bash scripts/create_app.sh <slug> --backend rust` (méta ≥ 0.91.0). `docs/REFERENCE-APP-FINE.md` à jour (arbre généré, §8, §9).
+- Filets : `tests/test_initialise_{v2,rust}.py` **40 passed** (+21) ; labo VM (parc réel, Hub 3.123.0) : `create_app.sh --backend rust` → manifeste validé par le parseur du Hub, `make sync-env` alloue les ports, boot, approbation, rétablissement M2M 60 s sans intervention.
+
 ## [2.44.0] - 3 décembre 2026
 
 ### ⚡ M2M : fin du deadlock post-approbation sur Hub strict (403 « SA désactivé »)
