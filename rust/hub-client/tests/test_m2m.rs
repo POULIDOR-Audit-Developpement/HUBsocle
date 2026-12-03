@@ -364,11 +364,11 @@ async fn test_401_triggers_resync_then_retry() {
 
 // ---------------------------------------------------------------------------
 // 403 « SA désactivé » (Hub strict, app pending) : credentials conservées,
-// zéro réinscription, cooldown 60·2^(n-1) cap 1800 s dès le premier refus
+// zéro réinscription, cooldown 60·2^(n-1) cap 300 s dès le premier refus
 // ---------------------------------------------------------------------------
 
 // 403 « SA désactivé » (Hub strict, app pending) : credentials CONSERVÉES, zéro
-// réinscription (le Hub répondrait 401 « jeton absent »), cooldown 60·2^(n-1) cap 1800 s.
+// réinscription (le Hub répondrait 401 « jeton absent »), cooldown 60·2^(n-1) cap 300 s.
 #[tokio::test]
 async fn test_m2m_403_cooldown_bounded() {
     let server = MockServer::start().await;
@@ -424,11 +424,17 @@ async fn test_m2m_403_cooldown_bounded() {
         s.m2m.get_token().await.expect_err("403 série 3"),
         M2mError::CooldownUntil { .. }
     ));
-    s.clock.advance(Duration::from_secs(241)); // strike 4 → 480 s
-    assert!(matches!(
-        s.m2m.get_token().await.expect_err("403 série 4"),
-        M2mError::CooldownUntil { .. }
-    ));
+    s.clock.advance(Duration::from_secs(301)); // strike 4 → plafond 300 s
+    let err4 = s.m2m.get_token().await.expect_err("403 série 4");
+    assert!(matches!(err4, M2mError::CooldownUntil { .. }));
+    let until = match err4 {
+        M2mError::CooldownUntil { until } => until,
+        other => unreachable!("{other:?}"),
+    };
+    assert!(
+        (until - s.clock.now_utc()).num_seconds() <= 300,
+        "plafond 300 s"
+    );
     assert_eq!(received_at(&server, "/api/auth/token").await.len(), 4);
     assert_eq!(received_at(&server, "/api/apps/register").await.len(), 0);
     assert!(
