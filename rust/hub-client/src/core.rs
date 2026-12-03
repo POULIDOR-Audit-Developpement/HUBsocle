@@ -118,7 +118,11 @@ fn app_slug(state: &AppState) -> String {
 // ---------------------------------------------------------------------------
 
 async fn health(State(state): State<Arc<AppState>>) -> Json<Value> {
-    let hub_connected = state.is_registered.load(Ordering::Relaxed);
+    // Santé véridique (parité routes/core.py) : enregistrée ET canal M2M
+    // disponible — un mint refusé (403 SA désactivé, 401) ne doit pas se
+    // dire « connecté » (faux vert Hub strict).
+    let hub_connected =
+        state.is_registered.load(Ordering::Relaxed) && !state.m2m.is_m2m_unavailable();
     Json(json!({
         "status": "healthy",
         "app": state.cfg.app_slug,
@@ -134,6 +138,9 @@ async fn health_detailed(State(state): State<Arc<AppState>>) -> Json<Value> {
     let now = state.clock.now_utc();
     let uptime_seconds = state.started_at.elapsed().as_secs_f64();
     let registered = state.is_registered.load(Ordering::Relaxed);
+    // Connexion Hub véridique : enregistrée ET canal M2M disponible (les
+    // gates ci-dessous — IS_SHARED, découverte — restent sur `registered`).
+    let connected = registered && !state.m2m.is_m2m_unavailable();
 
     // État de la connexion Hub — can_authenticate = jwks_available (parité
     // bool(hub_auth._jwks_available), lecture du statut sérialisable).
@@ -172,7 +179,7 @@ async fn health_detailed(State(state): State<Arc<AppState>>) -> Json<Value> {
         .map(|at| (now - at).num_seconds());
 
     Json(json!({
-        "status": if registered { "healthy" } else { "degraded" },
+        "status": if connected { "healthy" } else { "degraded" },
         "app": {
             "slug": state.cfg.app_slug,
             "name": state.cfg.app_name,
@@ -181,7 +188,7 @@ async fn health_detailed(State(state): State<Arc<AppState>>) -> Json<Value> {
         "timestamp": now.to_rfc3339(),
         "uptime_seconds": uptime_seconds,
         "hub": {
-            "connected": registered,
+            "connected": connected,
             "can_authenticate": can_authenticate,
             "m2m_token_available": m2m_token_available,
             "api_url": state.cfg.hub_api_url(),
