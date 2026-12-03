@@ -8,9 +8,10 @@ Matrice de compatibilité (socle Python ↔ hub-client Rust) :
 
 | socle | hub-client |
 |---|---|
-| socle 2.36.x | hub-client 0.1.0 |
+| socle 2.36.x – 2.43.x | hub-client 0.1.0 |
+| socle 2.44.x | hub-client 0.2.0 |
 
-## [Unreleased]
+## [0.2.0] - 3 décembre 2026
 
 ### Fixed
 - `hub-client::m2m` : mint M2M refusé en `403 « Service account désactivé »` (app
@@ -78,7 +79,7 @@ Matrice de compatibilité (socle Python ↔ hub-client Rust) :
   3 lignes mode 0600, re-register complet si la version de l'app a changé
   (rotation M2M), override `M2M_CLIENT_ID`/`M2M_CLIENT_SECRET`, self-heal
   401/404 (resync + re-register avec cooldowns) ; 403 « SA désactivé » →
-  credentials conservées + cooldown (voir [Unreleased]), push `depends.yaml`
+  credentials conservées + cooldown (voir [0.2.0]), push `depends.yaml`
   (no-op si absent), support bootstrap token strict (parité `hub_client.py`).
 - `hub-client::auth` : `HubAuth` — JWKS fetch + cache (30 min mémoire →
   7 j disque, fallback PEM 1 h), validation RS256 + `exp` uniquement (parité :
@@ -90,7 +91,7 @@ Matrice de compatibilité (socle Python ↔ hub-client Rust) :
   `RoleGuard`/`ServiceAccountGuard` fail-closed (parité `auth.py`).
 - `hub-client::m2m` : mint `client_credentials` + cache (marge 2 min,
   fallback d'expiration 28 min), 401 → resync + retry backoff `2^n`,
-  403 « SA désactivé » → credentials conservées + cooldown (voir [Unreleased]),
+  403 « SA désactivé » → credentials conservées + cooldown (voir [0.2.0]),
   discovery + `call_discovered_service`, piggyback token utilisateur,
   garantie outbox via `GuaranteeSink` (parité `hub_client.py` +
   `m2m_share.py`).
@@ -111,7 +112,7 @@ Matrice de compatibilité (socle Python ↔ hub-client Rust) :
   routes M2M/discovery/outbox/migrations admin ; `app` assemble le routeur
   (ordre de montage socle, CORS + CatchPanic JSON) et le lifespan (register
   en fond, serve immédiat, time-sync, SIGTERM propre, workers `APP_WORKERS`),
-  re-sonde M2M après register (voir [Unreleased]) — parité `routes/core.py` +
+  re-sonde M2M après register (voir [0.2.0]) — parité `routes/core.py` +
   `app.py::create_app` (hors `cert_sync`, v1).
 
 > **Filet de parité** : la suite de contrat backend-agnostique

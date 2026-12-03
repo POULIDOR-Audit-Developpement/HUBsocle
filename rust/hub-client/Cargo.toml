@@ -2,7 +2,7 @@
 # Les deps reqwest/sqlx/axum/etc. arrivent avec les tâches suivantes du plan.
 [package]
 name = "hub-client"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 license = "AGPL-3.0-or-later"
 description = "Contrat Hub en Rust — parité stricte avec le socle Python HUBsocle"

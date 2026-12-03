@@ -355,7 +355,7 @@ make test-contract
 
 Sans env, la cible skippe gracieusement (exit 0 + procédure d'acquisition
 des jetons affichée). Alignement socle ↔ hub-client : matrice de
-compatibilité `HUBsocle/rust/CHANGELOG.md` (`socle 2.36.x ↔ hub-client
-0.1.0`) — **relancer la suite de contrat à chaque release socle**. La mise à
+compatibilité `HUBsocle/rust/CHANGELOG.md` (`socle 2.44.x ↔ hub-client
+0.2.0`) — **relancer la suite de contrat à chaque release socle**. La mise à
 jour d'une app Rust ne passe pas par `migrate-app-to-socle` (exclusion
 non-Python conservée) mais par `scripts/sync_hub_client.py` + matrice.
