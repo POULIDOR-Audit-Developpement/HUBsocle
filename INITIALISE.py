@@ -851,13 +851,16 @@ ARG SOCLE_VERSION
 FROM poulidor/socle-api:${SOCLE_VERSION}
 COPY backend/ /app/
 COPY VERSION /app/VERSION
+COPY depends.yaml /app/depends.yaml
 '''
 
 DOCKERFILE_BACKEND_RUST = '''# __NAME__ — backend Rust (crate __slug__, hub-client embarqué)
 # Pattern dataplane (exemple-app) : build multi-stage — la couche des
 # dépendances est mise en cache Docker tant que Cargo.toml / Cargo.lock ne
 # changent pas ; runtime debian:bookworm-slim minimal + curl (healthcheck
-# compose). Contexte de build = ./backend (cf. docker-compose.yml).
+# compose). Contexte de build = racine de l'app (cf. docker-compose.yml) :
+# les sources COPY sont préfixées backend/, depends.yaml vit à la racine
+# (parité template).
 # NB : PAS d'image socle — le contrat Hub est la crate hub-client embarquée
 # (parité avec le socle Python ; matrice : HUBsocle/rust/CHANGELOG.md).
 
@@ -868,8 +871,8 @@ WORKDIR /build
 # Manifestes seuls d'abord : l'astuce du src fictif (dummy main/lib) force
 # cargo à ne compiler QUE les dépendances — couche cache tant que les
 # manifestes ne changent pas.
-COPY Cargo.toml Cargo.lock ./
-COPY hub-client ./hub-client
+COPY backend/Cargo.toml backend/Cargo.lock ./
+COPY backend/hub-client ./hub-client
 RUN mkdir src \\
     && echo "fn main() {}" > src/main.rs \\
     && echo "" > src/lib.rs \\
@@ -877,8 +880,8 @@ RUN mkdir src \\
     && rm -rf src
 
 # Vrai code : seul le crate __slug__ est recompilé (déps déjà en cache).
-COPY src ./src
-COPY migrations ./migrations
+COPY backend/src ./src
+COPY backend/migrations ./migrations
 RUN touch src/main.rs src/lib.rs && cargo build --release
 
 # ─── Stage 2 : runtime ───
@@ -902,8 +905,8 @@ RUN apt-get update \\
     && rm -rf /var/lib/apt/lists/*
 
 # Version exposée par /api/health (hub_client.config.app_version lit
-# /app/VERSION). APP_VERSION vient de docker-compose : le contexte de
-# build est ./backend, le VERSION de l'app vit à la racine.
+# /app/VERSION). APP_VERSION vient de docker-compose (ARG) : la version
+# exposée suit le .env de l'app. Contexte de build = racine de l'app.
 ARG APP_VERSION=0.0.0
 RUN echo "${APP_VERSION}" > VERSION
 
@@ -911,9 +914,11 @@ RUN echo "${APP_VERSION}" > VERSION
 # HUB_CLIENT_MIGRATIONS_DIR — CARGO_MANIFEST_DIR est un chemin de BUILD,
 # absent du conteneur (pointeur G4). Migrations app (001-08x) en
 # /app/migrations (dossier fusionné standard de run_lifespan).
-COPY hub-client/migrations /app/hub-client-migrations
+COPY backend/hub-client/migrations /app/hub-client-migrations
 ENV HUB_CLIENT_MIGRATIONS_DIR=/app/hub-client-migrations
-COPY migrations /app/migrations
+COPY backend/migrations /app/migrations
+# Dépendances inter-apps : lues au register (CWD /app) et poussées au Hub.
+COPY depends.yaml /app/depends.yaml
 
 COPY --from=builder /build/target/release/__slug__ /usr/local/bin/__slug__
 
@@ -1233,15 +1238,16 @@ networks:
 # Service api VARIANTE RUST — substitué au bloc api python par compose_rust()
 # (marqueurs stables « # === API BACKEND === » / « # === FRONTEND === »).
 # Postgres et frontend : IDENTIQUES au compose python (durcissement inchangé).
-# Différences : build = crate ./backend (Dockerfile.backend dataplane,
-# APP_VERSION en ARG — pas d'image socle), le reste (healthcheck /api/health,
-# 512M, cap_drop ALL, no-new-privileges, depends postgres healthy, volumes,
-# ports) inchangé.
+# Différences : build depuis la RACINE de l'app (context: ., Dockerfile.backend
+# dataplane — COPY préfixées backend/, depends.yaml embarqué ; parité
+# template), APP_VERSION en ARG — pas d'image socle ; le reste (healthcheck
+# /api/health, 512M, cap_drop ALL, no-new-privileges, depends postgres
+# healthy, volumes, ports) inchangé.
 COMPOSE_API_SERVICE_RUST = '''  # === API BACKEND (Rust — crate __slug__, hub-client embarqué) ===
   api:
     build:
-      context: ./backend
-      dockerfile: ../Dockerfile.backend
+      context: .
+      dockerfile: Dockerfile.backend
       args:
         - APP_VERSION=${APP_VERSION:-0.0.0}
     container_name: ${APP_SLUG:-__slug__}-api
@@ -1557,12 +1563,6 @@ lto = "thin"
 strip = true
 '''
 
-# Contexte de build Docker = ./backend (docker-compose.yml) : exclure les
-# artefacts locaux Cargo (le build compile ses propres couches cache).
-BACKEND_RUST_DOCKERIGNORE = '''# Artefacts Cargo locaux (contexte Docker = ./backend)
-target/
-'''
-
 # scripts/sync_hub_client.py — miroir scripts/sync_socle_version.py (apps
 # python) : aligne APP_HUB_CLIENT_VERSION sur la crate hub-client embarquée.
 SYNC_HUB_CLIENT_SCRIPT = '''#!/usr/bin/env python3
@@ -1720,6 +1720,15 @@ def gitignore_append(backend: str) -> str:
     return text
 
 
+def dockerignore_append(backend: str) -> str:
+    """Append .dockerignore (contexte de build = racine de l'app, les deux
+    backends) : backend/target/ en mode rust — un `cargo test` local ne doit
+    pas envoyer des Go d'artefacts au daemon. Rien en python."""
+    if backend == "rust":
+        return "\n# Artefacts Cargo locaux (contexte Docker = racine de l'app)\nbackend/target/\n"
+    return ""
+
+
 def embedded_hub_client_version() -> str:
     """Version de la crate hub-client embarquée (source : rust/hub-client/
     Cargo.toml — la copie backend/hub-client porte la même). Drift → la
@@ -1744,7 +1753,6 @@ def rust_backend_files(tokens: dict[str, str], warnings: list[str]) -> dict[str,
     slug = tokens["__slug__"]
     files: dict[str, str] = {
         "backend/Cargo.toml": render(BACKEND_RUST_CARGO_TOML, tokens),
-        "backend/.dockerignore": BACKEND_RUST_DOCKERIGNORE,
         "scripts/sync_hub_client.py": SYNC_HUB_CLIENT_SCRIPT,
     }
     for rel in ["src/main.rs", "src/lib.rs", "src/items.rs",
@@ -2279,6 +2287,13 @@ def main(argv=None) -> None:
     gitignore = target / ".gitignore"
     base = gitignore.read_text(encoding="utf-8") if gitignore.is_file() else ""
     gitignore.write_text(base + gitignore_append(args.backend), encoding="utf-8")
+
+    # --- .dockerignore final : même discipline, APRÈS copy_infra. Contexte
+    # de build = racine de l'app pour les deux backends : les artefacts
+    # Cargo locaux (backend/target/) ne doivent pas partir au daemon.
+    dockerignore = target / ".dockerignore"
+    base = dockerignore.read_text(encoding="utf-8") if dockerignore.is_file() else ""
+    dockerignore.write_text(base + dockerignore_append(args.backend), encoding="utf-8")
 
     # --- symlink dev socle (chemin CALCULÉ, jamais deviné) ---
     if not args.no_symlink:
