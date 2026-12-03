@@ -34,7 +34,7 @@ mon-app/
 ├── nginx.conf / nginx-ssl.conf / security-headers.conf / Makefile / opencode.json
 ├── .dockerignore / .gitignore   # + ligne `socle` (symlink dev)
 ├── scripts/                     # update_env.py, bump_version.py, generate-ssl.sh… (jamais init_new_app.*)
-├── ACTIONS/{LINUX,PYTHON,WINDOWS}/   # sans les wrappers INITIALISE.* (jamais recopiés)
+├── ACTIONS/{LINUX,PYTHON,WINDOWS}/   # sans les wrappers INITIALISE.* ni leurs tests test_init_* (jamais recopiés)
 ├── hub_mcp/  docs/  .github/instructions/  .opencode/
 ├── ssl/.gitkeep                 # OBLIGATOIRE sinon Docker crée ssl/ en root:root (bind mount)
 ├── socle -> ../../HUBsocle      # symlink dev (os.path.relpath, gitignore)
@@ -328,7 +328,9 @@ en fin de génération).
   contexte de build = racine, `COPY depends.yaml /app/depends.yaml`).
 - **Infra** : compose durci (audit #21), nginx, scripts, `ACTIONS/`,
   `hub_mcp/`, `.opencode/` — copiés tels quels (jamais les wrappers
-  `INITIALISE.*` ni `init_new_app.*`) ; postgres et migrations SQL
+  `INITIALISE.*` ni `init_new_app.*`, ni les tests du template `test_init_*`
+  qui importent `INITIALISE` — orphelins : ils cassaient la collecte de tout
+  `pytest` lancé à la racine de l'app) ; postgres et migrations SQL
   identiques (même format, auto-appliquées, table `schema_migrations`
   partagée avec le socle).
 - **Frontend** : React strictement identique (`@poulidor/hub-socle` + HUBCSS,

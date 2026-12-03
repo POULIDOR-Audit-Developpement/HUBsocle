@@ -69,7 +69,10 @@ SOCLE_ROOT = Path(__file__).resolve().parent
 # (HUBCSS) le sont ; le code métier est embarqué ci-dessous, dérivé du canari.
 # JAMAIS les wrappers INITIALISE.* (racine, ACTIONS/*) ni init_new_app.* :
 # relancer le INITIALISE du template sur une app v2 la re-transforme en
-# pattern gras. Chaque entrée listée DOIT exister dans le vrai template
+# pattern gras. Ni les tests test_init_* du template, qui importent ce
+# module : orphelins dans une app v2, ils cassent la collecte de tout pytest
+# lancé à la racine de l'app (ModuleNotFoundError: INITIALISE).
+# Chaque entrée listée DOIT exister dans le vrai template
 # (une entrée fantôme = un warning à chaque génération).
 # ------------------------------------------------------------------
 INFRA_FILES = [
@@ -98,7 +101,7 @@ INFRA_DIRS = [
 COPY_EXCLUDE = shutil.ignore_patterns(
     ".git", ".worktrees", "__pycache__", ".pytest_cache",
     "node_modules", "dist", ".superpowers",
-    "INITIALISE.*", "init_new_app.*",
+    "INITIALISE.*", "init_new_app.*", "test_init_*",
 )
 EXEC_FILES = [
     "frontend/docker-entrypoint.sh",
@@ -2072,7 +2075,8 @@ def copy_infra(template_root: Path, target: Path, warnings: list[str],
     absent => warning + skip. JAMAIS de backend/frontend métier du template
     (ancien pattern gras) : seuls pytest.ini (python seulement),
     docker-entrypoint.sh et public/design-system sont repris. JAMAIS les
-    wrappers INITIALISE.* ni init_new_app.* (COPY_EXCLUDE)."""
+    wrappers INITIALISE.* ni init_new_app.*, ni les tests test_init_* du
+    template qui importent INITIALISE (COPY_EXCLUDE)."""
     if not template_root.is_dir():
         warnings.append(f"template introuvable : {template_root} — infra non copiée")
         return
@@ -2197,6 +2201,8 @@ def main(argv=None) -> None:
     # Bornes du contrat hub-app.yaml (HubAppMetadata : name ≤ 100,
     # description ≤ 300) : refus explicite AVANT tout effet de bord — jamais
     # un manifeste que le Hub rejetterait (422) après génération.
+    if not args.name:
+        fail("--name requis : 1 à 100 caractères (contrat hub-app.yaml)", 2)
     if len(args.name) > 100:
         fail("--name : 100 caractères max (contrat hub-app.yaml)", 2)
     if len(args.description or "") > 300:

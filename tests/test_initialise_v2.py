@@ -38,17 +38,27 @@ TEMPLATE_INFRA = [
     "backend/pytest.ini", "frontend/docker-entrypoint.sh",
     "frontend/public/design-system/current/index.css",
 ]
+# Tests du VRAI template qui importent le module INITIALISE (que le v2 ne
+# copie pas) : orphelins dans une app v2 — recopiés, ils cassent la collecte
+# de tout `pytest` lancé à la racine de l'app (ModuleNotFoundError: INITIALISE).
+TESTS_ORPHELINS = [
+    "ACTIONS/PYTHON/tests/test_init_auto.py",      # from INITIALISE import …
+    "ACTIONS/PYTHON/tests/test_init_actions.py",   # import INITIALISE
+]
+ORPHELIN_MARKER = "from INITIALISE import main  # test orphelin du template\n"
 # Pièges du VRAI template qui ne doivent JAMAIS atteindre une app v2 :
 # wrappers INITIALISE.* (relancer le INITIALISE du template sur une app v2
-# la re-transforme en pattern « gras ») et init_new_app.*.
+# la re-transforme en pattern « gras »), init_new_app.*, tests orphelins.
 TEMPLATE_PIEGES = [
     "INITIALISE.py", "INITIALISE.sh", "INITIALISE.bat",
     "ACTIONS/PYTHON/INITIALISE.py", "ACTIONS/LINUX/INITIALISE.sh",
     "scripts/init_new_app.sh",
-]
+] + TESTS_ORPHELINS
 # Fantômes : listés par l'ancien INFRA_FILES/EXEC_FILES, absents du vrai
 # template (warnings à chaque génération).
 FANTOMES = ["MAJ.sh", "backend/entrypoint.sh"]
+# Le vrai template du parc, quand il existe sur la machine de test.
+VRAI_TEMPLATE = Path("/home/kkleskk/MyCOMPANY/HUB_stack/POULIDOR/HUBapp_TEMPLATE_base")
 
 
 def _stub(root: Path, rels: list[str]) -> None:
@@ -67,6 +77,10 @@ def template_root(tmp_path):
     template + entrées app)."""
     t = tmp_path / "template"
     _stub(t, TEMPLATE_INFRA + TEMPLATE_PIEGES)
+    # Contenu MARQUÉ : les tests orphelins reproduisent le bug réel (ils
+    # importent le module INITIALISE que le v2 ne copie pas).
+    for rel in TESTS_ORPHELINS:
+        (t / rel).write_text(ORPHELIN_MARKER)
     (t / ".gitignore").write_text("# template gitignore\n*.pyc\n")
     return t
 
@@ -368,6 +382,15 @@ def test_name_trop_long_refuse(tmp_path, template_root):
     assert not (tmp_path / "APPS" / "testgen").exists()
 
 
+def test_name_vide_refuse(tmp_path, template_root):
+    """Contrat Hub (HubAppMetadata.name min_length=1) : `--name ""` est refusé
+    avant tout effet de bord — pas de cible, donc aucun dépôt git créé."""
+    r, target = generate(tmp_path, template_root, name="")
+    assert r.returncode != 0
+    assert "--name" in r.stderr
+    assert not target.exists(), "la cible ne doit pas être créée (aucun commit)"
+
+
 def test_description_trop_longue_refuse(tmp_path, template_root):
     """Contrat Hub (HubAppMetadata.description max_length=300)."""
     r, _ = generate(tmp_path, template_root, description="D" * 301)
@@ -384,7 +407,8 @@ def test_description_trop_longue_refuse(tmp_path, template_root):
 @pytest.mark.parametrize("backend", [None, "rust"])
 def test_sortie_sans_wrappers_initialise_ni_fantomes(tmp_path, template_root, backend):
     """Le template PORTE les pièges (wrappers INITIALISE.*, init_new_app.*,
-    fantômes MAJ.sh / entrypoint.sh) : aucun ne doit atteindre la cible.
+    tests orphelins test_init_* qui importent INITIALISE, fantômes MAJ.sh /
+    entrypoint.sh) : aucun ne doit atteindre la cible.
     backend/pytest.ini : python seulement — pas de reste Python dans un
     backend Rust."""
     tag = backend or "python"
@@ -397,6 +421,31 @@ def test_sortie_sans_wrappers_initialise_ni_fantomes(tmp_path, template_root, ba
                if (target / rel).exists()]
     assert present == [], f"wrappers/fantômes recopiés dans la cible : {present}"
     assert (target / "backend/pytest.ini").exists() == (backend is None)
+
+
+@pytest.mark.parametrize("backend", [None, "rust"])
+def test_aucun_test_orphelin_import_initialise(tmp_path, backend):
+    """Sur le VRAI template du parc (skip s'il est absent de la machine) :
+    plus aucun fichier .py de l'app générée n'importe le module INITIALISE,
+    que le v2 ne copie pas. Les tests du template qui l'importent
+    (ACTIONS/PYTHON/tests/test_init_*.py) étaient recopiés et commités en
+    0.1.0 : tout `pytest` lancé à la racine de l'app s'interrompait à la
+    collecte (ModuleNotFoundError: INITIALISE)."""
+    if not VRAI_TEMPLATE.is_dir():
+        pytest.skip(f"vrai template absent : {VRAI_TEMPLATE}")
+    target = tmp_path / f"gen_{backend or 'python'}"
+    r, _ = generate(tmp_path, VRAI_TEMPLATE, backend=backend,
+                    target_override=target)
+    assert r.returncode == 0, r.stderr
+    orphelins = []
+    for path in sorted(target.rglob("*.py")):
+        if ".git" in path.relative_to(target).parts:
+            continue
+        text = path.read_text(encoding="utf-8", errors="replace")
+        if "import INITIALISE" in text or "from INITIALISE" in text:
+            orphelins.append(str(path.relative_to(target)))
+    assert orphelins == [], \
+        f"fichiers important le module INITIALISE (non copié) : {orphelins}"
 
 
 @pytest.mark.parametrize("backend", [None, "rust"])
@@ -413,8 +462,9 @@ def test_aucun_warning_parasite(tmp_path, template_root, backend):
 
 def test_next_steps_mentionnent_make(tmp_path, template_root):
     """NEXT STEPS = le cycle make réel du template (sync-env crée le .env
-    depuis .env.example + alloue ports/subnet ; up build et démarre), plus
-    l'ancienne séquence manuelle npm / printf / docker compose."""
+    depuis .env.example + alloue ports/subnet ; up build et démarre) ; l'ancienne
+    séquence manuelle npm / printf / docker compose doit avoir DISPARU
+    (la 2e assertion vérifie son absence)."""
     r, _ = generate(tmp_path, template_root)
     assert r.returncode == 0, r.stderr
     assert "make sync-env && make up" in r.stdout
