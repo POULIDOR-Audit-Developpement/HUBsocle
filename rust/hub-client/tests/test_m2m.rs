@@ -581,10 +581,45 @@ async fn test_wait_until_ready_recovers_after_approval() {
         .collect();
     assert_eq!(
         sleeps,
-        vec![15, 30, 60, 120],
-        "paliers 15→30→60→120 (MockClock avance à chaque sleep)"
+        vec![15; 12],
+        "cadence constante 15 s (parité Python) : 4 sleeps jusqu'au cooldown 60 s, 8 jusqu'à 180 s"
     );
     assert!(!s.m2m.is_m2m_unavailable());
+}
+
+// SIGTERM pendant un mint en cours : arrêt immédiat, sans attendre le timeout HTTP.
+#[tokio::test]
+async fn test_wait_until_ready_aborts_in_flight_mint_on_shutdown() {
+    // token → 403 avec set_delay(Duration::from_secs(8)) ; register → 401.
+    let server = MockServer::start().await;
+    let s = setup(&server).await;
+    mount_seq(
+        &server,
+        "POST",
+        "/api/auth/token",
+        SeqResponder::new(
+            vec![],
+            ResponseTemplate::new(403).set_delay(Duration::from_secs(8)),
+        ),
+    )
+    .await;
+    mount_seq(
+        &server,
+        "POST",
+        "/api/apps/register",
+        SeqResponder::new(vec![], ResponseTemplate::new(401)),
+    )
+    .await;
+    let (tx, rx) = tokio::sync::watch::channel(false);
+    let m2m = s.m2m.clone();
+    let handle = tokio::spawn(async move { m2m.wait_until_ready(rx).await });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    tx.send(true).expect("shutdown");
+    let result = tokio::time::timeout(Duration::from_secs(2), handle)
+        .await
+        .expect("arrêt sans attendre le délai du mock")
+        .expect("task join");
+    assert!(matches!(result, Err(M2mError::Shutdown)), "{result:?}");
 }
 
 // ---------------------------------------------------------------------------
