@@ -567,7 +567,7 @@ async fn test_wait_until_ready_recovers_after_approval() {
             .wait_until_ready(rx)
             .await
             .expect("rétabli après approbation"),
-        "tok-ok"
+        ("tok-ok".to_string(), true)
     );
     assert_eq!(
         received_at(&server, "/api/apps/register").await.len(),
@@ -591,6 +591,38 @@ async fn test_wait_until_ready_recovers_after_approval() {
         "cadence constante 15 s (parité Python) : 4 sleeps jusqu'au cooldown 60 s, 8 jusqu'à 180 s"
     );
     assert!(!s.m2m.is_m2m_unavailable());
+}
+
+// Premier mint 200 d'emblée : rien à rejouer (recovered = false).
+#[tokio::test]
+async fn test_wait_until_ready_reports_no_recovery_when_first_mint_ok() {
+    // token → 200 {"access_token": "tok-ok"} d'emblée ; register → 401 (ne doit jamais être appelé).
+    let server = MockServer::start().await;
+    let s = setup(&server).await;
+    mount_seq(
+        &server,
+        "POST",
+        "/api/auth/token",
+        SeqResponder::new(
+            vec![],
+            ResponseTemplate::new(200).set_body_json(json!({"access_token": "tok-ok"})),
+        ),
+    )
+    .await;
+    mount_seq(
+        &server,
+        "POST",
+        "/api/apps/register",
+        SeqResponder::new(vec![], ResponseTemplate::new(401)),
+    )
+    .await;
+    let (_tx, rx) = tokio::sync::watch::channel(false);
+    assert_eq!(
+        s.m2m.wait_until_ready(rx).await.expect("ok"),
+        ("tok-ok".to_string(), false)
+    );
+    assert!(s.clock.recorded_sleeps().is_empty());
+    assert_eq!(received_at(&server, "/api/apps/register").await.len(), 0);
 }
 
 // SIGTERM pendant un mint en cours : arrêt immédiat, sans attendre le timeout HTTP.

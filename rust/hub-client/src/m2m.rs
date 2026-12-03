@@ -18,7 +18,9 @@
 //! - [`M2M::wait_until_ready`] : boucle de re-sonde (parité
 //!   `hub_reconnection_loop`) — retente le mint jusqu'au premier 200, à
 //!   cadence constante [`M2M_REPROBE_INTERVAL_S`] (15 s, parité de
-//!   `attempt = 0 if is_registered`) ; mint et attente abandonnés dès l'arrêt ;
+//!   `attempt = 0 if is_registered`) ; renvoie `(token, recovered)` pour que
+//!   l'appelant rejoue l'état déclaré après un refus (parité
+//!   `sync_declared_state`) ; mint et attente abandonnés dès l'arrêt ;
 //! - `call_hub_endpoint` : ordre d'authentification token explicite >
 //!   `user_token_context` (équivalent ContextVar `HUB_USER_TOKEN`) > M2M ;
 //!   5xx/erreur réseau → outbox pour les écritures uniquement (GET exclus) ;
@@ -676,13 +678,23 @@ impl M2M {
     /// Vivant dans la tâche de register du lifespan (aucune `JoinHandle`
     /// supplémentaire).
     ///
+    /// Retourne `(token, recovered)` : `recovered` est vrai dès qu'au moins un
+    /// mint refusé a précédé le 200 — parité `sync_declared_state()` à la
+    /// transition refus → succès. Au register, l'état déclaré (deps +
+    /// is_shared) est poussé juste après, donc sans token quand le mint est
+    /// refusé (app `pending`) : l'appelant le rejoue alors, une fois. Faux
+    /// quand le premier mint réussit d'emblée : rien à rejouer.
+    ///
     /// Arrêt immédiat sur shutdown (`Err(Shutdown)`) : le mint en cours est
     /// abandonné comme l'attente — un SIGTERM ne doit pas attendre le timeout
     /// HTTP (10 s = grace period Docker).
     pub async fn wait_until_ready(
         &self,
         mut shutdown: tokio::sync::watch::Receiver<bool>,
-    ) -> Result<String> {
+    ) -> Result<(String, bool)> {
+        // Posé à la première tentative refusée. Les `Err` de `get_token` ne
+        // sont jamais `Shutdown` : celui-ci sort du `select!` et retourne.
+        let mut recovered = false;
         loop {
             // Mint sous `select!` : l'arrêt est observé même pendant une
             // requête HTTP en cours.
@@ -697,10 +709,13 @@ impl M2M {
                 }
             };
             match minted {
-                Some(Ok(token)) => return Ok(token),
-                Some(Err(err)) => debug!(
-                    "⏳ Canal M2M indisponible ({err}) — re-sonde dans {M2M_REPROBE_INTERVAL_S}s"
-                ),
+                Some(Ok(token)) => return Ok((token, recovered)),
+                Some(Err(err)) => {
+                    recovered = true;
+                    debug!(
+                        "⏳ Canal M2M indisponible ({err}) — re-sonde dans {M2M_REPROBE_INTERVAL_S}s"
+                    );
+                }
                 None => {}
             }
             tokio::select! {
