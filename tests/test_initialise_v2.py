@@ -3,6 +3,8 @@
 
 """Tests du générateur INITIALISE v2 (génération en tmp, template fixture)."""
 import importlib.util
+import json
+import shutil
 import socket
 import subprocess
 import sys
@@ -37,7 +39,14 @@ TEMPLATE_INFRA = [
     "opencode.json", "nginx.conf", "nginx-ssl.conf", "security-headers.conf",
     "backend/pytest.ini", "frontend/docker-entrypoint.sh",
     "frontend/public/design-system/current/index.css",
+    "docker-compose.https.yml", "frontend/scripts/lint-classes.mjs",
 ]
+# Contenu MARQUÉ des fichiers lus par les cibles make copiées telles quelles
+# (`up` charge docker-compose.https.yml dès que HTTPS_ENABLED != false ;
+# `lint-classes` fait `cd frontend && npm run lint:classes`) : prouve que la
+# copie est verbatim.
+HTTPS_COMPOSE_MARKER = "# template https compose\nservices:\n  frontend: {}\n"
+LINT_CLASSES_MARKER = "// template lint-classes\nprocess.exit(0)\n"
 # Tests du VRAI template qui importent le module INITIALISE (que le v2 ne
 # copie pas) : orphelins dans une app v2 — recopiés, ils cassent la collecte
 # de tout `pytest` lancé à la racine de l'app (ModuleNotFoundError: INITIALISE).
@@ -91,6 +100,9 @@ def template_root(tmp_path):
     for rel in TESTS_ORPHELINS:
         (t / rel).write_text(ORPHELIN_MARKER)
     (t / ".gitignore").write_text("# template gitignore\n*.pyc\n")
+    for rel, marker in [("docker-compose.https.yml", HTTPS_COMPOSE_MARKER),
+                        ("frontend/scripts/lint-classes.mjs", LINT_CLASSES_MARKER)]:
+        (t / rel).write_text(marker)
     return t
 
 
@@ -526,3 +538,55 @@ def test_next_steps_mentionnent_make(tmp_path, template_root):
     assert r.returncode == 0, r.stderr
     assert "make sync-env && make up" in r.stdout
     assert "docker compose config && docker compose build" not in r.stdout
+
+
+# ==================================================================
+# Infra lue par les cibles make copiées — `up` (HTTPS) et `lint-classes`
+# opérationnels dans une app v2 (les deux backends)
+# ==================================================================
+
+@pytest.mark.parametrize("backend", [None, "rust"])
+def test_https_compose_et_frontend_scripts_copies(tmp_path, template_root, backend):
+    """Le Makefile copié lance `docker compose -f docker-compose.yml -f
+    docker-compose.https.yml up -d` dès que HTTPS_ENABLED != false (cible
+    `up`) et `cd frontend && npm run lint:classes` (cible `lint-classes`,
+    classes HUBCSS « fantômes »). Ni le fichier ni frontend/scripts/ n'étaient
+    copiés, et le package.json généré n'avait pas de script lint:classes :
+    les deux cibles cassaient dans une app v2. Copie verbatim (contenu
+    marqué) + script npm pointant sur scripts/lint-classes.mjs, chemin
+    relatif à frontend/ (d'où npm l'exécute)."""
+    tag = backend or "python"
+    target = tmp_path / f"gen_{tag}"
+    r, _ = generate(tmp_path, template_root, backend=backend,
+                    target_override=target)
+    assert r.returncode == 0, r.stderr
+    for rel, marker in [("docker-compose.https.yml", HTTPS_COMPOSE_MARKER),
+                        ("frontend/scripts/lint-classes.mjs", LINT_CLASSES_MARKER)]:
+        assert (target / rel).is_file(), f"non copié dans la cible : {rel}"
+        assert (target / rel).read_text() == marker, rel
+    scripts = json.loads((target / "frontend/package.json").read_text())["scripts"]
+    assert "lint:classes" in scripts, \
+        f"package.json sans script lint:classes (make lint-classes → Missing script) : {sorted(scripts)}"
+    assert scripts["lint:classes"] == "node scripts/lint-classes.mjs"
+
+
+def test_lint_classes_fonctionne_sur_app_generee(tmp_path):
+    """Sur le VRAI template du parc (skip s'il est absent de la machine) :
+    le lint des classes HUBCSS « fantômes » copié dans l'app générée tourne
+    et passe (exit 0) — même appel que la cible `make lint-classes` du
+    Makefile copié (`cd frontend && npm run lint:classes` → node
+    scripts/lint-classes.mjs, exécuté depuis frontend/). Prouve aussi que
+    HUBCSS s'applique : chaque classe JSX du shell généré (hub-shell,
+    hub-container, loading) existe dans le build."""
+    if VRAI_TEMPLATE is None:
+        pytest.skip(f"vrai template absent (aucun HUBapp_TEMPLATE_base sibling "
+                    f"de HUBsocle ou de ses parents) : {SOCLE_ROOT}")
+    if shutil.which("node") is None:
+        pytest.skip("node absent du PATH — lint-classes.mjs non exécutable")
+    target = tmp_path / "gen_lint"
+    r, _ = generate(tmp_path, VRAI_TEMPLATE, target_override=target)
+    assert r.returncode == 0, r.stderr
+    p = subprocess.run(["node", "scripts/lint-classes.mjs"],
+                       cwd=target / "frontend", capture_output=True, text=True)
+    assert p.returncode == 0, \
+        f"lint-classes en échec (exit {p.returncode}) :\n{p.stdout}{p.stderr}"
