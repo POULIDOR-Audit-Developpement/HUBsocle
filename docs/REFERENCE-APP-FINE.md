@@ -21,16 +21,20 @@
 mon-app/
 ├── VERSION                      # 0.1.0 au scaffold
 ├── CHANGELOG.md                 # header + [0.1.0] - date / ⚡ Création
+├── hub-app.yaml                 # certificat Hub (schéma hub.poulidor/v1) — catalogue « Apps GitHub »,
+│                                #   ajout par l'UI Hub ; metadata.repository à renseigner après création du dépôt GitHub
+├── depends.yaml                 # dépendances inter-apps (depends_on: []) — poussé au Hub au register,
+│                                #   voyage dans l'image (COPY depends.yaml /app/depends.yaml)
 ├── .env.example                 # identité (APP_SLUG/NAME/DESCRIPTION), ports, subnet,
 │                                # APP_SOCLE_VERSION, champs métier (ex ITEMS_MAX_NAME_LENGTH)
-├── docker-compose.yml           # durci (cf. §5) — additional_contexts socle, volumes slug-based
-├── Dockerfile.backend           # FROM poulidor/socle-api:${SOCLE_VERSION} + COPY backend/ + VERSION
+├── docker-compose.yml           # durci (cf. §6) — additional_contexts socle, volumes slug-based,
+│                                #   contexte de build = racine de l'app (les deux backends)
+├── Dockerfile.backend           # FROM poulidor/socle-api:${SOCLE_VERSION} + COPY backend/ + VERSION + depends.yaml
 ├── Dockerfile.frontend          # COPY --from=socle /frontend /socle/frontend AVANT npm install
-├── nginx.conf / nginx-ssl.conf / MAJ.sh / Makefile / opencode.json
+├── nginx.conf / nginx-ssl.conf / security-headers.conf / Makefile / opencode.json
 ├── .dockerignore / .gitignore   # + ligne `socle` (symlink dev)
-├── INITIALISE.{sh,py,bat}       # hérités du template
-├── scripts/                     # update_env.py, bump_version.py, generate-ssl.sh…
-├── ACTIONS/{LINUX,PYTHON,WINDOWS}/
+├── scripts/                     # update_env.py, bump_version.py, generate-ssl.sh… (jamais init_new_app.*)
+├── ACTIONS/{LINUX,PYTHON,WINDOWS}/   # sans les wrappers INITIALISE.* (jamais recopiés)
 ├── hub_mcp/  docs/  .github/instructions/  .opencode/
 ├── ssl/.gitkeep                 # OBLIGATOIRE sinon Docker crée ssl/ en root:root (bind mount)
 ├── socle -> ../../HUBsocle      # symlink dev (os.path.relpath, gitignore)
@@ -43,7 +47,7 @@ mon-app/
 │   ├── schemas.py               # Pydantic v2 (from_attributes)
 │   ├── routes/{__init__,items}.py
 │   ├── migrations/001_create_items.sql   # table app_items (PAS "items", cf. §2)
-│   ├── entrypoint.sh / pytest.ini   # verbatim template
+│   ├── pytest.ini               # verbatim template (backend Python uniquement)
 │   └── tests/{conftest.py, test_items.py}
 └── frontend/                    # MINCE
     ├── package.json             # "@poulidor/hub-socle": "file:../socle/frontend"
@@ -225,16 +229,23 @@ from hub_socle.database import Base, get_db
 
 - **Volumes** : `name: ${APP_SLUG}-postgres-data` / `${APP_SLUG}-uploads-data`
   (slug-based, jamais de nom de dossier implicite).
+- **Contexte de build = racine de l'app (les deux backends)** : `build.context: .`,
+  `dockerfile: Dockerfile.backend` — parité template ; `depends.yaml` (racine) voyage
+  dans l'image via `COPY depends.yaml /app/depends.yaml`. En Rust les `COPY` sont
+  préfixées `backend/` et le `.dockerignore` racine exclut `backend/target/`.
 - **Build api** : `SOCLE_VERSION=${APP_SOCLE_VERSION:?}` (échoue si .env régressé) ;
-  `Dockerfile.backend` = `FROM poulidor/socle-api:${SOCLE_VERSION}` + `COPY backend/ /app/` + `COPY VERSION /app/VERSION`.
+  `Dockerfile.backend` = `FROM poulidor/socle-api:${SOCLE_VERSION}` + `COPY backend/ /app/` + `COPY VERSION /app/VERSION` + `COPY depends.yaml /app/depends.yaml`.
 - **Réseau** : `subnet: ${APP_SUBNET:?}` épinglé (pool 10.50.0.0/16) — le pool
   Docker par défaut est saturé et retombe sur 192.168.16.0/20 (conflit VPN).
 - **Durcissement audit #21** : `no-new-privileges`, `cap_drop: ALL`
   (`NET_BIND_SERVICE` seulement pour nginx, caps fichiers pour postgres).
 - **Piège ssl/** : monter `./ssl:/app/ssl` sans `ssl/.gitkeep` → Docker crée le
   dossier en `root:root` avant le premier commit. Toujours créer `ssl/.gitkeep`.
-- **`.env` AVANT compose** : les `:?` exigent un `.env` complet — `python3
-  scripts/update_env.py` (depuis `.env.example`) AVANT `docker compose config/build`.
+- **`.env` AVANT compose** : les `:?` exigent un `.env` complet — les NEXT STEPS du
+  générateur passent par `make sync-env && make up` (`.env` créé depuis `.env.example`,
+  ports/subnet alloués, build, démarrage) puis `make health` ;
+  `python3 scripts/update_env.py` (depuis `.env.example`) reste la brique manuelle,
+  AVANT `docker compose config/build`.
 
 ## 7. Jeu de tests minimal d'une app fine (7 tests, miroir canari)
 
@@ -289,17 +300,34 @@ from hub_socle.database import Base, get_db
 
 Depuis INITIALISE v2, le générateur produit **deux backends** — `python`
 (défaut, socle FastAPI) et `rust` (crate axum consommant la crate
-`hub-client`, miroir `HUBsocle/rust/app-skeleton`). Génération :
+`hub-client`, miroir `HUBsocle/rust/app-skeleton`). Génération — point
+d'entrée recommandé, depuis la racine POULIDOR (git init + commit 0.1.0,
+ports détectés libres) :
+
+```bash
+bash scripts/create_app.sh mon-outil --backend rust [--name "Mon Outil"]
+```
+
+Équivalent direct (sans le routeur du méta-repo) :
 
 ```bash
 python HUBsocle/INITIALISE.py --name "Mon Outil" --slug mon-outil \
     --backend rust --target ../APPS/mon-outil
 ```
 
+Puis `make sync-env && make up` puis `make health` (les NEXT STEPS affichés
+en fin de génération).
+
 ### Ce qui est identique au backend Python
 
+- **Manifestes Hub** (racine, les deux backends) : `hub-app.yaml` (schéma
+  `hub.poulidor/v1` — catalogue « Apps GitHub » / ajout par l'UI Hub ;
+  `metadata.repository` à renseigner après création du dépôt GitHub) et
+  `depends.yaml` (dépendances inter-apps, embarqué dans l'image :
+  contexte de build = racine, `COPY depends.yaml /app/depends.yaml`).
 - **Infra** : compose durci (audit #21), nginx, scripts, `ACTIONS/`,
-  `hub_mcp/`, `.opencode/` — copiés tels quels ; postgres et migrations SQL
+  `hub_mcp/`, `.opencode/` — copiés tels quels (jamais les wrappers
+  `INITIALISE.*` ni `init_new_app.*`) ; postgres et migrations SQL
   identiques (même format, auto-appliquées, table `schema_migrations`
   partagée avec le socle).
 - **Frontend** : React strictement identique (`@poulidor/hub-socle` + HUBCSS,
@@ -319,7 +347,9 @@ python HUBsocle/INITIALISE.py --name "Mon Outil" --slug mon-outil \
   (`backend/hub-client/`, dependency path + `Cargo.lock` committé, build
   reproductible) — pas d'image base Rust partagée ; `Dockerfile.backend`
   multi-stage (`rust:1-slim` builder → `bookworm-slim` runtime, binaire
-  strippé, healthcheck, limite 512 Mo) ; Makefile identique, patché backend
+  strippé, healthcheck, limite 512 Mo), contexte de build = racine de l'app
+  (parité template : `COPY` préfixées `backend/`, `depends.yaml` embarqué ;
+  le `.dockerignore` racine exclut `backend/target/`) ; Makefile identique, patché backend
   (`make sync-env` appelle `scripts/sync_hub_client.py` qui aligne
   `APP_HUB_CLIENT_VERSION` sur la crate embarquée) ; `.env` spécifiques :
   `BACKEND_KIND=rust`, `APP_HUB_CLIENT_VERSION`, `APP_SOCLE_TARGET`.
@@ -329,6 +359,9 @@ python HUBsocle/INITIALISE.py --name "Mon Outil" --slug mon-outil \
 
 ### Différences et limites v1
 
+- **Arbre backend** : une crate (`Cargo.toml`, `src/`, `migrations/`,
+  `hub-client/`) — ni `main.py`, ni `pytest.ini`, ni `tests/` Python ; pas
+  de `.dockerignore` dans `backend/` (contexte de build = racine).
 - **Pas de `cert_sync`** : la boucle `hub_socle.cert_sync` du socle Python
   n'a pas d'équivalent Rust (lifespan : register en fond, re-sonde M2M après
   register, time-sync, outbox).

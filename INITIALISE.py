@@ -18,12 +18,17 @@ socle 2.22.5) — cf. docs/REFERENCE-APP-FINE.md :
     QueryClientProvider, design HUBCSS /design-system/current ;
   - docker durci : FROM poulidor/socle-api:${APP_SOCLE_VERSION:?},
     additional_contexts socle (chemin CALCULÉ, jamais deviné),
-    volumes slug-based, subnet épinglé, ssl/.gitkeep ;
+    volumes slug-based, subnet épinglé, ssl/.gitkeep, contexte de build =
+    racine de l'app (les deux backends — parité template) ;
   - infra copiée depuis HUBapp_TEMPLATE_base (Makefile, scripts, ACTIONS,
     hub_mcp, docs, .opencode, nginx) — JAMAIS les wrappers INITIALISE.* ni
     init_new_app.* (relancer le INITIALISE du template sur une app v2 la
     re-transforme en pattern gras) ; fichiers optionnels ignorés avec
     warning, template JAMAIS modifié ;
+  - manifestes Hub à la racine (les deux backends) : hub-app.yaml (schéma
+    hub.poulidor/v1 — catalogue « Apps GitHub » / ajout par l'UI Hub ;
+    metadata.repository renseigné si --github ORG) + depends.yaml
+    (dépendances inter-apps, embarqué dans l'image : COPY /app/depends.yaml) ;
   - git init -b main + commit 0.1.0 ;
   - ZÉRO réseau au scaffold (aucun pip/npm/docker pull ; docker est
     uniquement interrogé localement si --subnet est absent).
@@ -31,13 +36,17 @@ socle 2.22.5) — cf. docs/REFERENCE-APP-FINE.md :
 Usage :
   python3 INITIALISE.py --name "Mon App" --slug mon-app [--description "Desc"] \
       [--backend {python,rust}] [--target DIR] [--template-root DIR] \
-      [--api-port P] [--frontend-port P] [--subnet 10.50.N.0/24] [--no-symlink]
+      [--api-port P] [--frontend-port P] [--subnet 10.50.N.0/24] [--no-symlink] \
+      [--github ORG]
+
+Point d'entrée recommandé (méta-repo POULIDOR) :
+  bash scripts/create_app.sh <slug> [--backend rust] [--name "Nom affiché"]
 
 --description est optionnel (défaut : le nom).
 --backend rust génère un backend Rust (crate __slug__ + hub-client embarqué,
-miroir HUBsocle/rust/app-skeleton — Dockerfile dataplane, compose durci
-inchangé, Makefile patché sync-env/test) ; python (défaut) = socle FastAPI,
-comportement historique inchangé.
+miroir HUBsocle/rust/app-skeleton — Dockerfile dataplane, Makefile patché
+sync-env/test) ; python (défaut) = socle FastAPI. Mêmes manifestes Hub,
+même infra et même compose durci (contexte de build = racine) pour les deux.
 """
 import argparse
 import datetime as _dt
