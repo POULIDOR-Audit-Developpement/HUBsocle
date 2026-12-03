@@ -1,3 +1,10 @@
+## [2.45.1] - 3 décembre 2026
+
+### ⚡ INITIALISE v2 : coquille applicative conforme HUBCSS, `make up` (HTTPS) et `make lint-classes` opérationnels
+- **Coquille `App.jsx`** : la zone authentifiée (styles en ligne, boutons et champs nus — constaté en capture réelle après login SSO) est réécrite en classes du design system (`hub-page-header`, `hub-panel hub-panel--padded`, un seul `hub-toolbar`, `hub-input`, `hub-button`, `hub-alert`, `hub-table`, `hub-empty-state`, `hub-skeleton`) — plus aucun style en ligne ; 30 classes, aucune fantôme au lint.
+- `docker-compose.https.yml` et `frontend/scripts/` copiés dans les apps générées, script npm `lint:classes` : `make up` fonctionne dès qu'on active `HTTPS_ENABLED`, `make lint-classes` tourne (les deux backends).
+- Filets : `tests/test_initialise_{v2,rust}.py` **44 passed** (+4) ; labo VM : app Rust (HTTPS activé) rendue et stylée HUBCSS après login SSO, contre-épreuve `global.css` bloqué concluante.
+
 ## [2.45.0] - 3 décembre 2026
 
 ### ⚡ INITIALISE v2 : apps déployables via l'UI Hub (`hub-app.yaml` + `depends.yaml`) et démarrables par `make sync-env`
