@@ -1922,7 +1922,15 @@ def find_free_port(start: int, end: int, block: int = 1,
     entre le sweep et le docker compose up) — la vérification finale reste
     le bind réel du conteneur."""
     taken = taken or set()
-    for port in range(start, end + 2 - block):
+    # block=2 (frontend : port + HTTPS) : candidats PAIRS seulement, au pas
+    # de 2 — les mêmes que l'allocateur du Hub (pas de 2 depuis 4200 ; un
+    # souhait impair = PortAllocationConflict → 409 au make sync-env), et
+    # dernier candidat + 1 ≤ end. Borne basse impaire (appel direct) : le
+    # premier candidat est rendu pair.
+    if block == 2 and start % 2:
+        start += 1
+    step = 2 if block == 2 else 1
+    for port in range(start, end + 2 - block, step):
         if any(p in taken for p in range(port, port + block)):
             continue
         if all(_bindable(p) for p in range(port, port + block)):
@@ -1931,20 +1939,28 @@ def find_free_port(start: int, end: int, block: int = 1,
 
 
 def declared_app_ports(apps_root: Path) -> set[int]:
-    """Ports déclarés dans les .env des apps existantes (APPS/*/.env) :
-    API_PORT, FRONTEND_PORT, FRONTEND_HTTPS_PORT. Une valeur vide ou absente
-    est ignorée. Ces ports sont réservés pour le sweep même s'ils sont
+    """Ports déclarés par les apps existantes — APPS/*/.env ET
+    APPS/*/.env.example (une app v2 fraîche ne porte que .env.example, le
+    .env naît au make sync-env) : API_PORT, FRONTEND_PORT,
+    FRONTEND_HTTPS_PORT. Une valeur vide ou absente est ignorée. Un
+    FRONTEND_PORT dont le HTTPS n'est pas déclaré réserve aussi P+1 (le
+    compose bindera frontend+1). Chaque fichier est lu une fois, l'union est
+    dédupliquée. Ces ports sont réservés pour le sweep même s'ils sont
     libres au bind socket (app arrêtée)."""
     ports: set[int] = set()
     if not apps_root.is_dir():
         return ports
-    for env in sorted(apps_root.glob("*/.env")):
+    for env in sorted(apps_root.glob("*/.env")) + sorted(apps_root.glob("*/.env.example")):
+        declared: dict[str, int] = {}
         for line in env.read_text(encoding="utf-8", errors="replace").splitlines():
             m = re.match(
                 r"^(API_PORT|FRONTEND_PORT|FRONTEND_HTTPS_PORT)=(\d+)\s*$",
                 line.strip())
             if m:
-                ports.add(int(m.group(2)))
+                declared[m.group(1)] = int(m.group(2))
+        ports.update(declared.values())
+        if "FRONTEND_PORT" in declared and "FRONTEND_HTTPS_PORT" not in declared:
+            ports.add(declared["FRONTEND_PORT"] + 1)
     return ports
 
 

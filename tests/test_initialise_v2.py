@@ -57,8 +57,17 @@ TEMPLATE_PIEGES = [
 # Fantômes : listés par l'ancien INFRA_FILES/EXEC_FILES, absents du vrai
 # template (warnings à chaque génération).
 FANTOMES = ["MAJ.sh", "backend/entrypoint.sh"]
-# Le vrai template du parc, quand il existe sur la machine de test.
-VRAI_TEMPLATE = Path("/home/kkleskk/MyCOMPANY/HUB_stack/POULIDOR/HUBapp_TEMPLATE_base")
+# Le vrai template du parc : dérivé de la position du générateur (défaut de
+# --template-root : <parent HUBsocle>/HUBapp_TEMPLATE_base). Dans un worktree
+# (<HUBsocle>/.worktrees/_agents/<branche>) le parent immédiat n'est pas
+# POULIDOR : on remonte (4 niveaux max) jusqu'au dossier qui le contient.
+# None s'il est absent de la machine (les tests qui s'y appuient se skipperont).
+VRAI_TEMPLATE = next(
+    (parent / "HUBapp_TEMPLATE_base"
+     for parent in SOCLE_ROOT.parents[:4]
+     if (parent / "HUBapp_TEMPLATE_base").is_dir()),
+    None,
+)
 
 
 def _stub(root: Path, rels: list[str]) -> None:
@@ -188,7 +197,10 @@ def test_sweep_exclut_ports_declarations_env_apps(tmp_path):
     (apps / "app-b" / ".env").write_text(
         "FRONTEND_PORT=46970\nFRONTEND_HTTPS_PORT=\n")
     pris = INITIALISE.declared_app_ports(apps)
-    assert pris == {46910, 46960, 46961, 46970}
+    # app-b déclare FRONTEND_PORT sans HTTPS (vide) : P ET P+1 sont réservés
+    # (le compose bindera frontend+1) — un voisin « frontend seul » protège
+    # quand même sa paire.
+    assert pris == {46910, 46960, 46961, 46970, 46971}
     # Le pair front+HTTPS déclaré de app-a (46960/46961) est skipper :
     # premier front retenu = 46962 (46962 et 46963 libres, non déclarés).
     assert INITIALISE.find_free_port(46960, 46975, block=2, taken=pris) == 46962
@@ -203,6 +215,50 @@ def test_plages_ports_dans_le_pool_hub():
     api = INITIALISE.find_free_port(*INITIALISE.API_PORT_RANGE, taken=set())
     front = INITIALISE.find_free_port(*INITIALISE.FRONT_PORT_RANGE, block=2, taken=set())
     assert 9000 <= api <= 9499 and 4200 <= front <= 4698
+
+
+def test_sweep_frontend_toujours_pair_et_dans_le_pool():
+    """Le Hub n'accepte qu'un port frontend PAIR (allocation par pas de 2 depuis
+    4200, frontend+1 = HTTPS ≤ 4699 — port_allocator.py : souhait impair ⇒
+    PortAllocationConflict = 409). Le sweep doit donc avancer au pas de 2 :
+    port par port, avec 4400 seul bindé localement il renvoyait 4401 (impair)
+    → 409 au make sync-env (revue round 3)."""
+    end = INITIALISE.FRONT_PORT_RANGE[1]
+    taken = set(range(INITIALISE.FRONT_PORT_RANGE[0], 4400))
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as blocker:
+        blocker.bind(("127.0.0.1", 4400))
+        blocker.listen(1)
+        choisi = INITIALISE.find_free_port(*INITIALISE.FRONT_PORT_RANGE, block=2,
+                                           taken=taken)
+    assert choisi is not None
+    assert choisi % 2 == 0, f"port frontend impair ({choisi}) : refusé par le Hub (409)"
+    assert choisi <= end - 1, "frontend+1 (HTTPS) doit rester ≤ la borne du pool"
+    assert choisi not in (4400, 4401)
+    # Borne basse impaire (appel direct) : le premier candidat est rendu pair.
+    # Plage 476xx : déjà réservée aux tests de sweep (4201 est bindé sur un
+    # parc réel — l'appel find_free_port(4201, …) n'y distinguerait rien).
+    depuis_impair = INITIALISE.find_free_port(47601, 47610, block=2)
+    assert depuis_impair is not None and depuis_impair % 2 == 0, depuis_impair
+
+
+def test_declared_app_ports_lit_aussi_env_example(tmp_path):
+    """Les ports déclarés sont lus dans APPS/*/.env ET APPS/*/.env.example :
+    une app v2 fraîche ne porte que .env.example (le .env naît au make
+    sync-env) — deux apps générées d'affilée recevaient les mêmes ports → 409
+    pour la seconde. Un FRONTEND_PORT déclaré sans HTTPS réserve aussi P+1
+    (le compose bindera frontend+1) ; une app lit ses deux fichiers si
+    présents, l'union est dédupliquée."""
+    apps = tmp_path / "APPS"
+    (apps / "a").mkdir(parents=True)
+    (apps / "a" / ".env").write_text("API_PORT=9001\n")
+    (apps / "b").mkdir()
+    (apps / "b" / ".env.example").write_text("API_PORT=9002\nFRONTEND_PORT=4202\n")
+    (apps / "c").mkdir()
+    (apps / "c" / ".env").write_text("API_PORT=9003\nFRONTEND_PORT=4204\n")
+    (apps / "c" / ".env.example").write_text(
+        "API_PORT=9003\nFRONTEND_PORT=4204\nFRONTEND_HTTPS_PORT=4205\n")
+    pris = INITIALISE.declared_app_ports(apps)
+    assert pris == {9001, 9002, 4202, 4203, 9003, 4204, 4205}
 
 
 # ==================================================================
@@ -431,8 +487,9 @@ def test_aucun_test_orphelin_import_initialise(tmp_path, backend):
     (ACTIONS/PYTHON/tests/test_init_*.py) étaient recopiés et commités en
     0.1.0 : tout `pytest` lancé à la racine de l'app s'interrompait à la
     collecte (ModuleNotFoundError: INITIALISE)."""
-    if not VRAI_TEMPLATE.is_dir():
-        pytest.skip(f"vrai template absent : {VRAI_TEMPLATE}")
+    if VRAI_TEMPLATE is None:
+        pytest.skip(f"vrai template absent (aucun HUBapp_TEMPLATE_base sibling "
+                    f"de HUBsocle ou de ses parents) : {SOCLE_ROOT}")
     target = tmp_path / f"gen_{backend or 'python'}"
     r, _ = generate(tmp_path, VRAI_TEMPLATE, backend=backend,
                     target_override=target)
