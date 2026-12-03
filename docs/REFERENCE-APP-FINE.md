@@ -295,6 +295,7 @@ from hub_socle.database import Base, get_db
 | **flush() sans commit dans les handlers fork** | écritures invisibles (teardown socle après la réponse + override de test sans commit) | auditer et corriger `flush()` → `commit()` (§3) |
 | **Slugs de services M2M renommés** (suffixe `-v3`/env : `mon-app` → `mon-app-v3`) | lookup exact muet → appels M2M silencieusement inopérants | résoudre via `hub_client.resolve_service_slug()` avant chaque appel (config de base sans suffixe) + **sonde M2M réelle dans le conteneur** avant clôture |
 | **Mocks de tests métier fork** (`patch("services.x.hub_client")` locaux) | `resolve_service_slug` absent du mock → `TypeError: object MagicMock can't be used in 'await'` en masse | chaque mock local : `resolve_service_slug = AsyncMock(return_value=None)` ; slugs assertés via les **constantes du module**, jamais en littéral |
+| **Ports v2 hors pool d'allocation du Hub** (API 9000-9499, frontend 4200-4699 par pas de 2 — `HUB_base/hub/app/config.py`) | `make sync-env` → HTTP 409 « conflit d'allocation : ports pris ou divergents », aucune écriture du `.env` — l'app ne démarre pas (template ≥ 2.40.4 réconcilie les ports du `.env` auprès du Hub) | les plages de détection du v2 vivent dans le pool (`API_PORT_RANGE` / `FRONT_PORT_RANGE`) ; un `--api-port`/`--frontend-port` explicite doit y rester aussi (labo 03/12/2026) |
 
 ## 9. Variante Rust (`--backend rust`)
 
@@ -302,7 +303,7 @@ Depuis INITIALISE v2, le générateur produit **deux backends** — `python`
 (défaut, socle FastAPI) et `rust` (crate axum consommant la crate
 `hub-client`, miroir `HUBsocle/rust/app-skeleton`). Génération — point
 d'entrée recommandé, depuis la racine POULIDOR (git init + commit 0.1.0,
-ports détectés libres) :
+ports détectés libres dans le pool d'allocation du Hub) :
 
 ```bash
 bash scripts/create_app.sh mon-outil --backend rust [--name "Mon Outil"]

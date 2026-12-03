@@ -106,8 +106,13 @@ EXEC_FILES = [
     "scripts/git-hooks/pre-commit",
 ]
 
-API_PORT_RANGE = (46900, 46949)
-FRONT_PORT_RANGE = (46950, 46999)
+# Plages de détection = POOL D'ALLOCATION DU HUB (HUB_base/hub/app/config.py :
+# app_port_api_start/end, app_port_frontend_start/end ; frontend par pas de 2 =
+# port + HTTPS). Hors pool ⇒ `make sync-env` répond 409 « conflit d'allocation »
+# et n'écrit pas le .env — l'app ne démarre pas (template ≥ 2.40.4 réconcilie les
+# ports du .env auprès du Hub ; labo 03/12/2026).
+API_PORT_RANGE = (9000, 9499)
+FRONT_PORT_RANGE = (4200, 4699)
 SUBNET_SWEEP = range(1, 100)          # 10.50.1.0/24 .. 10.50.99.0/24
 SUBNET_FALLBACK = "10.50.40.0/24"
 SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")

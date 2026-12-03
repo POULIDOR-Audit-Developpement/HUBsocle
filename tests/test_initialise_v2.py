@@ -180,6 +180,17 @@ def test_sweep_exclut_ports_declarations_env_apps(tmp_path):
     assert INITIALISE.find_free_port(46960, 46975, block=2, taken=pris) == 46962
 
 
+def test_plages_ports_dans_le_pool_hub():
+    """Les plages de détection du v2 doivent être dans le pool d'allocation du Hub
+    (config.py : API 9000-9499, frontend 4200-4699 par pas de 2) — sinon make sync-env
+    reçoit 409 (ports hors pool) et l'app ne peut pas démarrer (labo 03/12/2026)."""
+    assert INITIALISE.API_PORT_RANGE == (9000, 9499)
+    assert INITIALISE.FRONT_PORT_RANGE == (4200, 4699)
+    api = INITIALISE.find_free_port(*INITIALISE.API_PORT_RANGE, taken=set())
+    front = INITIALISE.find_free_port(*INITIALISE.FRONT_PORT_RANGE, block=2, taken=set())
+    assert 9000 <= api <= 9499 and 4200 <= front <= 4698
+
+
 # ==================================================================
 # --github <org> : création du repo distant + push (gh CLI)
 # ==================================================================
