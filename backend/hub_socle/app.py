@@ -95,8 +95,14 @@ async def hub_reconnection_loop():
     l'approbation admin jusqu'au premier 200. Le cooldown M2M posé par le
     client borne les appels réseau réels. Parité M2M::wait_until_ready de la
     crate Rust hub-client.
+
+    Au premier mint 200 qui suit un refus, l'état déclaré (depends.yaml +
+    is_shared) est repoussé UNE fois (HubClient.sync_declared_state) : il n'a
+    pas pu partir au register, la poussée M2M étant alors refusée. Sans
+    cela, rien n'est déclaré au Hub avant un redémarrage de l'app.
     """
     attempt = 0  # échecs consécutifs depuis le dernier enregistrement réussi
+    m2m_refused = False  # True quand un mint a été refusé depuis le dernier mint 200
     while True:
         try:
             await asyncio.sleep(
@@ -109,6 +115,13 @@ async def hub_reconnection_loop():
             if hub_client.is_registered:
                 token = await hub_client.get_m2m_token()
                 m2m_ok = token is not None
+                if m2m_ok and m2m_refused:
+                    # Transition refus → 200 (ex. approbation admin) : l'état
+                    # déclaré n'a pas pu partir au register, on le repousse.
+                    await hub_client.sync_declared_state()
+                    m2m_refused = False
+                elif not m2m_ok:
+                    m2m_refused = True
             if not hub_auth._jwks_available or not hub_auth._hub_reachable:
                 await hub_auth.initialize()
             if hub_client.is_registered and hub_auth._jwks_available \

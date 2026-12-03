@@ -460,7 +460,8 @@ class HubClient:
         call_hub_endpoint renvoie None sans lever quand le mint M2M est
         refusé (app pending sur Hub strict) ou sur erreur réseau : le succès
         n'est loggé que sur une réponse effective (même motif que
-        _push_shared_state_to_hub).
+        _push_shared_state_to_hub). La poussée est alors rejouée par
+        sync_declared_state() au premier mint 200.
         """
         deps = self._load_depends_yaml()
         if deps:
@@ -509,6 +510,19 @@ class HubClient:
         """
         await self._push_deps_to_hub()
         await self._push_shared_state_to_hub()
+
+    async def sync_declared_state(self) -> None:
+        """Rejoue la poussée de l'état déclaré (depends.yaml + is_shared).
+
+        register() pousse cet état juste après l'enregistrement
+        (_sync_state_to_hub). Sur un Hub strict, une app nouvelle s'y enregistre
+        en `pending` : le mint M2M est refusé (403 SA désactivé) et les deux
+        poussées échouent silencieusement — rien n'est déclaré au Hub tant que
+        l'app n'a pas redémarré. Appelée par hub_reconnection_loop à la
+        transition refus → premier mint 200 (une seule fois). Best-effort :
+        un échec ne lève pas (même contrat que _sync_state_to_hub).
+        """
+        await self._sync_state_to_hub()
 
     async def register(self) -> bool:
         """

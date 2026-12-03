@@ -172,6 +172,53 @@ async def test_reconnection_loop_probes_m2m_even_when_not_shared(monkeypatch):
     assert delays == [15, 15, 15, 15], "app enregistrée : compteur d'échecs au palier minimal"
 
 
+def _patch_hub_ready_auth(monkeypatch, *, register_results):
+    """Comme _patch_hub, mais hub_auth joignable (jwks + reachable) : la boucle
+    ne casse alors plus que sur m2m_ok."""
+    fake_hub = _patch_hub(monkeypatch, register_results=register_results)
+    fake_auth = app_module.hub_auth
+    fake_auth._jwks_available = True
+    fake_auth._hub_reachable = True
+    return fake_hub
+
+
+@pytest.mark.asyncio
+async def test_reconnection_loop_pushes_declared_state_once_after_refusal(monkeypatch):
+    """App pending : l'état déclaré (depends.yaml + is_shared) n'a pas pu partir
+    au register (mint 403). Au premier mint 200, la boucle le repousse UNE fois
+    puis se termine."""
+    hub = _patch_hub_ready_auth(monkeypatch, register_results=[True])
+    hub.get_m2m_token = AsyncMock(side_effect=[None, "tok"])
+    hub.sync_declared_state = AsyncMock()
+    delays: list = []
+    monkeypatch.setattr(app_module.asyncio, "sleep", _fake_sleep_recorder(delays, stop_after=5))
+    await hub_reconnection_loop()
+    assert hub.get_m2m_token.await_count == 2
+    assert hub.sync_declared_state.await_count == 1, "l'état déclaré doit être repoussé au premier mint 200"
+    assert delays == [15, 15]
+
+@pytest.mark.asyncio
+async def test_reconnection_loop_no_state_push_when_m2m_never_refused(monkeypatch):
+    """jwks indisponible au boot mais mint 200 d'emblée : l'état a été poussé au
+    register, la boucle ne le repousse pas."""
+    hub = _patch_hub(monkeypatch, register_results=[True])
+    hub.get_m2m_token = AsyncMock(return_value="tok")
+    hub.sync_declared_state = AsyncMock()
+    fake_auth = app_module.hub_auth                       # jwks / reachable False
+    delays: list = []
+    async def _sleep_then_jwks_ok(delay, *args, **kwargs):
+        delays.append(delay)
+        if len(delays) >= 2:
+            fake_auth._jwks_available = True
+            fake_auth._hub_reachable = True
+        if len(delays) >= 5:
+            raise asyncio.CancelledError()
+    monkeypatch.setattr(app_module.asyncio, "sleep", _sleep_then_jwks_ok)
+    await hub_reconnection_loop()
+    assert hub.sync_declared_state.await_count == 0
+    assert delays == [15, 15]
+
+
 # ============================================================
 # S1b — log 401 unique dans _do_register (hub_socle.hub_client)
 # ============================================================
