@@ -399,11 +399,14 @@ def test_rust_tokens_substituted(tmp_path, template_root):
             content = path.read_text(encoding="utf-8", errors="replace")
             if "__NAME__" in content or "__slug__" in content:
                 leftovers.append(str(path.relative_to(target)))
-    for path in [target / "Dockerfile.backend", target / "docker-compose.yml",
-                 target / ".env.example", target / "CHANGELOG.md"]:
+    for path in [target / "hub-app.yaml", target / "Dockerfile.backend",
+                 target / "docker-compose.yml", target / ".env.example",
+                 target / "CHANGELOG.md"]:
         content = path.read_text(encoding="utf-8")
-        assert "__NAME__" not in content, path
-        assert "__slug__" not in content, path
+        # Tokens d'identité + tokens du manifeste Hub (__MANIFEST_*__,
+        # __REPOSITORY_LINE__) : aucun résidu dans les fichiers racine.
+        for token in ("__NAME__", "__slug__", "__MANIFEST", "__REPOSITORY__"):
+            assert token not in content, f"{path} : token non substitué {token}"
     assert leftovers == [], f"tokens non substitués : {leftovers}"
     assert 'mon-rust' in (target / "Dockerfile.backend").read_text()
     # Self-reference du squelette : la crate générée ne doit PLUS référencer

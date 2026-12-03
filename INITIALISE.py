@@ -39,6 +39,7 @@ comportement historique inchangé.
 """
 import argparse
 import datetime as _dt
+import json
 import os
 import re
 import shutil
@@ -107,7 +108,9 @@ ITEMS_MAX_NAME_LENGTH_DEFAULT = 120
 # render() (jamais f-strings : les templates contiennent des braces
 # JS/CSS/Python) — tokens disponibles : __NAME__ __slug__ __DESCRIPTION__
 # __API_PORT__ __FRONTEND_PORT__ __FRONTEND_HTTPS_PORT__ __SUBNET__
-# __SOCLE_VERSION__ __SOCLE_RELPATH__ __ITEMS_MAX_NAME_LENGTH__ __DATE__.
+# __SOCLE_VERSION__ __SOCLE_RELPATH__ __ITEMS_MAX_NAME_LENGTH__ __DATE__
+# + manifeste Hub : __MANIFEST_NAME__ __MANIFEST_DESCRIPTION__
+# __REPOSITORY_LINE__ (scalaires déjà quotés, jamais de render brut).
 # ==================================================================
 
 BACKEND_MAIN = '''"""__NAME__ — app fine sur socle hub-socle."""
@@ -1777,6 +1780,66 @@ curl http://localhost:__API_PORT__/api/health
 Référence du pattern : `HUBsocle/docs/REFERENCE-APP-FINE.md`.
 '''
 
+# Certificat Hub (schéma hub.poulidor/v1 — HUB_base/hub/app/hub_app_manifest.py) :
+# sans lui l'app est invisible du catalogue « Apps GitHub » du Hub et refusée à
+# l'ajout par l'UI (422). Contrat : metadata.name 1-100, slug ^[a-z0-9-]+$,
+# description ≤ 300, spec.type ∈ business|infra|tool. Parité avec le manifeste
+# du INITIALISE du template (update_hub_app_manifest). Les scalaires name /
+# description arrivent déjà quotés (json.dumps → double quotes YAML) : un nom
+# contenant `:` / `#` / guillemets ne peut pas casser le YAML.
+HUB_APP_MANIFEST = '''# ─────────────────────────────────────────────────────────────
+# Certificat Hub — déclare ce projet comme application Hub.
+#
+# Requis pour apparaître dans le catalogue « Apps GitHub » du Hub et pouvoir
+# y être déployé (schéma hub.poulidor/v1). Généré par INITIALISE v2 ;
+# le champ repository (optionnel) est cross-checké par le Hub avec l'URL du
+# dépôt — le renseigner après création du dépôt GitHub s'il est commenté.
+# ─────────────────────────────────────────────────────────────
+apiVersion: hub.poulidor/v1
+kind: HubApp
+metadata:
+  name: __MANIFEST_NAME__
+  slug: __slug__
+  description: __MANIFEST_DESCRIPTION__
+  __REPOSITORY_LINE__
+spec:
+  type: business
+  healthCheck: /api/health
+'''
+
+# Dépendances inter-apps — copie FIDÈLE de HUBapp_TEMPLATE_base/depends.yaml
+# (en-tête documenté + `depends_on: []`). Constante inline plutôt que copie du
+# template : le fichier existe TOUJOURS (un `COPY depends.yaml` Docker dont la
+# source manque fait échouer le build). Le socle le cherche dans backend/ puis
+# à la racine /app ; la crate hub-client le lit au CWD (/app).
+DEPENDS_YAML = '''# ============================================================
+# Dépendances inter-apps de cette application
+# ============================================================
+# Déclaré au Hub à chaque register par le socle
+# (hub_client._push_deps_to_hub, best-effort) — alimente le
+# dashboard dépendances du Hub (table app_dependencies).
+#
+# ⚠️ Voyage avec git ET doit être dans l'image : le Dockerfile.backend
+# fait `COPY depends.yaml /app/depends.yaml` (le socle le cherche dans
+# backend/ puis à la racine /app).
+#
+# ⚠️ Slugs : TOUJOURS le slug RÉEL au registre du Hub (vérifier par
+# discovery dans le conteneur : hub_client.discover_services()).
+# La résolution par préfixe du socle (resolve_service_slug) ne retient
+# que les candidats « {base}- » tiret inclus — ex. « exemple-app » ne
+# peut jamais résoudre vers « exemple-apps ». Règle : le slug de base
+# déclaré ici = le slug exact partagé ; resolve_service_slug ne sert
+# qu'aux suffixes d'environnement (-ws en atelier).
+#
+# Format :
+# depends_on:
+#   - slug: mon-app               # slug exact partagé par l'app cible
+#     note: "Ce que l'app en fait (endpoint(s) appelé(s), usage)"
+#
+# Cette app démo n'appelle aucun autre service :
+depends_on: []
+'''
+
 GIT_COMMIT_MSG = "feat: __slug__ 0.1.0 — app fine sur socle __SOCLE_VERSION__ (INITIALISE v2)"
 
 MONTHS_FR = ["janvier", "février", "mars", "avril", "mai", "juin", "juillet",
@@ -1933,6 +1996,8 @@ def build_files(tokens: dict[str, str], backend: str = "python",
             "README.md": readme_rust(tokens),
             ".env.example": env_example_rust(tokens),
             "docker-compose.yml": compose_rust(tokens),
+            "hub-app.yaml": render(HUB_APP_MANIFEST, tokens),
+            "depends.yaml": DEPENDS_YAML,
             "Dockerfile.backend": render(DOCKERFILE_BACKEND_RUST, tokens),
             "Dockerfile.frontend": render(DOCKERFILE_FRONTEND, tokens),
             "frontend/package.json": render(FRONTEND_PACKAGE_JSON, tokens),
@@ -1952,6 +2017,8 @@ def build_files(tokens: dict[str, str], backend: str = "python",
         "README.md": render(README, tokens),
         ".env.example": render(ENV_EXAMPLE, tokens),
         "docker-compose.yml": render(DOCKER_COMPOSE, tokens),
+        "hub-app.yaml": render(HUB_APP_MANIFEST, tokens),
+        "depends.yaml": DEPENDS_YAML,
         "Dockerfile.backend": render(DOCKERFILE_BACKEND, tokens),
         "Dockerfile.frontend": render(DOCKERFILE_FRONTEND, tokens),
         "backend/main.py": render(BACKEND_MAIN, tokens),
@@ -2097,6 +2164,14 @@ def main(argv=None) -> None:
     if not SLUG_RE.match(args.slug):
         fail(f"slug invalide : '{args.slug}' (attendu : minuscules/chiffres/tirets, ex: mon-app)", 2)
 
+    # Bornes du contrat hub-app.yaml (HubAppMetadata : name ≤ 100,
+    # description ≤ 300) : refus explicite AVANT tout effet de bord — jamais
+    # un manifeste que le Hub rejetterait (422) après génération.
+    if len(args.name) > 100:
+        fail("--name : 100 caractères max (contrat hub-app.yaml)", 2)
+    if len(args.description or "") > 300:
+        fail("--description : 300 caractères max (contrat hub-app.yaml)", 2)
+
     socle_version = (SOCLE_ROOT / "VERSION").read_text(encoding="utf-8").strip()
 
     # --- cible ---
@@ -2150,6 +2225,21 @@ def main(argv=None) -> None:
         "__SOCLE_RELPATH__": yaml_scalar(socle_relpath),
         "__ITEMS_MAX_NAME_LENGTH__": str(ITEMS_MAX_NAME_LENGTH_DEFAULT),
         "__DATE__": fr_date(_dt.date.today()),
+        # Manifeste Hub : name/description en double quotes YAML
+        # systématiques (json.dumps = sous-ensemble YAML pour les chaînes) —
+        # `:` / `#` / guillemets ne peuvent pas casser le fichier. repository
+        # (optionnel, cross-checké par le Hub avec l'URL du dépôt) : renseigné
+        # seulement avec --github ORG, sinon commenté + marche à suivre.
+        # NB : slug en clair (jamais le jeton __slug__ dans une VALEUR —
+        # render() passe __slug__ avant __REPOSITORY_LINE__ : résidu).
+        "__MANIFEST_NAME__": json.dumps(args.name, ensure_ascii=False),
+        "__MANIFEST_DESCRIPTION__": json.dumps(args.description or args.name,
+                                               ensure_ascii=False),
+        "__REPOSITORY_LINE__": (
+            f"repository: https://github.com/{args.github}/{args.slug}.git"
+            if args.github
+            else f"# repository: https://github.com/ORGANISATION/{args.slug}.git"
+        ),
     }
     if args.backend == "rust":
         tokens["__HUB_CLIENT_VERSION__"] = embedded_hub_client_version()

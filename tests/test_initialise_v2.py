@@ -9,6 +9,7 @@ import sys
 from pathlib import Path
 
 import pytest
+import yaml
 
 SOCLE_ROOT = Path(__file__).resolve().parents[1]
 
@@ -45,15 +46,18 @@ def template_root(tmp_path):
 
 
 def generate(tmp_path, template_root, slug="testgen", symlink=False,
+             backend=None, name="Test Gen", description="desc",
              target_override=None, **extra):
     target = tmp_path / "APPS" / slug
     cmd = [sys.executable, str(SOCLE_ROOT / "INITIALISE.py"),
-           "--name", "Test Gen", "--slug", slug, "--description", "desc",
+           "--name", name, "--slug", slug, "--description", description,
            "--target", str(target_override or target), "--template-root", str(template_root),
            "--api-port", "46990", "--frontend-port", "46991",
-           "--subnet", "10.50.90.0/24"] + \
-          [f"--{k}" if v is True else f"--{k}={v}"
-           for k, v in extra.items() if v is not False]
+           "--subnet", "10.50.90.0/24"]
+    if backend:
+        cmd += ["--backend", backend]
+    cmd += [f"--{k}" if v is True else f"--{k}={v}"
+             for k, v in extra.items() if v is not False]
     if not symlink:
         cmd.append("--no-symlink")
     r = subprocess.run(cmd, capture_output=True, text=True, cwd=tmp_path)
@@ -241,3 +245,95 @@ def test_adopt_cible_inexistante_refuse(tmp_path, template_root):
     r, target = generate(tmp_path, template_root, slug="adopted-y", adopt=True,
                          target_override=str(tmp_path / "APPS" / "inexistante"))
     assert r.returncode != 0
+
+
+# ==================================================================
+# Manifestes Hub — hub-app.yaml (schéma hub.poulidor/v1) + depends.yaml
+# générés à la racine pour les DEUX backends
+# ==================================================================
+
+def _uncommented(text: str) -> list[str]:
+    return [line for line in text.splitlines()
+            if line.strip() and not line.strip().startswith("#")]
+
+
+@pytest.mark.parametrize("backend", [None, "rust"])
+def test_manifests_generes_et_conformes_contrat_hub(tmp_path, template_root, backend):
+    """Toute app v2 (python OU rust) naît avec un `hub-app.yaml` conforme au
+    schéma Hub (catalogue « Apps GitHub » / ajout par l'UI — sinon 422) et un
+    `depends.yaml` documenté à la racine (aucune dépendance par défaut)."""
+    tag = backend or "python"
+    target = tmp_path / f"gen_{tag}"
+    r, _ = generate(tmp_path, template_root, backend=backend,
+                    target_override=target)
+    assert r.returncode == 0, r.stderr
+
+    manifest_text = (target / "hub-app.yaml").read_text(encoding="utf-8")
+    manifest = yaml.safe_load(manifest_text)
+    assert manifest["apiVersion"] == "hub.poulidor/v1"
+    assert manifest["kind"] == "HubApp"
+    assert manifest["metadata"]["name"] == "Test Gen"
+    assert manifest["metadata"]["slug"] == "testgen"
+    assert manifest["metadata"]["description"] == "desc"
+    assert manifest["spec"]["type"] == "business"
+    assert manifest["spec"]["healthCheck"].startswith("/")
+    # Sans --github : repository (optionnel, cross-checké par le Hub avec
+    # l'URL du dépôt) reste commenté — jamais une URL inventée.
+    assert "repository" not in manifest["metadata"]
+    assert not [line for line in _uncommented(manifest_text)
+                if line.strip().startswith("repository:")], manifest_text
+
+    depends_text = (target / "depends.yaml").read_text(encoding="utf-8")
+    assert "Dépendances inter-apps de cette application" in depends_text
+    assert yaml.safe_load(depends_text) == {"depends_on": []}
+
+
+def test_github_flag_renseigne_repository(tmp_path, template_root, monkeypatch):
+    """--github ORG : le repo distant <org>/<slug> est créé —
+    metadata.repository est alors renseigné ET décommenté."""
+    import os
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "gh").write_text('#!/bin/sh\nexit 0\n')
+    (bin_dir / "gh").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ['PATH']}")
+
+    org = "POULIDOR-Audit-Developpement"
+    r, target = generate(tmp_path, template_root, slug="gh-manifest", github=org)
+    assert r.returncode == 0, r.stderr
+    manifest_text = (target / "hub-app.yaml").read_text(encoding="utf-8")
+    expected = f"repository: https://github.com/{org}/gh-manifest.git"
+    uncommented = [line.strip() for line in _uncommented(manifest_text)]
+    assert expected in uncommented, manifest_text
+    assert yaml.safe_load(manifest_text)["metadata"]["repository"] == \
+        f"https://github.com/{org}/gh-manifest.git"
+
+
+def test_nom_avec_caracteres_yaml_reste_valide(tmp_path, template_root):
+    """`:` / `#` / guillemets dans le nom ou la description (Review Focus 5) :
+    quoting systématique — le manifeste reste du YAML valide et rend
+    EXACTEMENT les chaînes (jamais un YAML cassé ni une valeur tronquée)."""
+    name = 'A: "B" #1'
+    description = "x: y"
+    r, target = generate(tmp_path, template_root, name=name, description=description)
+    assert r.returncode == 0, r.stderr
+    manifest = yaml.safe_load((target / "hub-app.yaml").read_text(encoding="utf-8"))
+    assert manifest["metadata"]["name"] == name
+    assert manifest["metadata"]["description"] == description
+
+
+def test_name_trop_long_refuse(tmp_path, template_root):
+    """Contrat Hub (HubAppMetadata.name max_length=100) : refus explicite,
+    jamais un hub-app.yaml que le Hub rejetterait."""
+    r, _ = generate(tmp_path, template_root, name="N" * 101)
+    assert r.returncode != 0
+    assert "100 caractères max" in r.stderr
+    assert not (tmp_path / "APPS" / "testgen").exists()
+
+
+def test_description_trop_longue_refuse(tmp_path, template_root):
+    """Contrat Hub (HubAppMetadata.description max_length=300)."""
+    r, _ = generate(tmp_path, template_root, description="D" * 301)
+    assert r.returncode != 0
+    assert "300 caractères max" in r.stderr
+    assert not (tmp_path / "APPS" / "testgen").exists()
