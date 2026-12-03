@@ -131,10 +131,12 @@ _REGISTER_IDEMPOTENT_HEADER = "X-Hub-Register-Idempotent"
 # RESYNC_COOLDOWN_SECONDS de la crate Rust.
 _RESYNC_COOLDOWN_SECONDS = 30
 
-# Cooldown M2M après 403 persistants (incident 09-10/11/2026) : après une
-# série complète de resync en échec, on cesse TOUT appel réseau pendant un
-# délai exponentiel entre cycles applicatifs (sinon chaque cycle refait
-# register×3 + mint×4 → martèlement du hub). Levé au premier mint 200.
+# Cooldown M2M sur 403 « Service account désactivé » (incidents 09-10/11/2026
+# et 03/12/2026) : dès le premier refus, on cesse TOUT appel réseau (ni mint
+# ni register) pendant un délai exponentiel entre cycles applicatifs — le
+# secret est valide mais inactif côté Hub (app pending / SA suspendu), le
+# réinscrire ne ferait qu'obtenir 401 « Token M2M requis » et perdre le
+# secret. Levé au premier mint 200.
 _M2M_403_COOLDOWN_BASE_S = 60
 _M2M_403_COOLDOWN_MAX_S = 1800
 
@@ -232,10 +234,12 @@ class HubClient:
         # Cache des services découverts
         self._discovered_services: Dict[str, DiscoveredService] = {}
         self._discovered_services_fetched_at: Optional[datetime] = None
-        # Ré-entrance : register() est appelé en cascade via
-        # get_m2m_token (403 → réenregistrement) pendant que le chemin
-        # sync post-register tient déjà le lock fichier. Sans ce flag,
-        # le register interne attend un flock posé par lui-même → deadlock.
+        # Ré-entrance : register() est appelé en cascade via get_m2m_token
+        # (401 → resync → register ; 409/404 → réenregistrement) pendant
+        # que le chemin sync post-register tient déjà le lock fichier. Sans
+        # ce flag, le register interne attend un flock posé par lui-même →
+        # deadlock. Le 403 « SA désactivé » ne réinscrit PLUS (credentials
+        # conservées + cooldown, voir get_m2m_token).
         self._register_in_progress = False
         # Dernier register répondu « inchangé » (secret_rotated: false —
         # secret conservé) : register() saute alors la poussée d'état
@@ -243,11 +247,16 @@ class HubClient:
         # sync automatique n'existe sur ce chemin. Reset à chaque
         # _do_register (parité register idempotent de la crate Rust).
         self._last_register_unchanged = False
-        # Cooldown M2M après 403 persistants (voir _M2M_403_COOLDOWN_*) :
+        # Cooldown M2M après 403 « SA désactivé » (voir _M2M_403_COOLDOWN_*) :
         # None = pas de cooldown ; sinon datetime UTC jusqu'auquel on ne
         # tente NI mint NI register (renvoie None sans appel réseau).
         self._m2m_cooldown_until: Optional[datetime] = None
         self._m2m_403_strikes: int = 0
+        # Canal M2M indisponible : posé quand un mint est refusé (403 SA
+        # désactivé / 401 secret invalide), levé au mint 200. Lu par la
+        # santé (hub_connected) — app.state.is_registered, figé au boot,
+        # ne suffit pas (faux vert sur Hub strict, app pending).
+        self._m2m_unavailable: bool = False
 
     def _load_depends_yaml(self) -> list:
         """Lit depends.yaml (backend/ puis racine) s'il existe. Retourne [] sinon.
@@ -321,6 +330,13 @@ class HubClient:
     def is_registered(self) -> bool:
         """Vérifie si l'app est enregistrée auprès du Hub."""
         return self._credentials is not None
+
+    @property
+    def is_m2m_unavailable(self) -> bool:
+        """True si le dernier mint M2M a été refusé (403 SA désactivé / 401
+        secret invalide) — levé au mint 200. Consommé par la santé
+        (`hub_connected`) pour ne pas reporter un faux vert."""
+        return self._m2m_unavailable
     
     @property
     def credentials(self) -> Optional[HubCredentials]:
@@ -492,12 +508,12 @@ class HubClient:
         l'état déclaré de l'app : le graphe de dépendances (depends.yaml)
         et le flag is_shared courant.
 
-        Ré-entrance : un appel imbriqué (get_m2m_token → 403 → register)
-        pendant un register en cours saute le lock fichier — le waiter
-        bloquerait sinon sur un flock posé par lui-même (deadlock).
+        Ré-entrance : un appel imbriqué (get_m2m_token → 401 → resync →
+        register) pendant un register en cours saute le lock fichier — le
+        waiter bloquerait sinon sur un flock posé par lui-même (deadlock).
         """
-        # Appel ré-entrant (cascade 403 → réenregistrement) : pas de lock,
-        # pas de sync d'état (le register externe la fera).
+        # Appel ré-entrant (cascade 401/409/404 → réenregistrement) : pas de
+        # lock, pas de sync d'état (le register externe la fera).
         if self._register_in_progress:
             if self._load_credentials_from_file():
                 return True
@@ -1090,9 +1106,11 @@ class HubClient:
             if response.status_code == 200:
                 data = response.json()
                 self._credentials.access_token = data["access_token"]
-                # Mint réussi → rétablissement : cooldown et strikes remis à zéro
+                # Mint réussi → rétablissement : cooldown, strikes et flag
+                # d'indisponibilité M2M remis à zéro
                 self._m2m_cooldown_until = None
                 self._m2m_403_strikes = 0
+                self._m2m_unavailable = False
                 
                 # Parser l'expiration si fournie
                 if "expires_at" in data:
@@ -1125,36 +1143,34 @@ class HubClient:
                         logger.error(f"❌ Resync échoué")
                 else:
                     logger.error(f"❌ Max tentatives atteint ({MAX_RESYNC_ATTEMPTS}), abandon")
+                self._m2m_unavailable = True
                 return None
             
             elif response.status_code == 403:
-                # Service account désactivé → réenregistrement complet
-                if _retry_count < MAX_RESYNC_ATTEMPTS:
-                    logger.warning(f"⚠️ Erreur 403 - SA désactivé (tentative {_retry_count + 1}/{MAX_RESYNC_ATTEMPTS}), réenregistrement...")
-                    # Invalider les credentials actuelles pour forcer un nouvel enregistrement
-                    self._clear_cached_credentials()
-                    if await self.register():
-                        backoff = 2 ** _retry_count
-                        logger.info(f"🔄 Retry après réenregistrement (backoff {backoff}s)...")
-                        await asyncio.sleep(backoff)
-                        return await self.get_m2m_token(_retry_count=_retry_count + 1)
-                    else:
-                        logger.error(f"❌ Réenregistrement échoué")
-                else:
-                    # Série complète en échec → cooldown LONG entre cycles
-                    # applicatifs (incident 09-10/11/2026 : sans état entre
-                    # les invocations, chaque cycle refaisait register×3 +
-                    # mint×4 → 2019 réinscriptions / 2h35 côté hub).
-                    self._m2m_403_strikes += 1
-                    cooldown_s = min(
-                        _M2M_403_COOLDOWN_MAX_S,
-                        _M2M_403_COOLDOWN_BASE_S * (2 ** (self._m2m_403_strikes - 1)),
-                    )
-                    self._m2m_cooldown_until = datetime.now(timezone.utc) + timedelta(seconds=cooldown_s)
-                    logger.error(
-                        f"❌ Max tentatives atteint ({MAX_RESYNC_ATTEMPTS}), abandon — "
-                        f"cooldown M2M {cooldown_s}s (strike #{self._m2m_403_strikes}) : "
-                        f"l'app approuvée entre-temps rétablira au premier mint 200")
+                # 403 « Service account désactivé » : app pending (Hub
+                # strict) ou SA suspendu. Le secret est VALIDE mais inactif
+                # côté Hub — il ne tourne pas à l'approbation. On NE purge
+                # PAS les credentials et on NE réinscrit PAS : sur un Hub
+                # strict la réinscription répond 401 « Token M2M requis pour
+                # réinscrire cette application » (jeton absent après purge)
+                # → boucle infinie, et le secret est perdu définitivement
+                # (deadlock post-approbation, labo 03/12/2026). On pose le
+                # cooldown exponentiel dès le 1er refus (plus de série
+                # register×3 + mint×4 par cycle — incident 09-10/11/2026 :
+                # 2019 réinscriptions / 2h35 côté hub) ; l'app approuvée
+                # entre-temps se rétablit au premier mint 200.
+                self._m2m_403_strikes += 1
+                cooldown_s = min(
+                    _M2M_403_COOLDOWN_MAX_S,
+                    _M2M_403_COOLDOWN_BASE_S * (2 ** (self._m2m_403_strikes - 1)),
+                )
+                self._m2m_cooldown_until = datetime.now(timezone.utc) + timedelta(seconds=cooldown_s)
+                self._m2m_unavailable = True
+                logger.warning(
+                    f"⏸️ Mint M2M refusé : 403 Service account désactivé "
+                    f"(strike #{self._m2m_403_strikes}) — app en attente "
+                    f"d'approbation ou SA suspendu côté Hub ; credentials "
+                    f"conservées, nouvelle tentative dans {cooldown_s}s")
                 return None
             else:
                 logger.error(f"❌ Échec obtention token M2M: {response.status_code} - {response.text}")
