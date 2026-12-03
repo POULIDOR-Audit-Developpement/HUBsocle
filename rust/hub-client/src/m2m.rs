@@ -11,14 +11,16 @@
 //! - 403 « Service account désactivé » (app `pending` sur Hub strict, ou SA
 //!   suspendu) → credentials CONSERVÉES, aucune réinscription (le Hub
 //!   répondrait 401 « Token M2M requis pour réinscrire » → perte définitive,
-//!   deadlock post-approbation) + cooldown long `60·2^(n-1)` plafonné 1800 s
+//!   deadlock post-approbation) + cooldown long `60·2^(n-1)` plafonné 300 s
 //!   dès le premier refus (incident 09-10/11/2026), levé au premier mint 200 ;
 //!   flag `m2m_unavailable` posé sur 403/401, levé sur 200 (santé véridique,
 //!   cf. [`M2M::is_m2m_unavailable`]) ;
 //! - [`M2M::wait_until_ready`] : boucle de re-sonde (parité
 //!   `hub_reconnection_loop`) — retente le mint jusqu'au premier 200, à
 //!   cadence constante [`M2M_REPROBE_INTERVAL_S`] (15 s, parité de
-//!   `attempt = 0 if is_registered`) ; mint et attente abandonnés dès l'arrêt ;
+//!   `attempt = 0 if is_registered`) ; renvoie `(token, recovered)` pour que
+//!   l'appelant rejoue l'état déclaré après un refus (parité
+//!   `sync_declared_state`) ; mint et attente abandonnés dès l'arrêt ;
 //! - `call_hub_endpoint` : ordre d'authentification token explicite >
 //!   `user_token_context` (équivalent ContextVar `HUB_USER_TOKEN`) > M2M ;
 //!   5xx/erreur réseau → outbox pour les écritures uniquement (GET exclus) ;
@@ -52,11 +54,18 @@ pub use crate::registry::parse_expires_at;
 /// Nombre max de tentatives de resync automatique — parité `MAX_RESYNC_ATTEMPTS`.
 pub const MAX_RESYNC_ATTEMPTS: u32 = 3;
 
-/// Cooldown M2M après 403 persistants (incident 09-10/11/2026) : base 60 s,
-/// plafond 1800 s — `60·2^(strikes-1)` entre cycles applicatifs. Levé au
-/// premier mint 200.
+/// Cooldown M2M après 403 SA désactivé (incident 09-10/11/2026) : base 60 s,
+/// plafond 300 s — `60·2^(strikes-1)` entre cycles applicatifs (60, 120, 240,
+/// puis 300). Levé au premier mint 200.
+///
+/// Plafond à 300 s : une app restée `pending` toute la nuit atteignait
+/// l'ancien plafond (30 min) en 30 min de refus, et ne se rétablissait alors
+/// au plus que 30 min après l'approbation. À 300 s, le rétablissement suit
+/// l'approbation de ≤ 300 s (cooldown) + 15 s ([`M2M_REPROBE_INTERVAL_S`]) ;
+/// soit 1 mint / 5 min par app en attente — très en-deçà du rate-limit Hub
+/// (20 mint/min par `client_id`).
 pub const M2M_403_COOLDOWN_BASE_S: u64 = 60;
-pub const M2M_403_COOLDOWN_MAX_S: u64 = 1800;
+pub const M2M_403_COOLDOWN_MAX_S: u64 = 300;
 
 /// Cadence de re-sonde M2M ([`M2M::wait_until_ready`], parité
 /// `hub_reconnection_loop`) : pour une app enregistrée, la boucle Python fait
@@ -70,7 +79,7 @@ pub const M2M_REPROBE_INTERVAL_S: u64 = 15;
 /// `DISCOVERED_SERVICES_CACHE_TTL`.
 pub const DISCOVERED_SERVICES_CACHE_TTL_SECONDS: i64 = 60;
 
-/// `min(1800, 60·2^(strikes-1))` — strikes ≥ 1. Parité du calcul du cooldown
+/// `min(300, 60·2^(strikes-1))` — strikes ≥ 1. Parité du calcul du cooldown
 /// 403 (unit-testé pour le plafond).
 pub(crate) fn cooldown_seconds(strikes: u32) -> u64 {
     let exponent = strikes.saturating_sub(1).min(63);
@@ -87,7 +96,7 @@ pub(crate) fn cooldown_seconds(strikes: u32) -> u64 {
 pub enum M2mError {
     #[error("app non enregistrée : {0}")]
     NotRegistered(String),
-    #[error("cooldown M2M actif jusqu'à {until} (403 persistants)")]
+    #[error("cooldown M2M actif jusqu'à {until} (403 SA désactivé)")]
     CooldownUntil { until: DateTime<Utc> },
     #[error("token M2M refusé : HTTP {status}")]
     TokenRejected { status: u16 },
@@ -537,7 +546,7 @@ impl M2M {
         if let Some(until) = *self.lock_cooldown() {
             if now < until {
                 debug!(
-                    "⏸️ Cooldown M2M actif jusqu'à {until} (403 persistants) — pas de tentative"
+                    "⏸️ Cooldown M2M actif jusqu'à {until} (403 SA désactivé) — pas de tentative"
                 );
                 return Err(M2mError::CooldownUntil { until });
             }
@@ -634,7 +643,7 @@ impl M2M {
             // (sur Hub strict elle serait refusée en 401 « Token M2M requis
             // pour réinscrire » → perte définitive, deadlock post-approbation).
             // Cooldown LONG entre cycles applicatifs (60·2^(n-1) plafonné
-            // 1800 s), posé dès le premier refus — levé au premier mint 200.
+            // 300 s), posé dès le premier refus — levé au premier mint 200.
             let strikes = self.m2m_403_strikes.fetch_add(1, Ordering::SeqCst) + 1;
             let cooldown_s = cooldown_seconds(strikes);
             let until = self.clock.now_utc() + chrono::Duration::seconds(cooldown_s as i64);
@@ -669,13 +678,23 @@ impl M2M {
     /// Vivant dans la tâche de register du lifespan (aucune `JoinHandle`
     /// supplémentaire).
     ///
+    /// Retourne `(token, recovered)` : `recovered` est vrai dès qu'au moins un
+    /// mint refusé a précédé le 200 — parité `sync_declared_state()` à la
+    /// transition refus → succès. Au register, l'état déclaré (deps +
+    /// is_shared) est poussé juste après, donc sans token quand le mint est
+    /// refusé (app `pending`) : l'appelant le rejoue alors, une fois. Faux
+    /// quand le premier mint réussit d'emblée : rien à rejouer.
+    ///
     /// Arrêt immédiat sur shutdown (`Err(Shutdown)`) : le mint en cours est
     /// abandonné comme l'attente — un SIGTERM ne doit pas attendre le timeout
     /// HTTP (10 s = grace period Docker).
     pub async fn wait_until_ready(
         &self,
         mut shutdown: tokio::sync::watch::Receiver<bool>,
-    ) -> Result<String> {
+    ) -> Result<(String, bool)> {
+        // Posé à la première tentative refusée. Les `Err` de `get_token` ne
+        // sont jamais `Shutdown` : celui-ci sort du `select!` et retourne.
+        let mut recovered = false;
         loop {
             // Mint sous `select!` : l'arrêt est observé même pendant une
             // requête HTTP en cours.
@@ -690,10 +709,13 @@ impl M2M {
                 }
             };
             match minted {
-                Some(Ok(token)) => return Ok(token),
-                Some(Err(err)) => debug!(
-                    "⏳ Canal M2M indisponible ({err}) — re-sonde dans {M2M_REPROBE_INTERVAL_S}s"
-                ),
+                Some(Ok(token)) => return Ok((token, recovered)),
+                Some(Err(err)) => {
+                    recovered = true;
+                    debug!(
+                        "⏳ Canal M2M indisponible ({err}) — re-sonde dans {M2M_REPROBE_INTERVAL_S}s"
+                    );
+                }
                 None => {}
             }
             tokio::select! {
@@ -1411,17 +1433,9 @@ mod tests {
 
     #[test]
     fn test_cooldown_seconds_growth_and_cap() {
-        // 60·2^(n-1) : 60, 120, 240, 480, 960, 1920→1800 (cap), …
-        assert_eq!(cooldown_seconds(1), 60);
-        assert_eq!(cooldown_seconds(2), 120);
-        assert_eq!(cooldown_seconds(3), 240);
-        assert_eq!(cooldown_seconds(4), 480);
-        assert_eq!(cooldown_seconds(5), 960);
-        assert_eq!(
-            cooldown_seconds(6),
-            M2M_403_COOLDOWN_MAX_S,
-            "plafond 1800 s"
-        );
+        // 60·2^(n-1) plafonné 300 s : 60, 120, 240, puis cap dès le strike 4.
+        let growth: Vec<u64> = (1..=6).map(cooldown_seconds).collect();
+        assert_eq!(growth, vec![60, 120, 240, 300, 300, 300]);
         assert_eq!(cooldown_seconds(7), M2M_403_COOLDOWN_MAX_S);
         assert_eq!(
             cooldown_seconds(50),

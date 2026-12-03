@@ -364,11 +364,11 @@ async fn test_401_triggers_resync_then_retry() {
 
 // ---------------------------------------------------------------------------
 // 403 « SA désactivé » (Hub strict, app pending) : credentials conservées,
-// zéro réinscription, cooldown 60·2^(n-1) cap 1800 s dès le premier refus
+// zéro réinscription, cooldown 60·2^(n-1) cap 300 s dès le premier refus
 // ---------------------------------------------------------------------------
 
 // 403 « SA désactivé » (Hub strict, app pending) : credentials CONSERVÉES, zéro
-// réinscription (le Hub répondrait 401 « jeton absent »), cooldown 60·2^(n-1) cap 1800 s.
+// réinscription (le Hub répondrait 401 « jeton absent »), cooldown 60·2^(n-1) cap 300 s.
 #[tokio::test]
 async fn test_m2m_403_cooldown_bounded() {
     let server = MockServer::start().await;
@@ -424,11 +424,17 @@ async fn test_m2m_403_cooldown_bounded() {
         s.m2m.get_token().await.expect_err("403 série 3"),
         M2mError::CooldownUntil { .. }
     ));
-    s.clock.advance(Duration::from_secs(241)); // strike 4 → 480 s
-    assert!(matches!(
-        s.m2m.get_token().await.expect_err("403 série 4"),
-        M2mError::CooldownUntil { .. }
-    ));
+    s.clock.advance(Duration::from_secs(301)); // strike 4 → plafond 300 s
+    let err4 = s.m2m.get_token().await.expect_err("403 série 4");
+    assert!(matches!(err4, M2mError::CooldownUntil { .. }));
+    let until = match err4 {
+        M2mError::CooldownUntil { until } => until,
+        other => unreachable!("{other:?}"),
+    };
+    assert!(
+        (until - s.clock.now_utc()).num_seconds() <= 300,
+        "plafond 300 s"
+    );
     assert_eq!(received_at(&server, "/api/auth/token").await.len(), 4);
     assert_eq!(received_at(&server, "/api/apps/register").await.len(), 0);
     assert!(
@@ -561,7 +567,7 @@ async fn test_wait_until_ready_recovers_after_approval() {
             .wait_until_ready(rx)
             .await
             .expect("rétabli après approbation"),
-        "tok-ok"
+        ("tok-ok".to_string(), true)
     );
     assert_eq!(
         received_at(&server, "/api/apps/register").await.len(),
@@ -585,6 +591,38 @@ async fn test_wait_until_ready_recovers_after_approval() {
         "cadence constante 15 s (parité Python) : 4 sleeps jusqu'au cooldown 60 s, 8 jusqu'à 180 s"
     );
     assert!(!s.m2m.is_m2m_unavailable());
+}
+
+// Premier mint 200 d'emblée : rien à rejouer (recovered = false).
+#[tokio::test]
+async fn test_wait_until_ready_reports_no_recovery_when_first_mint_ok() {
+    // token → 200 {"access_token": "tok-ok"} d'emblée ; register → 401 (ne doit jamais être appelé).
+    let server = MockServer::start().await;
+    let s = setup(&server).await;
+    mount_seq(
+        &server,
+        "POST",
+        "/api/auth/token",
+        SeqResponder::new(
+            vec![],
+            ResponseTemplate::new(200).set_body_json(json!({"access_token": "tok-ok"})),
+        ),
+    )
+    .await;
+    mount_seq(
+        &server,
+        "POST",
+        "/api/apps/register",
+        SeqResponder::new(vec![], ResponseTemplate::new(401)),
+    )
+    .await;
+    let (_tx, rx) = tokio::sync::watch::channel(false);
+    assert_eq!(
+        s.m2m.wait_until_ready(rx).await.expect("ok"),
+        ("tok-ok".to_string(), false)
+    );
+    assert!(s.clock.recorded_sleeps().is_empty());
+    assert_eq!(received_at(&server, "/api/apps/register").await.len(), 0);
 }
 
 // SIGTERM pendant un mint en cours : arrêt immédiat, sans attendre le timeout HTTP.
