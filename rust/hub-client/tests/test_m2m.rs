@@ -529,6 +529,65 @@ async fn test_401_invalid_secret_flags_m2m_unavailable() {
 }
 
 // ---------------------------------------------------------------------------
+// Re-sonde M2M (parité hub_reconnection_loop) : boucle wait_until_ready
+// ---------------------------------------------------------------------------
+
+// Re-sonde M2M (parité hub_reconnection_loop) : app pending → approbation → premier mint 200.
+#[tokio::test]
+async fn test_wait_until_ready_recovers_after_approval() {
+    let server = MockServer::start().await;
+    let s = setup(&server).await;
+    mount_seq(
+        &server,
+        "POST",
+        "/api/auth/token",
+        SeqResponder::new(
+            vec![ResponseTemplate::new(403), ResponseTemplate::new(403)],
+            ResponseTemplate::new(200).set_body_json(json!({"access_token": "tok-ok"})),
+        ),
+    )
+    .await;
+    mount_seq(
+        &server,
+        "POST",
+        "/api/apps/register",
+        SeqResponder::new(vec![], ResponseTemplate::new(401)),
+    )
+    .await;
+    let (_tx, rx) = tokio::sync::watch::channel(false);
+
+    assert_eq!(
+        s.m2m
+            .wait_until_ready(rx)
+            .await
+            .expect("rétabli après approbation"),
+        "tok-ok"
+    );
+    assert_eq!(
+        received_at(&server, "/api/apps/register").await.len(),
+        0,
+        "aucune réinscription pendant l'attente"
+    );
+    assert_eq!(
+        received_at(&server, "/api/auth/token").await.len(),
+        3,
+        "un mint par cooldown expiré"
+    );
+    let sleeps: Vec<u64> = s
+        .clock
+        .recorded_sleeps()
+        .iter()
+        .map(|d| d.as_secs())
+        .collect();
+    assert_eq!(
+        sleeps,
+        vec![15, 30, 60, 120],
+        "paliers 15→30→60→120 (MockClock avance à chaque sleep)"
+    );
+    assert!(!s.m2m.is_m2m_unavailable());
+}
+
+// ---------------------------------------------------------------------------
 // Discovery : clés shared_services|services|apps, cache 60 s, X-Slug
 // ---------------------------------------------------------------------------
 

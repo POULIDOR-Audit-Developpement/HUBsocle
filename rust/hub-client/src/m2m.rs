@@ -15,6 +15,9 @@
 //!   dès le premier refus (incident 09-10/11/2026), levé au premier mint 200 ;
 //!   flag `m2m_unavailable` posé sur 403/401, levé sur 200 (santé véridique,
 //!   cf. [`M2M::is_m2m_unavailable`]) ;
+//! - [`M2M::wait_until_ready`] : boucle de re-sonde (parité
+//!   `hub_reconnection_loop`) — retente le mint jusqu'au premier 200, paliers
+//!   [`M2M_BACKOFF_STEPS`] 15→30→60→120→300 s, arrêt propre sur shutdown ;
 //! - `call_hub_endpoint` : ordre d'authentification token explicite >
 //!   `user_token_context` (équivalent ContextVar `HUB_USER_TOKEN`) > M2M ;
 //!   5xx/erreur réseau → outbox pour les écritures uniquement (GET exclus) ;
@@ -54,6 +57,17 @@ pub const MAX_RESYNC_ATTEMPTS: u32 = 3;
 pub const M2M_403_COOLDOWN_BASE_S: u64 = 60;
 pub const M2M_403_COOLDOWN_MAX_S: u64 = 1800;
 
+/// Paliers de la boucle de re-sonde M2M ([`M2M::wait_until_ready`], parité
+/// `_BACKOFF_STEPS` de `hub_reconnection_loop`) : 15 → 30 → 60 → 120 → 300 s,
+/// puis 300 s (saturant). Indépendants du cooldown 403 ([`cooldown_seconds`]),
+/// que [`M2M::get_token`] continue de gérer seul.
+pub const M2M_BACKOFF_STEPS: [u64; 5] = [15, 30, 60, 120, 300];
+
+/// Délai avant la re-sonde `attempt` (0-based) — palier saturant à 300 s.
+fn m2m_backoff(attempt: usize) -> Duration {
+    Duration::from_secs(M2M_BACKOFF_STEPS[attempt.min(4)])
+}
+
 /// Durée de cache des services découverts (secondes) — parité
 /// `DISCOVERED_SERVICES_CACHE_TTL`.
 pub const DISCOVERED_SERVICES_CACHE_TTL_SECONDS: i64 = 60;
@@ -87,6 +101,8 @@ pub enum M2mError {
     HubUnreachable(String),
     #[error("réponse invalide : {0}")]
     InvalidResponse(String),
+    #[error("arrêt demandé (shutdown)")]
+    Shutdown,
     #[error("service '{0}' introuvable ou sans api_url")]
     ServiceNotFound(String),
     #[error("service '{slug}' : HTTP {status}")]
@@ -640,6 +656,45 @@ impl M2M {
             truncate(&body, 200)
         );
         Err(M2mError::TokenRejected { status })
+    }
+
+    // -- re-sonde (parité hub_reconnection_loop) -----------------------------
+
+    /// Boucle de re-sonde M2M — parité `hub_reconnection_loop` (app.py) :
+    /// retente [`M2M::get_token`] jusqu'au premier mint 200 (app `pending`
+    /// approuvée sur Hub strict, SA suspendu réactivé, Hub revenu…), en
+    /// attendant [`m2m_backoff`] entre deux essais. Les cooldowns (403 :
+    /// 60·2^(n-1) ; resync : 30 s) restent gérés par `get_token` lui-même,
+    /// qui ne fait aucun appel réseau tant qu'ils sont actifs. Vivant dans la
+    /// tâche de register du lifespan (aucune `JoinHandle` supplémentaire).
+    /// Arrêt propre sur shutdown : `Err(Shutdown)`.
+    pub async fn wait_until_ready(
+        &self,
+        mut shutdown: tokio::sync::watch::Receiver<bool>,
+    ) -> Result<String> {
+        let mut attempt: usize = 0;
+        loop {
+            match self.get_token().await {
+                Ok(token) => return Ok(token),
+                Err(err) => {
+                    let backoff = m2m_backoff(attempt);
+                    debug!(
+                        "⏳ Canal M2M indisponible ({err}) — re-sonde dans {}s",
+                        backoff.as_secs()
+                    );
+                }
+            }
+            tokio::select! {
+                () = self.clock.sleep(m2m_backoff(attempt)) => {}
+                changed = shutdown.changed() => {
+                    // Sender droppé ou flag posé → arrêt propre.
+                    if changed.is_err() || *shutdown.borrow_and_update() {
+                        return Err(M2mError::Shutdown);
+                    }
+                }
+            }
+            attempt = attempt.saturating_add(1);
+        }
     }
 
     // -- call_hub_endpoint ---------------------------------------------------
