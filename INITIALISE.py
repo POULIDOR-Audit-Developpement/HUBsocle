@@ -20,8 +20,10 @@ socle 2.22.5) — cf. docs/REFERENCE-APP-FINE.md :
     additional_contexts socle (chemin CALCULÉ, jamais deviné),
     volumes slug-based, subnet épinglé, ssl/.gitkeep ;
   - infra copiée depuis HUBapp_TEMPLATE_base (Makefile, scripts, ACTIONS,
-    hub_mcp, docs, .opencode, nginx, MAJ.sh) — fichiers optionnels ignorés
-    avec warning, template JAMAIS modifié ;
+    hub_mcp, docs, .opencode, nginx) — JAMAIS les wrappers INITIALISE.* ni
+    init_new_app.* (relancer le INITIALISE du template sur une app v2 la
+    re-transforme en pattern gras) ; fichiers optionnels ignorés avec
+    warning, template JAMAIS modifié ;
   - git init -b main + commit 0.1.0 ;
   - ZÉRO réseau au scaffold (aucun pip/npm/docker pull ; docker est
     uniquement interrogé localement si --subnet est absent).
@@ -54,25 +56,26 @@ SOCLE_ROOT = Path(__file__).resolve().parent
 # Infra copiée depuis le template (READ-ONLY) — entrées optionnelles :
 # absent => warning + skip. Le template n'est JAMAIS modifié.
 # NB : backend/ et frontend/ du template (ancien pattern "gras") ne sont
-# PAS copiés — seuls entrypoint.sh, pytest.ini, docker-entrypoint.sh et
-# public/design-system (HUBCSS) le sont ; le code métier est embarqué
-# ci-dessous, dérivé du canari.
+# PAS copiés — seuls pytest.ini, docker-entrypoint.sh et public/design-system
+# (HUBCSS) le sont ; le code métier est embarqué ci-dessous, dérivé du canari.
+# JAMAIS les wrappers INITIALISE.* (racine, ACTIONS/*) ni init_new_app.* :
+# relancer le INITIALISE du template sur une app v2 la re-transforme en
+# pattern gras. Chaque entrée listée DOIT exister dans le vrai template
+# (une entrée fantôme = un warning à chaque génération).
 # ------------------------------------------------------------------
 INFRA_FILES = [
     "Makefile",
-    "MAJ.sh",
     "nginx.conf",
     "nginx-ssl.conf",
     "security-headers.conf",
     ".dockerignore",
     ".gitignore",
     "opencode.json",
-    "INITIALISE.py",
-    "INITIALISE.sh",
-    "INITIALISE.bat",
-    "backend/entrypoint.sh",
-    "backend/pytest.ini",
     "frontend/docker-entrypoint.sh",
+]
+# Copiés en python seulement (pas de reste Python dans un backend Rust).
+INFRA_FILES_PYTHON_ONLY = [
+    "backend/pytest.ini",
 ]
 INFRA_DIRS = [
     "scripts",
@@ -86,9 +89,9 @@ INFRA_DIRS = [
 COPY_EXCLUDE = shutil.ignore_patterns(
     ".git", ".worktrees", "__pycache__", ".pytest_cache",
     "node_modules", "dist", ".superpowers",
+    "INITIALISE.*", "init_new_app.*",
 )
 EXEC_FILES = [
-    "MAJ.sh", "INITIALISE.sh", "backend/entrypoint.sh",
     "frontend/docker-entrypoint.sh",
     "scripts/generate-ssl.sh", "scripts/install-hooks.sh",
     "scripts/git-hooks/pre-commit",
@@ -2041,16 +2044,21 @@ def build_files(tokens: dict[str, str], backend: str = "python",
     }
 
 
-def copy_infra(template_root: Path, target: Path, warnings: list[str]) -> None:
+def copy_infra(template_root: Path, target: Path, warnings: list[str],
+               backend: str = "python") -> None:
     """Copie l'infra du template (READ-ONLY) — entrées optionnelles :
     absent => warning + skip. JAMAIS de backend/frontend métier du template
-    (ancien pattern gras) : seuls entrypoint.sh, pytest.ini,
-    docker-entrypoint.sh et public/design-system sont repris."""
+    (ancien pattern gras) : seuls pytest.ini (python seulement),
+    docker-entrypoint.sh et public/design-system sont repris. JAMAIS les
+    wrappers INITIALISE.* ni init_new_app.* (COPY_EXCLUDE)."""
     if not template_root.is_dir():
         warnings.append(f"template introuvable : {template_root} — infra non copiée")
         return
 
-    for rel in INFRA_FILES:
+    infra_files = list(INFRA_FILES)
+    if backend == "python":
+        infra_files += INFRA_FILES_PYTHON_ONLY
+    for rel in infra_files:
         src = template_root / rel
         if not src.is_file():
             warnings.append(f"fichier template absent (ignoré) : {rel}")
@@ -2257,7 +2265,7 @@ def main(argv=None) -> None:
         path.write_text(content, encoding="utf-8")
 
     # --- infra du template (optionnelle, warnings) ---
-    copy_infra(template_root, target, warnings)
+    copy_infra(template_root, target, warnings, args.backend)
 
     # --- backend rust : crate hub-client embarquée + patch Makefile ---
     if args.backend == "rust":
@@ -2338,13 +2346,14 @@ def main(argv=None) -> None:
 
 NEXT STEPS :
   cd {target}
-  cd frontend && npm install && npm run build && cd ..
-  printf 'APP_VERSION=0.1.0\\n' > .env && python3 scripts/update_env.py
-  docker compose config && docker compose build && docker compose up -d
-  curl http://localhost:{api_port}/api/health
+  make sync-env && make up        # .env créé depuis .env.example, ports/subnet, build, démarrage
+  make health                     # GET /api/health
   # Hub : l'app s'auto-enregistre au boot (approval_status pending) puis :
-  #   POST /api/apps/{args.slug}/approve  {{"approve": true}}
+  #   POST /api/apps/{args.slug}/approve  {{"approve": true}}   → rétablissement M2M automatique
   #   POST /api/users/1/apps  {{"assignments": [{{"app_id": <id>, "role": "admin"}}]}}
+  # hub-app.yaml : certificat Hub (catalogue « Apps GitHub ») — renseigner
+  #   metadata.repository après création du dépôt GitHub, puis pousser sur main.
+  # depends.yaml : déclarer les apps appelées (poussé au Hub à l'enregistrement).
   # {tests_note}
 """)
 

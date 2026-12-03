@@ -26,22 +26,48 @@ def _load_initialise():
 INITIALISE = _load_initialise()
 
 
+# Fichiers du VRAI template (HUBapp_TEMPLATE_base) que le générateur copie
+# légitimement. La fixture les porte TOUS : une entrée d'infra listée par
+# INITIALISE.py mais absente du vrai template (fantôme) se traduit par un
+# warning « template absent (ignoré) » à chaque génération.
+TEMPLATE_INFRA = [
+    "Makefile", "scripts/update_env.py", "hub_mcp/__init__.py",
+    ".opencode/skills/verify-feature/SKILL.md", "docs/HUB_MCP.md",
+    ".github/instructions/x.instructions.md", ".dockerignore", ".gitignore",
+    "opencode.json", "nginx.conf", "nginx-ssl.conf", "security-headers.conf",
+    "backend/pytest.ini", "frontend/docker-entrypoint.sh",
+    "frontend/public/design-system/current/index.css",
+]
+# Pièges du VRAI template qui ne doivent JAMAIS atteindre une app v2 :
+# wrappers INITIALISE.* (relancer le INITIALISE du template sur une app v2
+# la re-transforme en pattern « gras ») et init_new_app.*.
+TEMPLATE_PIEGES = [
+    "INITIALISE.py", "INITIALISE.sh", "INITIALISE.bat",
+    "ACTIONS/PYTHON/INITIALISE.py", "ACTIONS/LINUX/INITIALISE.sh",
+    "scripts/init_new_app.sh",
+]
+# Fantômes : listés par l'ancien INFRA_FILES/EXEC_FILES, absents du vrai
+# template (warnings à chaque génération).
+FANTOMES = ["MAJ.sh", "backend/entrypoint.sh"]
+
+
+def _stub(root: Path, rels: list[str]) -> None:
+    for rel in rels:
+        f = root / rel
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text("# template stub\n")
+
+
 @pytest.fixture
 def template_root(tmp_path):
-    """Arbre template minimal : les fichiers que le générateur copie.
-    Le .gitignore du template a un contenu DISTINCTIF pour prouver que le
-    .gitignore final est assemblé (contenu template + entrées app)."""
+    """Arbre template minimal, fidèle au vrai template : les fichiers que le
+    générateur copie (TEMPLATE_INFRA) + les pièges qu'il doit laisser sur
+    place (TEMPLATE_PIEGES). Le .gitignore du template a un contenu
+    DISTINCTIF pour prouver que le .gitignore final est assemblé (contenu
+    template + entrées app)."""
     t = tmp_path / "template"
-    for rel in ["Makefile", "scripts/update_env.py", "ACTIONS/PYTHON/INITIALISE.py",
-                "hub_mcp/__init__.py", ".opencode/skills/verify-feature/SKILL.md",
-                "docs/HUB_MCP.md", ".github/instructions/x.instructions.md",
-                ".dockerignore", ".gitignore", "opencode.json", "INITIALISE.py",
-                "nginx.conf", "nginx-ssl.conf", "MAJ.sh", "backend/entrypoint.sh",
-                "backend/pytest.ini"]:
-        f = t / rel
-        f.parent.mkdir(parents=True, exist_ok=True)
-        f.write_text("# template gitignore\n*.pyc\n" if rel == ".gitignore"
-                     else "# template stub\n")
+    _stub(t, TEMPLATE_INFRA + TEMPLATE_PIEGES)
+    (t / ".gitignore").write_text("# template gitignore\n*.pyc\n")
     return t
 
 
@@ -337,3 +363,48 @@ def test_description_trop_longue_refuse(tmp_path, template_root):
     assert r.returncode != 0
     assert "300 caractères max" in r.stderr
     assert not (tmp_path / "APPS" / "testgen").exists()
+
+
+# ==================================================================
+# Sortie propre — ni wrappers INITIALISE (piège : relancer le script du
+# template sur une app v2), ni fantômes, ni restes Python en rust
+# ==================================================================
+
+@pytest.mark.parametrize("backend", [None, "rust"])
+def test_sortie_sans_wrappers_initialise_ni_fantomes(tmp_path, template_root, backend):
+    """Le template PORTE les pièges (wrappers INITIALISE.*, init_new_app.*,
+    fantômes MAJ.sh / entrypoint.sh) : aucun ne doit atteindre la cible.
+    backend/pytest.ini : python seulement — pas de reste Python dans un
+    backend Rust."""
+    tag = backend or "python"
+    _stub(template_root, FANTOMES)
+    target = tmp_path / f"gen_{tag}"
+    r, _ = generate(tmp_path, template_root, backend=backend,
+                    target_override=target)
+    assert r.returncode == 0, r.stderr
+    present = [rel for rel in TEMPLATE_PIEGES + FANTOMES
+               if (target / rel).exists()]
+    assert present == [], f"wrappers/fantômes recopiés dans la cible : {present}"
+    assert (target / "backend/pytest.ini").exists() == (backend is None)
+
+
+@pytest.mark.parametrize("backend", [None, "rust"])
+def test_aucun_warning_parasite(tmp_path, template_root, backend):
+    """Plus aucun « template absent (ignoré) » à la génération : chaque
+    entrée d'infra listée existe dans le vrai template (MAJ.sh et
+    backend/entrypoint.sh étaient des fantômes ; backend/pytest.ini n'est
+    demandé qu'en python)."""
+    r, _ = generate(tmp_path, template_root, backend=backend,
+                    target_override=tmp_path / f"gen_{backend or 'python'}")
+    assert r.returncode == 0, r.stderr
+    assert "template absent (ignoré)" not in r.stderr, r.stderr
+
+
+def test_next_steps_mentionnent_make(tmp_path, template_root):
+    """NEXT STEPS = le cycle make réel du template (sync-env crée le .env
+    depuis .env.example + alloue ports/subnet ; up build et démarre), plus
+    l'ancienne séquence manuelle npm / printf / docker compose."""
+    r, _ = generate(tmp_path, template_root)
+    assert r.returncode == 0, r.stderr
+    assert "make sync-env && make up" in r.stdout
+    assert "docker compose config && docker compose build" not in r.stdout

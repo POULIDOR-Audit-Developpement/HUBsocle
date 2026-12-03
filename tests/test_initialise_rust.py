@@ -69,14 +69,15 @@ test-cov: ## Lancer les tests avec couverture (hôte)
 @pytest.fixture
 def template_root(tmp_path):
     """Arbre template minimal : les fichiers que le générateur copie. Le
-    Makefile porte les VRAIS motifs du template (patch rust testables)."""
+    Makefile porte les VRAIS motifs du template (patch rust testables).
+    backend/pytest.ini y figure : copié en python seulement (sa présence
+    en rust est une régression)."""
     t = tmp_path / "template"
     for rel in ["scripts/update_env.py", "ACTIONS/PYTHON/INITIALISE.py",
                 "hub_mcp/__init__.py", ".opencode/skills/verify-feature/SKILL.md",
                 "docs/HUB_MCP.md", ".github/instructions/x.instructions.md",
-                ".dockerignore", ".gitignore", "opencode.json", "INITIALISE.py",
-                "nginx.conf", "nginx-ssl.conf", "MAJ.sh", "backend/entrypoint.sh",
-                "backend/pytest.ini"]:
+                ".dockerignore", ".gitignore", "opencode.json",
+                "nginx.conf", "nginx-ssl.conf", "backend/pytest.ini"]:
         f = t / rel
         f.parent.mkdir(parents=True, exist_ok=True)
         f.write_text("# template stub\n")
