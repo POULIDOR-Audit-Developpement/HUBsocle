@@ -111,21 +111,10 @@ export function AuthProvider({ children }) {
     [appConfig.hubApiUrl]
   )
 
-  // Décoder et vérifier le token quand il change (après refresh par ex.)
-  useEffect(() => {
-    if (token) {
-      const decoded = decodeToken(token)
-      if (decoded && decoded.exp) {
-        const now = Math.floor(Date.now() / 1000)
-        if (decoded.exp > now) {
-          setUser(decoded)
-        } else {
-          // Token expiré
-          logout()
-        }
-      }
-    }
-  }, [token])
+  // (le useEffect « Décoder et vérifier le token » est posé PLUS BAS, après
+  // les définitions de logout/renewFromHub qu'il référence dans ses deps —
+  // placé avant, il déclenchait un TDZ « Cannot access 'x' before
+  // initialization » au premier render, cf. app pilote 05a2aff.)
 
   // Sync inter-onglets : quand un autre onglet de la même app met à jour le
   // token dans localStorage (rotation sous verrou), adopter la nouvelle
@@ -166,6 +155,58 @@ export function AuthProvider({ children }) {
     console.log('🚪 Déconnexion via le Hub')
     window.location.href = hubLogoutUrl
   }, [appConfig.hubFrontendUrl, purgeLocalTokens])
+
+  // Renouvelle le token via le « lancement » HUB (comme un clic sur l'icône
+  // de l'app dans le catalogue) : le Hub délivre un access token frais ET un
+  // refresh token dédié — re-délivrance SILENCIEUSE à l'expiration, utile
+  // aux longs traitements (ex. captures de centaines de pages), sans tuer la
+  // session OIDC du Hub (~8 h). Porté de l'app Contrôle-TG (prod 04/12/2026 :
+  // jeton de 30 min, lancement sans refresh — logout() tuait la session Hub
+  // « pour de bon » et fermait la fenêtre en plein travail).
+  const renewFromHub = useCallback(async () => {
+    try {
+      const jeton = token || localStorage.getItem(config.storageKeys.accessToken)
+      if (!jeton) return false
+      const response = await fetch(
+        `${hubApiUrl}/api/auth/apps/${config.appSlug}/launch`,
+        { method: 'POST', headers: { Authorization: `Bearer ${jeton}` } }
+      )
+      if (!response.ok) return false
+      const data = await response.json()
+      if (!data.access_token) return false
+      localStorage.setItem(config.storageKeys.accessToken, data.access_token)
+      if (data.refresh_token) {
+        localStorage.setItem(config.storageKeys.refreshToken, data.refresh_token)
+      }
+      setToken(data.access_token)
+      console.log('✅ Token renouvelé via le lancement HUB')
+      return true
+    } catch (exc) {
+      console.warn('Renouvellement HUB impossible :', exc)
+      return false
+    }
+  }, [token, hubApiUrl])
+
+  // Décoder et vérifier le token quand il change (après refresh par ex.).
+  // Placé APRÈS les définitions de logout/renewFromHub : référencés dans le
+  // tableau de deps, ils déclenchaient un TDZ « Cannot access 'x' before
+  // initialization » au premier render (régression 05a2aff côté app pilote).
+  // À l'EXPIRATION : re-délivrance SILENCIEUSE (renewFromHub), logout() en
+  // dernier recours (redirection Hub en déconnexion complète).
+  useEffect(() => {
+    if (!token) return
+    const decoded = decodeToken(token)
+    if (decoded && decoded.exp) {
+      const now = Math.floor(Date.now() / 1000)
+      if (decoded.exp > now) {
+        setUser(decoded)
+      } else {
+        renewFromHub().then((ok) => {
+          if (!ok) logout()
+        })
+      }
+    }
+  }, [token, renewFromHub, logout])
 
   // Référence pour éviter le rafraîchissement en double
   const refreshingRef = useRef(false)
@@ -680,6 +721,7 @@ export function AuthProvider({ children }) {
     getAppRole,
     hasMinRole,
     refreshAccessToken: forceRefreshToken,
+    renewFromHub,
     // Messages
     unreadMessages,
     unreadCount,
@@ -700,6 +742,7 @@ export function AuthProvider({ children }) {
     getAppRole,
     hasMinRole,
     forceRefreshToken,
+    renewFromHub,
     unreadMessages,
     unreadCount,
     markMessageRead,
