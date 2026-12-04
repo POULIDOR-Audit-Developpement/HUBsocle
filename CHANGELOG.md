@@ -1,3 +1,8 @@
+## [2.45.2] - 4 décembre 2026
+
+### 🐛 Correctifs
+- **Pin `opentelemetry-api==1.45.3`** : dep transitive flottante de fastapi (`>=1.44.0`) — otel-api **1.46.0** a passé `version`/`logger_provider` en keyword-only sur `opentelemetry._logs.get_logger` → `TypeError` à **chaque requête** (middleware telemetry de fastapi), avec fastapi 0.162.4 comme 0.165.1. Une app du parc rebuildée le 04/12/2026 a servi 500 sur `/`, `/api/health` et `/docs` dès le boot (Hub « hors ligne ») ; les images construites avant la sortie d'otel 1.46 (1.45.3 figé dans l'image) étaient saines. Le pin garantit que tout build du socle et toute env de dev résolvent la stack qualifiée ; toute montée d'otel = release socle explicite.
+
 ## [2.45.1] - 3 décembre 2026
 
 ### ⚡ INITIALISE v2 : coquille applicative conforme HUBCSS, `make up` (HTTPS) et `make lint-classes` opérationnels
