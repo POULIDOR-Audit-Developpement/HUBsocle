@@ -1,3 +1,12 @@
+## [2.46.0] - 4 décembre 2026
+
+### ⚡ AuthContext : `renewFromHub()` — re-délivrance silencieuse du token via le lancement HUB
+- **Nouvelle API `useAuth().renewFromHub()`** : renouvelle le jeton via `POST /api/auth/apps/{slug}/launch` (le Hub délivre un access token frais **et** un refresh token dédié) — même contrat qu'un clic sur l'icône de l'app dans le catalogue.
+- **À l'expiration du token**, le contexte tente désormais `renewFromHub()` **avant** `logout()` (repli inchangé) : la session OIDC du Hub vit ~8 h, `logout()` la tuait « pour de bon » et fermait la fenêtre en plein travail (jetons d'app à 30 min, lancement sans refresh). Porté de l'app Contrôle-TG (prod 04/12/2026), où le mécanisme alimente aussi les longs traitements (captures de centaines de pages Philia).
+- Le useEffect « décodage du token » est déplacé après les définitions `logout`/`renewFromHub` qu'il référence dans ses deps (TDZ « Cannot access before initialization » au premier render — régression 05a2aff déjà payée côté app pilote).
+- **Dette assumée** : aucun runner de tests JS au socle (pas de vitest) — validation par le build de l'app consommatrice et la recette fonctionnelle ; première pierre d'un futur vitest socle.
+- Dérivés resynchronisés (`hub_socle/__version.py`, `frontend/package.json`).
+
 ## [2.45.2] - 4 décembre 2026
 
 ### 🐛 Correctifs
