@@ -618,6 +618,9 @@ impl Registry {
     async fn acquire_register_lock(&self) -> RegisterLockGuard {
         let file = match std::fs::OpenOptions::new()
             .create(true)
+            // Fichier de lock : jamais vidé, un éventuel contenu est préservé
+            // (le comportement par défaut, rendu explicite).
+            .truncate(false)
             .write(true)
             .read(true)
             .open(self.lock_path())
