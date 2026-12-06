@@ -268,7 +268,10 @@ fn test_version_fallback_chain() {
     let dir = temp_dir();
     let version_file = dir.join("VERSION");
     fs::write(&version_file, "9.9.9\n").unwrap();
-    assert_eq!(app_version_from_paths(&[version_file.clone()]), "9.9.9");
+    assert_eq!(
+        app_version_from_paths(std::slice::from_ref(&version_file)),
+        "9.9.9"
+    );
     // (d) chaîne : première ancre absente → la suivante est lue
     assert_eq!(
         app_version_from_paths(&[PathBuf::from("/n-existe-pas/VERSION"), version_file]),

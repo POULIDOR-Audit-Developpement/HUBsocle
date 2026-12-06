@@ -2744,7 +2744,7 @@ async fn test_caller_resync_race_does_not_log_episode() {
         s.clock.advance(Duration::from_secs(31));
         let adopt = async {
             wait_for_hits(server, "/api/apps/register", attempt).await;
-            push_secret(&s, &format!("sec-{}", attempt + 1));
+            push_secret(s, &format!("sec-{}", attempt + 1));
             assert!(s.m2m.adopt_shared_credentials_if_changed().await);
         };
         tokio::join!(call, adopt).0
