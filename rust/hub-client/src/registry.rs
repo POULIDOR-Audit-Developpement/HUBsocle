@@ -13,10 +13,10 @@
 //!   : 409 / 200-sans-secret → re-register TRUSTED (même payload, mint SA) ;
 //!   trusted 200-sans-secret → fallback legacy `POST /api/apps/me/regenerate-secret`
 //!   (headers `X-Slug` + `X-Client-ID`) ; trusted 404 → purge + register frais ;
-//!   resync 401 → même chaîne avec cooldown 30 s (cf. [`Registry::auto_resync`],
-//!   consommé par `m2m` ; l'horodatage de tentative est posé aussi sur un
-//!   échec, et l'issue détaillée (`ResyncOutcome`) alimente le coupe-circuit
-//!   de l'impasse 401 côté `m2m`) ;
+//!   resync 401 → même chaîne avec cooldown 30 s (cf. `Registry::auto_resync`,
+//!   réservée à la caisse et consommée par `m2m` ; l'horodatage de tentative
+//!   est posé aussi sur un échec, et l'issue détaillée (`ResyncOutcome`)
+//!   alimente le coupe-circuit de l'impasse 401 côté `m2m`) ;
 //! - relecture locale du fichier partagé : adoption sans appel réseau quand
 //!   la mémoire est vide ou que le secret du fichier diffère — jamais
 //!   throttlée, consommée par `m2m` à chaque tick de re-sonde ;
@@ -885,8 +885,16 @@ impl Registry {
 
     /// Resynchronisation automatique sur secret invalide (401) : cooldown 30 s
     /// anti-boucle, invalidation du token, puis re-register trusted (parité
-    /// `_auto_resync` → `_recover_credentials`). Consommé par `m2m`.
-    pub async fn auto_resync(&self) -> bool {
+    /// `_auto_resync` → `_recover_credentials`). Réservée à la caisse : le
+    /// coupe-circuit de l'impasse 401 vit dans `M2M`, qui garde le cooldown
+    /// avant tout resync — un appel direct, hors de la caisse, le
+    /// contournerait. Ne pas repasser cette méthode `pub`.
+    ///
+    /// Sans appelant depuis que `m2m` consomme l'issue détaillée
+    /// ([`Registry::auto_resync_detailed`]) : conservée comme le booléen de
+    /// parité `_auto_resync`, à l'usage exclusif de la caisse.
+    #[allow(dead_code)]
+    pub(crate) async fn auto_resync(&self) -> bool {
         matches!(self.auto_resync_detailed().await, ResyncOutcome::Recovered)
     }
 
@@ -1462,5 +1470,27 @@ mod tests {
         assert_eq!(truncate_chars("abcdef", 3), "abc");
         assert_eq!(truncate_chars("héllo", 3), "hél");
         assert_eq!(truncate_chars("ab", 10), "ab");
+    }
+
+    #[test]
+    fn test_auto_resync_is_not_public() {
+        // Verrou d'API : `Registry::auto_resync` reste `pub(crate)`. Public,
+        // un appelant de la caisse contourne le coupe-circuit de l'impasse
+        // 401, qui vit dans `M2M` (garde du cooldown avant tout resync) —
+        // seule voie de resync offerte hors du module. Seule une définition
+        // compte : les lignes de commentaire sont ignorées.
+        let definition = include_str!("registry.rs")
+            .lines()
+            .map(str::trim_start)
+            .find(|line| {
+                !line.starts_with("//")
+                    && line.starts_with("pub")
+                    && line.contains("fn auto_resync(")
+            })
+            .expect("`Registry::auto_resync` existe");
+        assert!(
+            definition.starts_with("pub(crate)"),
+            "visibilité attendue `pub(crate)`, obtenue : {definition}"
+        );
     }
 }

@@ -6,7 +6,8 @@
 //! Parité stricte avec `hub_socle/hub_client.py` (partie M2M) :
 //! - `POST /api/auth/token` (form `client_credentials`), cache token marge
 //!   2 min / fallback d'expiration 28 min ;
-//! - 401 → resync (cooldown 30 s, via [`Registry::auto_resync`]) + retry
+//! - 401 → resync (cooldown 30 s, via le resync gardé de `M2M` qui délègue à
+//!   `Registry::auto_resync_detailed`) + retry
 //!   backoff `2^n` (1/2/4 s), max [`MAX_RESYNC_ATTEMPTS`] ;
 //! - coupe-circuit de l'impasse 401 (identifiants en mémoire mais refusées :
 //!   jeton 401 puis ré-inscription 401) : cooldown [`M2M_401_BACKOFF_STEPS_S`]
