@@ -10,6 +10,34 @@ Matrice de compatibilité (socle Python ↔ hub-client Rust) :
 |---|---|
 | socle 2.36.x – 2.43.x | hub-client 0.1.0 |
 | socle 2.44.x | hub-client 0.2.0 |
+| socle 2.47.x | hub-client 0.3.0 |
+
+## [0.3.0] - 6 décembre 2026
+
+### Fixed
+- `hub-client::m2m` : impasse des identifiants M2M (jeton `401`, puis ré-inscription
+  refusée `401 « Token M2M requis pour réinscrire cette application »`) — le canal
+  martelait le Hub toutes les 15 s, sans état entre deux cycles. Cooldown exponentiel
+  15 s → 1 800 s (paliers 15, 30, 60, 120, 300, 600, 1 200, 1 800 ; gigue de ± 20 % par
+  `Clock::jitter_factor`, nulle sur `MockClock`), compteur 401 distinct des strikes 403
+  mais cooldown partagé, levé au premier mint 200. `M2M::auto_resync` remplace les appels
+  directs à `Registry::auto_resync` : plus aucun appelant ne contourne le coupe-circuit.
+  `Registry::auto_resync` pose `last_resync_attempt` aussi sur un échec.
+- `hub-client::m2m` : journal — un seul `ERROR` par épisode d'impasse (`log_dead_end`,
+  observable par `M2M::dead_end_logged()`), puis `DEBUG` ; réarmé au premier mint 200.
+- **Changement de variante** : une impasse réelle (resync tenté et refusé) rend
+  désormais `M2mError::CooldownUntil { .. }` ; un resync ignoré rend `ResyncFailed` comme
+  avant. Aucun appelant du parc ne dépendait de ces variantes.
+
+### Added
+- `M2M::adopt_shared_credentials_if_changed()` : relecture locale du fichier partagé
+  (aucun réseau) ; adopte un secret différent ou une mémoire vide, lève le cooldown,
+  remet les compteurs à zéro, invalide le jeton en cache. Appelée aussi au début de
+  `get_token()` pendant le cooldown.
+- `M2M::watch_shared_credentials(shutdown)` : veille locale toutes les 15 s, lancée par
+  `register_task` après le premier jeton ; retente le mint à l'échéance du coupe-circuit
+  quand le canal est indisponible. Parité avec la boucle de reconnexion du socle Python
+  2.47.0.
 
 ## [0.2.0] - 3 décembre 2026
 

@@ -1,3 +1,45 @@
+## [2.47.0] - 6 décembre 2026
+
+### ⚡ M2M : coupe-circuit de l'impasse des identifiants orphelins — fin du martèlement toutes les 15 s
+- **Root cause** : une app qui détient des identifiants M2M refusés (jeton `401`) et dont la
+  ré-inscription est refusée (`401`, compte propriétaire présent) repartait toutes les 15 s,
+  indéfiniment, avec un `ERROR` par tour. Aucune garde ne s'appliquait sur ce chemin : le
+  cooldown de resync de 30 s n'était posé qu'en cas de succès, `MAX_RESYNC_ATTEMPTS` ne
+  comptait que les réussites, et la boucle de reconnexion restait au premier palier dès que
+  des identifiants existaient en mémoire. Incident du 06/12/2026 : ≈ 730 erreurs 401 par
+  heure côté Hub, 98 % d'une seule app.
+- `hub_client.get_m2m_token` (branche 401) : cooldown exponentiel 15 s → 1 800 s (paliers
+  15, 30, 60, 120, 300, 600, 1 200, 1 800), gigue de ± 20 %, compteur `_m2m_401_strikes`
+  distinct des strikes 403 mais cooldown partagé (`_m2m_cooldown_until`), remis à zéro au
+  premier jeton 200.
+- `hub_client._auto_resync` : pose l'horodatage de tentative aussi sur un échec, et rend
+  `False` sans réseau pendant le cooldown M2M — les appelants directs ne contournent plus
+  le coupe-circuit.
+- **Adoption locale** `HubClient.adopt_shared_credentials_if_changed()` : relecture du
+  fichier partagé (aucun réseau, aucun verrou) ; adopte un secret différent ou une mémoire
+  vide, lève le cooldown, remet les compteurs à zéro. Appelée à chaque tick de la boucle de
+  reconnexion et dans `get_m2m_token` pendant le cooldown : un fichier d'identifiants
+  corrigé (ex. poussé par le Hub) est adopté en 15 s, quel que soit le palier.
+- `app.hub_reconnection_loop` : période fixe de 15 s pour une app enregistrée, limitée à
+  cette relecture locale ; relancée par un hook quand le coupe-circuit s'arme (elle ne
+  tournait qu'au démarrage) ; `register()` reste appelé quand l'adoption remplit une mémoire
+  vide ; `unregister_dead_end_hook` à l'arrêt de l'app (un hook restait inscrit par
+  lifespan).
+- **Journal** : un seul `ERROR` par épisode d'impasse (`_log_dead_end`), puis `DEBUG` ;
+  réarmé au premier jeton 200 et à l'adoption.
+- **Parité stricte crate `hub-client` 0.3.0** (voir `rust/CHANGELOG.md`) : mêmes paliers,
+  `M2M::auto_resync` gardé, adoption locale, veille locale de 15 s après le premier jeton
+  qui retente le mint à l'échéance du coupe-circuit, journal dédupliqué.
+- Dérivés de version resynchronisés (`hub_socle/__version.py`, `frontend/package.json`).
+- Filets : tests backend **482 passed** (+22), crate hub-client **173 passed** (+26),
+  squelette 9 passed. Revue de branche par un relecteur indépendant (0 critique,
+  2 importants corrigés avant fusion).
+- Suivis non bloquants ouverts en revue de branche : message d'échec muet après un épisode
+  (le 403, lui, annonce sa reprise) ; course entre une adoption et une récupération en vol
+  (guérison en 30 s au plus) ; retrait du hook hors d'un `finally` ; `Registry::auto_resync`
+  public court-circuite le coupe-circuit ; documentation de référence des apps fines à
+  aligner sur le coupe-circuit 401 ; `cargo clippy` non exécuté (absent de la toolchain).
+
 ## [2.46.0] - 4 décembre 2026
 
 ### ⚡ AuthContext : `renewFromHub()` — re-délivrance silencieuse du token via le lancement HUB
