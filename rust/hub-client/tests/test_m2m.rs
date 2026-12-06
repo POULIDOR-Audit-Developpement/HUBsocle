@@ -174,6 +174,19 @@ impl LogCapture {
             .map(str::to_string)
             .collect()
     }
+
+    /// Messages capturés au niveau `level` et contenant `needle` — le message
+    /// seul, sans le préfixe `<LEVEL> <cible>: ` de la ligne.
+    fn messages(&self, level: tracing::Level, needle: &str) -> Vec<String> {
+        self.lines(level, needle)
+            .into_iter()
+            .map(|line| {
+                line.split_once(": ")
+                    .map(|(_, message)| message.to_string())
+                    .unwrap_or(line)
+            })
+            .collect()
+    }
 }
 
 // -- sink outbox de test -------------------------------------------------------
@@ -262,6 +275,25 @@ impl Clock for JitterClock {
 
     fn jitter_factor(&self) -> f64 {
         self.factor
+    }
+}
+
+/// Horloge virtuelle d'échanges si lents que chaque backoff de retry
+/// franchit le throttle de resync (30 s) : chaque [`Clock::sleep`] avance
+/// l'horloge de 31 s, quoi qu'il lui soit demandé. Sert à atteindre la
+/// branche « max tentatives de resync » (trois récupérations réussies, chacune
+/// suivie d'un jeton refusé).
+struct SlowHubClock {
+    inner: Arc<MockClock>,
+}
+
+impl Clock for SlowHubClock {
+    fn now_utc(&self) -> DateTime<Utc> {
+        self.inner.now_utc()
+    }
+
+    fn sleep(&self, _duration: Duration) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+        self.inner.sleep(Duration::from_secs(31))
     }
 }
 
@@ -1332,70 +1364,22 @@ async fn test_401_dead_end_cooldown_blocks_every_resync_path() {
 
 #[tokio::test]
 async fn test_caller_failure_logs_error_once_per_episode() {
-    // Parité `_log_dead_end` côté appelants : les messages « Resync échoué,
-    // abandon… » de `call_hub_endpoint` (JSON et multipart) et de
-    // `call_discovered_service` partagent le drapeau de déduplication — un
-    // seul ERROR par épisode, quel que soit l'appelant, puis DEBUG ; réarmé
-    // au mint 200 suivant.
+    // Parité `_log_dead_end` côté appelants : les épisodes conclus par
+    // `call_hub_endpoint` (JSON et multipart) et `call_discovered_service`
+    // partagent le drapeau de déduplication — un seul ERROR informatif par
+    // épisode, quel que soit l'appelant, puis DEBUG ; réarmé au mint 200
+    // suivant. L'abandon de l'appel lui-même n'est qu'une trace DEBUG.
     let server = MockServer::start().await;
     let s = setup(&server).await;
-    mount_seq(
+    mount_app_call_episode(
         &server,
-        "POST",
-        "/api/auth/token",
-        SeqResponder::new(vec![], token_ok(&s.clock, "tok-ok", 30)),
+        &s.clock,
+        SeqResponder::new(vec![], register_refused()),
     )
     .await;
-    mount_seq(
-        &server,
-        "POST",
-        "/api/apps/register",
-        SeqResponder::new(vec![], ResponseTemplate::new(401)),
-    )
-    .await;
-    mount_seq(
-        &server,
-        "GET",
-        "/api/apps/discover",
-        SeqResponder::new(
-            vec![],
-            ResponseTemplate::new(200).set_body_json(json!({
-                "shared_services": [{"slug": "svc-a", "api_url": server.uri()}],
-            })),
-        ),
-    )
-    .await;
-    // Tout appel applicatif est refusé en 401 : chaque appelant tente un resync.
-    mount_seq(
-        &server,
-        "GET",
-        "/api/thing",
-        SeqResponder::new(vec![], ResponseTemplate::new(401)),
-    )
-    .await;
-    mount_seq(
-        &server,
-        "POST",
-        "/api/blob",
-        SeqResponder::new(vec![], ResponseTemplate::new(401)),
-    )
-    .await;
-    mount_seq(
-        &server,
-        "GET",
-        "/api/ping",
-        SeqResponder::new(vec![], ResponseTemplate::new(401)),
-    )
-    .await;
-    let upload = MultipartUpload {
-        file_field: "file".to_string(),
-        file_name: "backup_x.zip".to_string(),
-        file_content_type: "application/zip".to_string(),
-        file_bytes: Vec::new(),
-        fields: Vec::new(),
-    };
+    let upload = empty_upload();
     let timeout = Duration::from_secs(30);
-    let errors = |logs: &LogCapture| logs.lines(tracing::Level::ERROR, "Resync échoué, abandon");
+    let episode_errors = |logs: &LogCapture| logs.messages(tracing::Level::ERROR, "Resync échoué");
 
     // L'app détient un jeton en cache quand l'épisode commence.
     assert_eq!(s.m2m.get_token().await.expect("jeton en cache"), "tok-ok");
@@ -1426,16 +1410,38 @@ async fn test_caller_failure_logs_error_once_per_episode() {
             .is_err());
     }
     assert_eq!(
-        errors(&logs).len(),
-        1,
-        "un seul ERROR par épisode, appelants confondus : {:?}",
-        errors(&logs)
+        episode_errors(&logs),
+        vec![dead_end_message(CAUSE_REFUSED, 15)],
+        "un seul ERROR par épisode, appelants confondus"
+    );
+    // Les appels à token explicite suivants tombent sur un cooldown déjà
+    // armé : ni strike ni ERROR — une trace DEBUG de non-ré-armement. Ceux
+    // au service découvert passent par `get_token` : sous cooldown ils
+    // s'arrêtent avant même l'appel (`CooldownUntil`), sans conclure —
+    // la conclusion par cet appelant est couverte par
+    // `test_call_discovered_service_returns_cooldown_until_when_armed`.
+    assert!(
+        logs.messages(tracing::Level::DEBUG, "Resync échoué — jeton")
+            .is_empty(),
+        "l'épisode n'est pas répété : {:?}",
+        logs.messages(tracing::Level::DEBUG, "Resync échoué — jeton")
+    );
+    assert_eq!(
+        logs.lines(tracing::Level::DEBUG, "Coupe-circuit M2M déjà armé")
+            .len(),
+        3,
+        "chaque appel conclu sous cooldown actif laisse sa trace"
     );
     assert_eq!(
         logs.lines(tracing::Level::DEBUG, "Resync échoué, abandon")
             .len(),
-        5,
-        "les échecs suivants passent en DEBUG"
+        4,
+        "chaque appel abandonné laisse sa trace DEBUG"
+    );
+    assert_eq!(
+        received_at(&server, "/api/ping").await.len(),
+        0,
+        "sous cooldown, l'appel au service découvert s'arrête avant l'appel"
     );
     assert_eq!(
         received_at(&server, "/api/apps/register").await.len(),
@@ -1453,7 +1459,12 @@ async fn test_caller_failure_logs_error_once_per_episode() {
         .call_hub_endpoint("/api/thing", "GET", timeout, Some("user-tok"), None)
         .await
         .is_none());
-    assert_eq!(errors(&logs).len(), 2, "réarmé après un mint 200");
+    assert_eq!(
+        episode_errors(&logs).len(),
+        2,
+        "réarmé après un mint 200 : {:?}",
+        episode_errors(&logs)
+    );
 }
 
 // Chemin « sans identifiants » (app jamais enregistrée) : ré-inscription
@@ -2316,17 +2327,9 @@ async fn test_watch_mints_after_push_so_hub_sees_recovery() {
 // ensuite porte sur les identifiants d'avant : il n'arme pas le coupe-circuit.
 // ---------------------------------------------------------------------------
 
-/// Réponse de ré-inscription laissée « en vol » par le Hub maquetté : le temps
-/// d'agir pendant le resync qu'elle conclut.
+/// Délai de la réponse de ré-inscription laissée « en vol » par le Hub
+/// maquetté : le temps d'agir pendant le resync qu'elle conclut.
 const RESYNC_IN_FLIGHT: Duration = Duration::from_millis(800);
-
-/// Ré-inscription refusée par un Hub strict (401 « Token M2M requis pour
-/// réinscrire cette application »), réponse en vol.
-fn register_refused_in_flight() -> ResponseTemplate {
-    ResponseTemplate::new(401)
-        .set_body_json(json!({"detail": "Token M2M requis pour réinscrire cette application"}))
-        .set_delay(RESYNC_IN_FLIGHT)
-}
 
 /// Attend que le Hub maquetté ait reçu `n` requêtes sur `route` — la réponse
 /// de la dernière peut être encore en vol (`set_delay`).
@@ -2604,12 +2607,12 @@ async fn test_401_on_stale_secret_during_adoption_does_not_arm_cooldown() {
 }
 
 #[tokio::test]
-async fn test_401_failure_after_memory_cleared_during_resync_does_not_arm_cooldown() {
-    // Parité `test_memory_cleared_during_in_flight_resync_does_not_arm_dead_end` :
-    // voie 404 (application disparue du Hub) — la récupération purge les
-    // identifiants, puis la ré-inscription fraîche échoue (401). L'échec ne
-    // concerne plus les identifiants d'avant : pas d'armement, le canal n'est
-    // pas déclaré indisponible, aucun épisode.
+async fn test_404_path_concludes_dead_end() {
+    // Parité `test_404_path_fires_dead_end_hooks` : voie 404 (application
+    // disparue du Hub) — la récupération purge les identifiants, puis la
+    // ré-inscription fraîche est refusée (401). Une mémoire VIDÉE n'est pas
+    // une adoption : l'impasse est conclue comme les autres — coupe-circuit
+    // armé, ERROR informatif, canal indisponible.
     let server = MockServer::start().await;
     let s = setup(&server).await;
     mount_seq(
@@ -2632,30 +2635,31 @@ async fn test_401_failure_after_memory_cleared_during_resync_does_not_arm_cooldo
     .await;
     let logs = LogCapture::start();
 
-    assert_replaced_during_resync(
-        s.m2m
-            .get_token()
-            .await
-            .expect_err("ré-inscription refusée après la purge"),
+    let err = s
+        .m2m
+        .get_token()
+        .await
+        .expect_err("ré-inscription refusée après la purge");
+    assert!(
+        matches!(err, M2mError::CooldownUntil { .. }),
+        "impasse conclue : cooldown armé rendu par l'appel, obtenu {err:?}"
     );
+    assert_eq!(remaining_secs(&s, err), 15, "premier strike, palier 1");
     assert!(
         s.registry.credentials().is_none(),
         "mémoire purgée par la voie 404"
     );
     assert!(
-        !s.m2m.is_m2m_unavailable(),
-        "le canal n'est pas déclaré indisponible"
+        s.m2m.is_m2m_unavailable(),
+        "le canal est déclaré indisponible"
     );
-    assert!(!s.m2m.dead_end_logged(), "aucun épisode journalisé");
-    assert!(
-        logs.lines(tracing::Level::ERROR, "Resync échoué")
-            .is_empty(),
-        "aucun ERROR d'épisode : {:?}",
-        logs.lines(tracing::Level::ERROR, "Resync échoué")
+    assert_eq!(
+        logs.messages(tracing::Level::ERROR, "Resync échoué"),
+        vec![dead_end_message(CAUSE_REFUSED, 15)],
+        "un ERROR informatif, comme toute impasse"
     );
 
-    // Rien d'armé : l'appel suivant repart par une inscription (pas de
-    // CooldownUntil).
+    // Sans identifiants, l'appel suivant repart par une inscription.
     assert!(matches!(
         s.m2m.get_token().await,
         Err(M2mError::NotRegistered(_))
@@ -2785,13 +2789,28 @@ async fn test_caller_resync_race_does_not_log_episode() {
         !s.m2m.dead_end_logged(),
         "aucun épisode journalisé pour une course perdue"
     );
-    for level in [tracing::Level::ERROR, tracing::Level::DEBUG] {
-        assert!(
-            logs.lines(level, "Resync échoué, abandon").is_empty(),
-            "pas d'abandon d'épisode en {level} : {:?}",
-            logs.lines(level, "Resync échoué, abandon")
-        );
-    }
+    assert!(
+        logs.lines(tracing::Level::ERROR, "Resync échoué")
+            .is_empty(),
+        "aucun épisode en ERROR pour une course perdue : {:?}",
+        logs.lines(tracing::Level::ERROR, "Resync échoué")
+    );
+    assert!(
+        logs.lines(tracing::Level::DEBUG, "Resync échoué — jeton")
+            .is_empty(),
+        "aucun épisode en DEBUG non plus : {:?}",
+        logs.lines(tracing::Level::DEBUG, "Resync échoué — jeton")
+    );
+    // L'abandon de l'appel, lui, reste tracé.
+    assert_eq!(
+        logs.messages(tracing::Level::DEBUG, "Resync échoué, abandon de l'appel"),
+        vec![
+            "❌ Resync échoué, abandon de l'appel Hub",
+            "❌ Resync échoué, abandon de l'appel Hub (multipart)",
+            "❌ Resync échoué, abandon de l'appel",
+        ],
+        "chaque appel abandonné laisse sa trace DEBUG"
+    );
     assert_eq!(
         logs.lines(
             tracing::Level::DEBUG,
@@ -2801,6 +2820,469 @@ async fn test_caller_resync_race_does_not_log_episode() {
         3,
         "chaque course perdue laisse sa trace DEBUG"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Conclusion d'un 401, pour un appel applicatif comme pour un mint : le
+// coupe-circuit s'arme, un seul ERROR informatif par épisode (cause réelle du
+// resync + délai armé), `CooldownUntil` dès qu'un cooldown est armé.
+// ---------------------------------------------------------------------------
+
+/// Libellés de cause du journal d'épisode — parité stricte des libellés du
+/// socle Python (`_RESYNC_CAUSES`).
+const CAUSE_REFUSED: &str = "ré-inscription refusée par le Hub : identifiants M2M orphelins";
+const CAUSE_IGNORED: &str = "ré-inscription ignorée (dernière tentative il y a moins de 30 s)";
+const CAUSE_IMPOSSIBLE: &str = "ré-inscription impossible (Hub injoignable ou erreur réseau)";
+const CAUSE_FAILED: &str = "ré-inscription en échec (statut inattendu du Hub)";
+
+/// Message d'épisode : « jeton M2M refusé (401), <cause> ; nouvelle
+/// tentative dans Ns ».
+fn dead_end_message(cause: &str, delay_s: u64) -> String {
+    format!(
+        "❌ Resync échoué — jeton M2M refusé (401), {cause} ; \
+         nouvelle tentative dans {delay_s}s"
+    )
+}
+
+/// Ré-inscription refusée par un Hub strict (401 « Token M2M requis pour
+/// réinscrire cette application »).
+fn register_refused() -> ResponseTemplate {
+    ResponseTemplate::new(401)
+        .set_body_json(json!({"detail": "Token M2M requis pour réinscrire cette application"}))
+}
+
+/// Réponse de ré-inscription laissée « en vol » par le Hub maquetté : le temps
+/// d'agir pendant le resync qu'elle conclut.
+fn register_refused_in_flight() -> ResponseTemplate {
+    register_refused().set_delay(RESYNC_IN_FLIGHT)
+}
+
+/// Maquettes d'un épisode commencé par un appel applicatif : le jeton minte
+/// (l'app détient un jeton en cache), tout appel applicatif répond 401 ;
+/// `register` conclut le resync (`responder`).
+async fn mount_app_call_episode(
+    server: &MockServer,
+    clock: &MockClock,
+    responder: impl Respond + 'static,
+) {
+    mount_seq(
+        server,
+        "POST",
+        "/api/auth/token",
+        SeqResponder::new(vec![], token_ok(clock, "tok-ok", 30)),
+    )
+    .await;
+    for (verb, route) in [
+        ("GET", "/api/thing"),
+        ("POST", "/api/blob"),
+        ("GET", "/api/ping"),
+    ] {
+        mount_seq(
+            server,
+            verb,
+            route,
+            SeqResponder::new(vec![], ResponseTemplate::new(401)),
+        )
+        .await;
+    }
+    mount_seq(
+        server,
+        "GET",
+        "/api/apps/discover",
+        SeqResponder::new(
+            vec![],
+            ResponseTemplate::new(200).set_body_json(json!({
+                "shared_services": [{"slug": "svc-a", "api_url": server.uri()}],
+            })),
+        ),
+    )
+    .await;
+    Mock::given(method("POST"))
+        .and(path("/api/apps/register"))
+        .respond_with(responder)
+        .mount(server)
+        .await;
+}
+
+fn empty_upload() -> MultipartUpload {
+    MultipartUpload {
+        file_field: "file".to_string(),
+        file_name: "backup_x.zip".to_string(),
+        file_content_type: "application/zip".to_string(),
+        file_bytes: Vec::new(),
+        fields: Vec::new(),
+    }
+}
+
+#[tokio::test]
+async fn test_caller_dead_end_arms_and_logs_informative_error() {
+    // Épisode commencé par un appel applicatif : un 401 d'appel suivi d'une
+    // ré-inscription refusée conclut comme un jeton refusé — coupe-circuit
+    // armé, un seul ERROR, informatif (cause + délai armé). L'abandon de
+    // l'appel n'est plus qu'une trace DEBUG.
+    let server = MockServer::start().await;
+    let s = setup(&server).await;
+    mount_app_call_episode(
+        &server,
+        &s.clock,
+        SeqResponder::new(vec![], register_refused()),
+    )
+    .await;
+    assert_eq!(s.m2m.get_token().await.expect("jeton en cache"), "tok-ok");
+    let logs = LogCapture::start();
+    let call = "/api/thing";
+    let timeout = Duration::from_secs(30);
+    assert!(s
+        .m2m
+        .call_hub_endpoint(call, "GET", timeout, Some("user-tok"), None)
+        .await
+        .is_none());
+
+    assert_eq!(
+        logs.messages(tracing::Level::ERROR, "Resync échoué"),
+        vec![dead_end_message(CAUSE_REFUSED, 15)],
+        "un seul ERROR, informatif"
+    );
+    assert_eq!(
+        logs.messages(tracing::Level::DEBUG, "abandon de l'appel"),
+        vec!["❌ Resync échoué, abandon de l'appel Hub"],
+        "l'abandon de l'appel passe en DEBUG"
+    );
+    // Coupe-circuit armé : plus d'appel réseau, l'échéance est rendue.
+    assert_eq!(
+        remaining_secs(&s, s.m2m.get_token().await.expect_err("cooldown armé")),
+        15
+    );
+    assert_eq!(hits(&server, "/api/thing").await, 1);
+    assert!(s.m2m.is_m2m_unavailable());
+
+    // La répétition ne rajoute ni ERROR ni strike : cooldown déjà armé, une
+    // trace DEBUG de non-ré-armement.
+    assert!(s
+        .m2m
+        .call_hub_endpoint(call, "GET", timeout, Some("user-tok"), None)
+        .await
+        .is_none());
+    assert_eq!(
+        logs.messages(tracing::Level::ERROR, "Resync échoué").len(),
+        1,
+        "toujours un seul ERROR"
+    );
+    assert!(
+        logs.messages(tracing::Level::DEBUG, "Resync échoué — jeton")
+            .is_empty(),
+        "l'épisode n'est pas répété"
+    );
+    assert_eq!(
+        logs.lines(tracing::Level::DEBUG, "Coupe-circuit M2M déjà armé")
+            .len(),
+        1,
+        "une trace de non-ré-armement"
+    );
+    assert_eq!(
+        remaining_secs(&s, s.m2m.get_token().await.expect_err("cooldown")),
+        15,
+        "pas de second strike : le délai annoncé est resté juste"
+    );
+}
+
+#[tokio::test]
+async fn test_error_cause_reflects_resync_outcome() {
+    // Le message d'épisode porte la cause réelle de l'échec du resync, et non
+    // toujours « ré-inscription refusée ».
+    let refused = dead_end_message(CAUSE_REFUSED, 15);
+
+    // Refusée : le Hub répond 401 à la ré-inscription.
+    let server = MockServer::start().await;
+    let s = setup(&server).await;
+    dead_end_mocks(&server).await;
+    let logs = LogCapture::start();
+    let _ = s.m2m.get_token().await;
+    assert_eq!(
+        logs.messages(tracing::Level::ERROR, "Resync échoué"),
+        vec![refused.clone()],
+        "ré-inscription refusée"
+    );
+
+    // Ignorée : récupération réussie mais jeton encore refusé au retry —
+    // le second resync, une seconde après la première tentative, tombe
+    // sous le throttle de 30 s.
+    let server = MockServer::start().await;
+    let s = setup(&server).await;
+    mount_seq(
+        &server,
+        "POST",
+        "/api/auth/token",
+        SeqResponder::new(vec![], ResponseTemplate::new(401)),
+    )
+    .await;
+    mount_seq(
+        &server,
+        "POST",
+        "/api/apps/register",
+        SeqResponder::new(
+            vec![],
+            ResponseTemplate::new(200).set_body_json(json!({
+                "is_new": false,
+                "credentials": {"client_id": "cid-healed", "client_secret": "sec-healed"},
+            })),
+        ),
+    )
+    .await;
+    let logs = LogCapture::start();
+    let _ = s.m2m.get_token().await;
+    assert_eq!(
+        logs.messages(tracing::Level::ERROR, "Resync échoué"),
+        vec![dead_end_message(CAUSE_IGNORED, 15)],
+        "ré-inscription ignorée (throttle)"
+    );
+
+    // Impossible : le Hub ferme la connexion sur la ré-inscription.
+    let server = MockServer::start().await;
+    let s = setup(&server).await;
+    mount_seq(
+        &server,
+        "POST",
+        "/api/auth/token",
+        SeqResponder::new(vec![], ResponseTemplate::new(401)),
+    )
+    .await;
+    Mock::given(method("POST"))
+        .and(path("/api/apps/register"))
+        .respond_with_err(|_: &Request| {
+            std::io::Error::new(
+                std::io::ErrorKind::ConnectionReset,
+                "connexion réinitialisée par le Hub",
+            )
+        })
+        .mount(&server)
+        .await;
+    let logs = LogCapture::start();
+    let _ = s.m2m.get_token().await;
+    assert_eq!(
+        logs.messages(tracing::Level::ERROR, "Resync échoué"),
+        vec![dead_end_message(CAUSE_IMPOSSIBLE, 15)],
+        "Hub injoignable"
+    );
+
+    // Échec : le Hub répond un autre statut (503)…
+    let server = MockServer::start().await;
+    let s = setup(&server).await;
+    mount_seq(
+        &server,
+        "POST",
+        "/api/auth/token",
+        SeqResponder::new(vec![], ResponseTemplate::new(401)),
+    )
+    .await;
+    mount_seq(
+        &server,
+        "POST",
+        "/api/apps/register",
+        SeqResponder::new(vec![], ResponseTemplate::new(503)),
+    )
+    .await;
+    let logs = LogCapture::start();
+    let _ = s.m2m.get_token().await;
+    assert_eq!(
+        logs.messages(tracing::Level::ERROR, "Resync échoué"),
+        vec![dead_end_message(CAUSE_FAILED, 15)],
+        "statut inattendu"
+    );
+
+    // …ou une réponse incohérente (200 illisible).
+    let server = MockServer::start().await;
+    let s = setup(&server).await;
+    mount_seq(
+        &server,
+        "POST",
+        "/api/auth/token",
+        SeqResponder::new(vec![], ResponseTemplate::new(401)),
+    )
+    .await;
+    mount_seq(
+        &server,
+        "POST",
+        "/api/apps/register",
+        SeqResponder::new(
+            vec![],
+            ResponseTemplate::new(200).set_body_string("pas-du-json"),
+        ),
+    )
+    .await;
+    let logs = LogCapture::start();
+    let _ = s.m2m.get_token().await;
+    assert_eq!(
+        logs.messages(tracing::Level::ERROR, "Resync échoué"),
+        vec![dead_end_message(CAUSE_FAILED, 15)],
+        "réponse incohérente"
+    );
+}
+
+#[tokio::test]
+async fn test_concurrent_callers_arm_once_and_announce_armed_delay() {
+    // Deux appels applicatifs refusés en même temps : leurs resync échouent
+    // tous les deux. Le premier arme le coupe-circuit ; le second ne rajoute
+    // ni strike ni ERROR, et annonce le délai du cooldown en cours.
+    let server = MockServer::start().await;
+    let s = setup(&server).await;
+    mount_app_call_episode(
+        &server,
+        &s.clock,
+        SeqResponder::new(vec![], register_refused_in_flight()),
+    )
+    .await;
+    assert_eq!(s.m2m.get_token().await.expect("jeton en cache"), "tok-ok");
+    let logs = LogCapture::start();
+    let timeout = Duration::from_secs(30);
+    let upload = empty_upload();
+    let (first, second) = tokio::join!(
+        s.m2m
+            .call_hub_endpoint("/api/thing", "GET", timeout, Some("user-tok"), None),
+        s.m2m
+            .call_hub_endpoint_multipart("/api/blob", "POST", timeout, Some("user-tok"), &upload,),
+    );
+    assert!(first.is_none() && second.is_none());
+    assert_eq!(
+        hits(&server, "/api/apps/register").await,
+        2,
+        "les deux resync ont été tentés"
+    );
+
+    // Un seul armement : palier 1, un seul ERROR — il annonce le délai
+    // réellement armé (15 s, et non les 30 s d'un second strike).
+    assert_eq!(
+        remaining_secs(&s, s.m2m.get_token().await.expect_err("cooldown armé")),
+        15,
+        "un seul strike"
+    );
+    assert_eq!(
+        logs.messages(tracing::Level::ERROR, "Resync échoué"),
+        vec![dead_end_message(CAUSE_REFUSED, 15)],
+        "un seul ERROR, porteur du délai armé"
+    );
+    // Le second appel ne répète pas l'épisode : ni strike ni nouvel ERROR,
+    // une trace DEBUG de non-ré-armement seulement.
+    assert!(
+        logs.messages(tracing::Level::DEBUG, "Resync échoué — jeton")
+            .is_empty(),
+        "pas de répétition de l'épisode en DEBUG : {:?}",
+        logs.messages(tracing::Level::DEBUG, "Resync échoué — jeton")
+    );
+    let traces = logs.messages(tracing::Level::DEBUG, "Coupe-circuit M2M déjà armé");
+    assert_eq!(traces.len(), 1, "une trace de non-ré-armement : {traces:?}");
+    assert!(
+        traces[0].starts_with("⏸️ Coupe-circuit M2M déjà armé (jusqu'à ")
+            && traces[0].ends_with(") — pas de ré-armement, pas de nouvel ERROR"),
+        "trace de non-ré-armement : {}",
+        traces[0]
+    );
+
+    // Un seul strike initial : à l'échéance, le refus suivant monte au palier
+    // 2 (30 s), pas au palier 3.
+    s.clock.advance(Duration::from_secs(16));
+    let _ = s
+        .m2m
+        .call_hub_endpoint("/api/thing", "GET", timeout, Some("user-tok"), None)
+        .await;
+    assert_eq!(
+        remaining_secs(&s, s.m2m.get_token().await.expect_err("cooldown")),
+        30,
+        "le second strike arrive ici, pas avant"
+    );
+}
+
+#[tokio::test]
+async fn test_call_discovered_service_returns_cooldown_until_when_armed() {
+    // Règle de variante : un cooldown est armé à l'issue de l'appel, c'est
+    // lui que rend l'appel — service découvert compris.
+    let server = MockServer::start().await;
+    let s = setup(&server).await;
+    mount_app_call_episode(
+        &server,
+        &s.clock,
+        SeqResponder::new(vec![], register_refused()),
+    )
+    .await;
+    assert_eq!(s.m2m.get_token().await.expect("jeton en cache"), "tok-ok");
+
+    let err = s
+        .m2m
+        .call_discovered_service(
+            "svc-a",
+            "/api/ping",
+            "GET",
+            Duration::from_secs(30),
+            ResponseFormat::Json,
+            None,
+        )
+        .await
+        .expect_err("401 puis ré-inscription refusée");
+    assert!(
+        matches!(err, M2mError::CooldownUntil { .. }),
+        "CooldownUntil attendu : c'est le cooldown armé que rend l'appel, obtenu {err:?}"
+    );
+    assert_eq!(remaining_secs(&s, err), 15, "cooldown armé au palier 1");
+    assert!(s.m2m.dead_end_logged());
+    assert!(s.m2m.is_m2m_unavailable());
+}
+
+#[tokio::test]
+async fn test_max_attempts_branch_returns_cooldown_until_when_armed() {
+    // Trois récupérations réussies, chacune suivie d'un jeton encore refusé
+    // (échanges si lents que chaque retry franchit le throttle de resync) :
+    // au 4ᵉ refus, plus de resync — le coupe-circuit conclut, et c'est son
+    // échéance que rend l'appel.
+    let server = MockServer::start().await;
+    let mock = Arc::new(MockClock::new(fixed_epoch()));
+    let slow = Arc::new(SlowHubClock {
+        inner: mock.clone(),
+    });
+    let s = setup_with_clock(&server, true, slow, mock).await;
+    mount_seq(
+        &server,
+        "POST",
+        "/api/auth/token",
+        SeqResponder::new(vec![], ResponseTemplate::new(401)),
+    )
+    .await;
+    mount_seq(
+        &server,
+        "POST",
+        "/api/apps/register",
+        SeqResponder::new(
+            vec![],
+            ResponseTemplate::new(200).set_body_json(json!({
+                "is_new": false,
+                "credentials": {"client_id": "cid-healed", "client_secret": "sec-healed"},
+            })),
+        ),
+    )
+    .await;
+    let logs = LogCapture::start();
+
+    let err = s.m2m.get_token().await.expect_err("4ᵉ refus");
+    assert!(
+        matches!(err, M2mError::CooldownUntil { .. }),
+        "CooldownUntil attendu : c'est le cooldown armé que rend l'appel, obtenu {err:?}"
+    );
+    assert_eq!(remaining_secs(&s, err), 15, "cooldown armé au palier 1");
+    assert_eq!(
+        hits(&server, "/api/apps/register").await,
+        3,
+        "trois récupérations, plus de resync au 4ᵉ refus"
+    );
+    assert_eq!(
+        hits(&server, "/api/auth/token").await,
+        7,
+        "quatre refus et trois mints de récupération"
+    );
+    assert_eq!(
+        logs.messages(tracing::Level::ERROR, "Resync échoué"),
+        vec![dead_end_message("max tentatives de resync atteint (3)", 15)],
+        "un seul ERROR, informatif"
+    );
+    assert!(s.m2m.is_m2m_unavailable());
 }
 
 // ---------------------------------------------------------------------------

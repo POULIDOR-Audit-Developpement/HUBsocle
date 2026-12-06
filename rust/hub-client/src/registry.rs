@@ -61,20 +61,27 @@ pub const REGISTER_LOCK_FILE_NAME: &str = ".hub_register.lock";
 /// Cooldown entre resyncs automatiques (401) — parité `_auto_resync`.
 pub const RESYNC_COOLDOWN_SECONDS: i64 = 30;
 
-/// Issue d'un resync automatique ([`Registry::auto_resync_detailed`]). Le coupe-circuit
-/// de l'impasse 401 (`m2m`) doit distinguer un resync *ignoré* — aucun appel
-/// réseau, rien de nouveau à espérer avant 30 s — d'un resync *tenté puis
-/// refusé*, qui arme le cooldown de son palier.
+/// Issue d'un resync automatique ([`Registry::auto_resync_detailed`]) —
+/// parité `_ResyncOutcome` du socle Python. Le journal d'impasse de `m2m` en
+/// tire la cause de l'échec — resync *ignoré* (aucun appel réseau), *refusé*
+/// par le Hub, *impossible* (Hub injoignable) ou *en échec* (autre statut) —
+/// jamais un « rattrapage-tout » : la cause annoncée est celle de l'échec
+/// réel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ResyncOutcome {
     /// Credentials récupérées (rotation côté Hub, adoption du fichier
     /// partagé, fallback legacy).
     Recovered,
-    /// Resync ignoré, sans appel réseau : cooldown de 30 s non écoulé depuis
-    /// la dernière tentative.
+    /// Resync ignoré, sans appel réseau : cooldown M2M actif (garde de
+    /// `m2m`) ou moins de 30 s depuis la dernière tentative.
     Throttled,
-    /// Resync tenté et refusé : impasse (jeton 401, puis ré-inscription 401),
-    /// Hub injoignable…
+    /// Ré-inscription tentée et refusée par le Hub (401 « Token M2M requis
+    /// pour réinscrire cette application ») : signature de l'impasse — jeton
+    /// 401, puis ré-inscription 401.
+    Refused,
+    /// Ré-inscription tentée, Hub injoignable (erreur réseau).
+    Unreachable,
+    /// Ré-inscription tentée, autre statut — ou réponse incohérente.
     Failed,
 }
 
@@ -889,7 +896,8 @@ impl Registry {
     /// point d'entrée de la récupération offert à `m2m`, qui garde le
     /// coupe-circuit avant de l'appeler. Parité `_auto_resync` (throttle de
     /// 30 s, invalidation du token, puis [`Registry::recover_credentials`]) ;
-    /// le booléen de parité est `M2M::auto_resync`, côté garde.
+    /// le booléen historique n'a pas d'équivalent Rust : `m2m` consomme
+    /// directement l'issue détaillée.
     pub(crate) async fn auto_resync_detailed(&self) -> ResyncOutcome {
         if let Some(last) = *self.lock_last_resync_attempt() {
             let elapsed_ms = (self.clock.now_utc() - last).num_milliseconds();
@@ -905,12 +913,16 @@ impl Registry {
         self.invalidate_cached_token();
         match self.recover_credentials().await {
             Ok(_) => ResyncOutcome::Recovered,
-            Err(_) => {
-                // Resync tenté et refusé : poser l'horodatage de tentative,
+            Err(err) => {
+                // Resync tenté et en échec : poser l'horodatage de tentative,
                 // le cooldown de 30 s s'applique enfin (il n'était posé que
                 // sur un succès — le chemin en échec repartait à chaque appel).
                 *self.lock_last_resync_attempt() = Some(self.clock.now_utc());
-                ResyncOutcome::Failed
+                match err {
+                    RegistryError::HubUnreachable(_) => ResyncOutcome::Unreachable,
+                    RegistryError::RegisterFailed { status: 401 } => ResyncOutcome::Refused,
+                    _ => ResyncOutcome::Failed,
+                }
             }
         }
     }
