@@ -16,9 +16,10 @@
 //!   passe le coupe-circuit (`M2M::auto_resync`) ;
 //! - relecture locale du fichier partagé
 //!   ([`M2M::adopt_shared_credentials_if_changed`]) : sans réseau, JAMAIS
-//!   throttlée — à chaque tick de [`M2M::wait_until_ready`] et dans la garde
-//!   du cooldown de [`M2M::get_token`] ; une réparation poussée par le Hub
-//!   est adoptée en 15 s et lève le coupe-circuit ;
+//!   throttlée — à chaque tick de [`M2M::wait_until_ready`], puis par la
+//!   veille [`M2M::watch_shared_credentials`] une fois le canal établi, et
+//!   dans la garde du cooldown de [`M2M::get_token`] ; une réparation poussée
+//!   par le Hub est adoptée en 15 s et lève le coupe-circuit ;
 //! - 403 « Service account désactivé » (app `pending` sur Hub strict, ou SA
 //!   suspendu) → credentials CONSERVÉES, aucune réinscription (le Hub
 //!   répondrait 401 « Token M2M requis pour réinscrire » → perte définitive,
@@ -87,8 +88,9 @@ pub const M2M_403_COOLDOWN_MAX_S: u64 = 300;
 /// (incident du 06/12/2026 : 3 804 erreurs 401 sur une seule app).
 pub const M2M_401_BACKOFF_STEPS_S: [u64; 8] = [15, 30, 60, 120, 300, 600, 1200, 1800];
 
-/// Cadence de re-sonde M2M ([`M2M::wait_until_ready`], parité
-/// `hub_reconnection_loop`) : pour une app enregistrée, la boucle Python fait
+/// Cadence de re-sonde M2M ([`M2M::wait_until_ready`] et la veille
+/// [`M2M::watch_shared_credentials`], parité `hub_reconnection_loop`) : pour
+/// une app enregistrée, la boucle Python fait
 /// `attempt = 0 if hub_client.is_registered` → palier minimal constant
 /// (`_BACKOFF_STEPS[0]` = 15 s), sans montée en palier. Aucun appel réseau
 /// pendant un cooldown : [`M2M::get_token`] répond `CooldownUntil` sans
@@ -890,6 +892,47 @@ impl M2M {
                         return Err(M2mError::Shutdown);
                     }
                 }
+            }
+        }
+    }
+
+    // -- veille locale du fichier partagé -----------------------------------
+
+    /// Veille locale du fichier partagé — parité du tick de
+    /// `hub_reconnection_loop` une fois le canal M2M établi : toutes les
+    /// [`M2M_REPROBE_INTERVAL_S`], le fichier est relu
+    /// ([`M2M::adopt_shared_credentials_if_changed`]) ; une réparation poussée
+    /// par le Hub est adoptée en 15 s, quel que soit le palier du coupe-circuit.
+    /// Aucun appel réseau. Lancée par le lifespan (`app::register_task`) au
+    /// premier jeton 200 ; rend la main sur shutdown (même `select!` que
+    /// [`M2M::wait_until_ready`]).
+    ///
+    /// La veille n'attend que l'horloge injectée : une horloge de test doit
+    /// suspendre réellement ses `sleep` — sinon la veille tourne à vide (en
+    /// rendant quand même la main au runtime à chaque tour).
+    pub async fn watch_shared_credentials(&self, mut shutdown: tokio::sync::watch::Receiver<bool>) {
+        // Arrêt déjà demandé : rien à veiller.
+        if *shutdown.borrow_and_update() {
+            return;
+        }
+        loop {
+            // Rend la main au runtime à chaque tour : la veille n'a aucun
+            // appel réseau pour la suspendre, et une horloge de test au sleep
+            // instantané monopoliserait sinon son thread (runtime mono-thread
+            // gelé, shutdown compris).
+            tokio::task::yield_now().await;
+            self.adopt_shared_credentials_if_changed().await;
+            tokio::select! {
+                () = self.clock.sleep(Duration::from_secs(M2M_REPROBE_INTERVAL_S)) => {}
+                changed = shutdown.changed() => {
+                    // Sender droppé ou flag posé → arrêt immédiat.
+                    if changed.is_err() || *shutdown.borrow_and_update() {
+                        return;
+                    }
+                }
+            }
+            if *shutdown.borrow_and_update() {
+                return;
             }
         }
     }

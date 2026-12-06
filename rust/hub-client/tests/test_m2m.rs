@@ -13,7 +13,7 @@ use std::fs;
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -26,6 +26,7 @@ use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 use hub_client::config::Config;
 use hub_client::m2m::{
     user_token_context, GuaranteeSink, M2mError, MultipartUpload, ResponseFormat, M2M,
+    M2M_REPROBE_INTERVAL_S,
 };
 use hub_client::registry::{Clock, MockClock, Registry, RegistryError};
 
@@ -264,6 +265,82 @@ impl Clock for JitterClock {
     }
 }
 
+/// Horloge virtuelle « suspendante » pour les boucles sans fin : `now` n'avance
+/// que sur [`ManualClock::advance`], et [`Clock::sleep`] rend réellement la
+/// main au runtime jusqu'à ce que l'horloge atteigne l'échéance (le
+/// [`MockClock`], au sleep instantané, ferait tourner une boucle sans appel
+/// réseau à vide). [`ManualClock::wait_sleeps`] attend que `n` sleep aient été
+/// demandés : l'instant exact où la boucle se met en attente.
+struct ManualClock {
+    inner: Arc<MockClock>,
+    /// Compteur de réveils : avancé par `advance`, attendu par les sleepers.
+    wakeups: tokio::sync::watch::Sender<u64>,
+    /// Compteur de sleep demandés (synchronisation test ↔ boucle).
+    sleep_calls: tokio::sync::watch::Sender<u64>,
+    sleeps: Mutex<Vec<Duration>>,
+}
+
+impl ManualClock {
+    fn new(inner: Arc<MockClock>) -> ManualClock {
+        ManualClock {
+            inner,
+            wakeups: tokio::sync::watch::channel(0).0,
+            sleep_calls: tokio::sync::watch::channel(0).0,
+            sleeps: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Avance l'horloge virtuelle et réveille les sleepers.
+    fn advance(&self, duration: Duration) {
+        self.inner.advance(duration);
+        self.wakeups.send_modify(|n| *n += 1);
+    }
+
+    /// Attend que `n` appels à [`Clock::sleep`] aient été faits.
+    async fn wait_sleeps(&self, n: u64) {
+        let mut calls = self.sleep_calls.subscribe();
+        while *calls.borrow_and_update() < n {
+            if calls.changed().await.is_err() {
+                return;
+            }
+        }
+    }
+
+    /// Durées demandées à [`Clock::sleep`], dans l'ordre.
+    fn requested_sleeps(&self) -> Vec<Duration> {
+        self.sleeps
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+}
+
+impl Clock for ManualClock {
+    fn now_utc(&self) -> DateTime<Utc> {
+        self.inner.now_utc()
+    }
+
+    fn sleep(&self, duration: Duration) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+        let mut wakeups = self.wakeups.subscribe();
+        let inner = self.inner.clone();
+        let deadline =
+            inner.now_utc() + chrono::Duration::milliseconds(duration.as_millis() as i64);
+        self.sleeps
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(duration);
+        self.sleep_calls.send_modify(|n| *n += 1);
+        Box::pin(async move {
+            while inner.now_utc() < deadline {
+                // À chaque réveil, l'horloge décide : échéance atteinte ou non.
+                if wakeups.changed().await.is_err() {
+                    return;
+                }
+            }
+        })
+    }
+}
+
 /// M2M avec credentials pré-chargées (fichier version courante → cache-hit
 /// register : aucun appel réseau avant le mint).
 async fn setup(server: &MockServer) -> Setup {
@@ -274,6 +351,25 @@ async fn setup(server: &MockServer) -> Setup {
 /// `.hub_credentials`, mémoire vide). `jitter = Some(f)` : horloge virtuelle à
 /// gigue forcée `f` — [`Setup::clock`] reste le `MockClock` sous-jacent.
 async fn setup_with(server: &MockServer, credentials: bool, jitter: Option<f64>) -> Setup {
+    let mock = Arc::new(MockClock::new(fixed_epoch()));
+    let clock: Arc<dyn Clock> = match jitter {
+        Some(factor) => Arc::new(JitterClock {
+            inner: mock.clone(),
+            factor,
+        }),
+        None => mock.clone(),
+    };
+    setup_with_clock(server, credentials, clock, mock).await
+}
+
+/// `clock` : horloge injectée dans Registry et M2M ; `clock_mock` : le
+/// [`MockClock`] exposé par [`Setup::clock`] (`advance`, `recorded_sleeps`).
+async fn setup_with_clock(
+    server: &MockServer,
+    credentials: bool,
+    clock: Arc<dyn Clock>,
+    clock_mock: Arc<MockClock>,
+) -> Setup {
     let dir = tempfile::tempdir().expect("tempdir");
     let cfg = test_config(&server.uri());
     if credentials {
@@ -283,14 +379,6 @@ async fn setup_with(server: &MockServer, credentials: bool, jitter: Option<f64>)
         )
         .expect("credentials préchargées");
     }
-    let mock = Arc::new(MockClock::new(fixed_epoch()));
-    let clock: Arc<dyn Clock> = match jitter {
-        Some(factor) => Arc::new(JitterClock {
-            inner: mock.clone(),
-            factor,
-        }),
-        None => mock.clone(),
-    };
     let registry = Arc::new(
         Registry::new(Arc::new(cfg.clone()))
             .with_storage_dir(dir.path().to_path_buf())
@@ -305,7 +393,7 @@ async fn setup_with(server: &MockServer, credentials: bool, jitter: Option<f64>)
     Setup {
         m2m,
         registry,
-        clock: mock,
+        clock: clock_mock,
         sink,
         dir: dir.path().to_path_buf(),
         _dir: dir,
@@ -1615,6 +1703,139 @@ async fn test_wait_until_ready_adopts_pushed_credentials() {
         s.clock.recorded_sleeps(),
         vec![Duration::from_secs(15)],
         "adoption au tick suivant : un seul tick d'attente, aucun backoff de retry"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Veille locale du fichier partagé après le premier jeton 200 : toutes les
+// M2M_REPROBE_INTERVAL_S, le fichier est relu — une réparation poussée par le
+// Hub est adoptée en 15 s, quel que soit le palier du coupe-circuit
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn test_watch_adopts_pushed_credentials_within_one_tick() {
+    // Aucune maquette : tout appel réseau serait une 404 tracée.
+    let server = MockServer::start().await;
+    let mock = Arc::new(MockClock::new(fixed_epoch()));
+    let manual = Arc::new(ManualClock::new(mock.clone()));
+    let s = setup_with_clock(&server, true, manual.clone(), mock).await;
+    // Credentials chargées en mémoire, comme après le register de démarrage.
+    s.registry
+        .register()
+        .await
+        .expect("register : cache-hit fichier");
+    let secret_in_memory = || {
+        s.registry
+            .credentials()
+            .map(|credentials| credentials.client_secret)
+    };
+    assert_eq!(secret_in_memory().as_deref(), Some("sec-1"));
+
+    let (tx, rx) = tokio::sync::watch::channel(false);
+    let m2m = s.m2m.clone();
+    let watch = tokio::spawn(async move { m2m.watch_shared_credentials(rx).await });
+    // La veille s'est mise en attente jusqu'à son prochain tick.
+    manual.wait_sleeps(1).await;
+    let tick = Duration::from_secs(M2M_REPROBE_INTERVAL_S);
+    assert_eq!(manual.requested_sleeps(), vec![tick], "cadence du tick");
+
+    // Le Hub pousse un secret réparé (annexe A) : rien avant le tick suivant.
+    push_secret(&s, "sec-2");
+    assert_eq!(
+        secret_in_memory().as_deref(),
+        Some("sec-1"),
+        "pas d'adoption avant le tick"
+    );
+
+    // Un tick plus tard : adopté.
+    manual.advance(tick);
+    manual.wait_sleeps(2).await;
+    assert_eq!(
+        secret_in_memory().as_deref(),
+        Some("sec-2"),
+        "adopté en un tick"
+    );
+    assert_eq!(
+        manual.requested_sleeps(),
+        vec![tick, tick],
+        "un seul tick entre la poussée et l'adoption"
+    );
+    assert!(
+        server
+            .received_requests()
+            .await
+            .expect("requêtes enregistrées")
+            .is_empty(),
+        "la veille est purement locale : aucun appel réseau"
+    );
+
+    // Le shutdown met fin à la veille.
+    tx.send(true).expect("shutdown");
+    tokio::time::timeout(Duration::from_secs(5), watch)
+        .await
+        .expect("la veille s'arrête au shutdown")
+        .expect("tâche de veille");
+    manual.advance(tick);
+    tokio::task::yield_now().await;
+    assert_eq!(
+        manual.requested_sleeps().len(),
+        2,
+        "plus aucun tick après le shutdown"
+    );
+}
+
+#[test]
+fn test_watch_never_monopolizes_its_runtime() {
+    // Horloge de test au sleep instantané (MockClock) : la veille, qui n'a
+    // aucun appel réseau pour la suspendre, doit néanmoins rendre la main au
+    // runtime à chaque tour — sinon elle monopolise son thread (runtime
+    // mono-thread : gel de l'application de test, shutdown compris).
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cfg = test_config("http://127.0.0.1:9");
+    let clock = Arc::new(MockClock::new(fixed_epoch()));
+    let registry = Arc::new(
+        Registry::new(Arc::new(cfg.clone()))
+            .with_storage_dir(dir.path().to_path_buf())
+            .with_clock(clock.clone()),
+    );
+    let m2m = M2M::new(Arc::new(cfg), registry).with_clock(clock);
+    let (tx, rx) = tokio::sync::watch::channel(false);
+    let sentinel_ran = Arc::new(AtomicBool::new(false));
+    let watch_returned = Arc::new(AtomicBool::new(false));
+
+    // Thread dédié + runtime mono-thread : la sentinelle ne peut s'exécuter
+    // que si la veille rend la main.
+    let sentinel = sentinel_ran.clone();
+    let returned = watch_returned.clone();
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime dédié");
+        runtime.block_on(async move {
+            tokio::spawn(async move {
+                sentinel.store(true, Ordering::SeqCst);
+            });
+            m2m.watch_shared_credentials(rx).await;
+        });
+        returned.store(true, Ordering::SeqCst);
+    });
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !sentinel_ran.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        sentinel_ran.load(Ordering::SeqCst),
+        "la veille doit rendre la main au runtime à chaque tour"
+    );
+
+    tx.send(true).expect("shutdown");
+    while !watch_returned.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        watch_returned.load(Ordering::SeqCst),
+        "le shutdown met fin à la veille"
     );
 }
 
