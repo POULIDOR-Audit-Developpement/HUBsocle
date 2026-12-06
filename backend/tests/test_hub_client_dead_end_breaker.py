@@ -306,3 +306,36 @@ async def test_unregistered_dead_end_hook_is_not_called(dead_end_client):
         hub_client_module._dead_end_hooks.clear()
     assert started == []
     hub_client_module.unregister_dead_end_hook(hook)   # double retrait : no-op
+
+
+# ---------------------------------------------------------------
+# Deux comportements de la spec que le throttle de resync masquait
+# (revue finale : mutants survivants). Les assertions portent sur les
+# appels réseau, jamais sur la variable interne.
+# ---------------------------------------------------------------
+
+async def test_auto_resync_guard_blocks_network_even_inside_resync_throttle(dead_end_client):
+    """La garde de `_auto_resync` (aucun réseau pendant le cooldown M2M)
+    tient seule. Tant que le throttle de resync de 30 s est actif, il
+    masque son absence : ici il est levé, le cooldown M2M reste."""
+    calls: list = []
+    with _with_transport(_mk_transport(calls, {"token": 401})):
+        assert await hub_client.get_m2m_token() is None          # impasse : cooldown M2M posé
+        assert hub_client._m2m_cooldown_until is not None
+        hub_client._last_resync_attempt = None                  # throttle de resync levé, cooldown M2M conservé
+        before = list(calls)
+        assert await hub_client._auto_resync() is False
+    assert calls == before, "aucun appel réseau pendant le cooldown M2M"
+
+
+async def test_failed_resync_timestamps_attempt_so_next_try_is_single_mint(dead_end_client):
+    """Un resync en échec est horodaté. Le cooldown M2M du palier 1 (15 s)
+    expire avant le throttle de resync (30 s) : le cycle suivant est donc
+    un mint seul, sans ré-inscription."""
+    calls: list = []
+    with _with_transport(_mk_transport(calls, {"token": 401})):
+        assert await hub_client.get_m2m_token() is None          # impasse
+        hub_client._m2m_cooldown_until = None                    # le cooldown M2M expire, pas le throttle de resync
+        before = len(calls)
+        assert await hub_client.get_m2m_token() is None
+    assert [path for path, _ in calls[before:]] == ["/api/auth/token"], "un seul mint, aucun register"
