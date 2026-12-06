@@ -13,7 +13,7 @@ from pydantic.fields import FieldInfo
 from hub_socle.config import Settings, get_settings, APP_VERSION
 from hub_socle.database import Base, apply_migrations, close_db, init_db
 from hub_socle.auth import hub_auth
-from hub_socle.hub_client import hub_client
+from hub_socle.hub_client import hub_client, register_dead_end_hook
 from hub_socle.outbox import outbox_service
 from hub_socle.cert_sync import cert_sync_loop
 from hub_socle.routes import core as core_routes
@@ -100,6 +100,13 @@ async def hub_reconnection_loop():
     is_shared) est repoussé UNE fois (HubClient.sync_declared_state) : il n'a
     pas pu partir au register, la poussée M2M étant alors refusée. Sans
     cela, rien n'est déclaré au Hub avant un redémarrage de l'app.
+
+    Chaque tour commence par une relecture LOCALE du fichier d'identifiants
+    partagé (HubClient.adopt_shared_credentials_if_changed) : jamais
+    throttlée, aucun appel réseau. Une réparation poussée par le Hub est
+    ainsi adoptée en 15 s, quel que soit le palier du coupe-circuit (spec
+    2026-12-06 §6.6). L'espacement des appels réseau, lui, est porté par le
+    coupe-circuit du client.
     """
     attempt = 0  # échecs consécutifs depuis le dernier enregistrement réussi
     m2m_refused = False  # True quand un mint a été refusé depuis le dernier mint 200
@@ -107,6 +114,9 @@ async def hub_reconnection_loop():
         try:
             await asyncio.sleep(
                 _BACKOFF_STEPS[min(attempt, len(_BACKOFF_STEPS) - 1)])
+            # Tick local : relire le fichier partagé avant de décider d'un
+            # appel réseau (lecture seule, jamais throttlée).
+            hub_client.adopt_shared_credentials_if_changed()
             if not hub_client.is_registered:
                 logger.info("🔄 Hub non enregistré, tentative de reconnexion...")
                 if await hub_client.register():
@@ -133,6 +143,24 @@ async def hub_reconnection_loop():
             break
         except Exception as e:
             logger.debug(f"Erreur boucle reconnexion: {e}")
+
+
+def start_reconnection_loop(app: FastAPI) -> bool:
+    """Lance la boucle de reconnexion Hub, ou la relance si elle est terminée.
+
+    La boucle ne tournait qu'au démarrage et s'arrête au premier succès. Le
+    coupe-circuit M2M la relance quand il s'arme (hook inscrit au lifespan) :
+    une app saine au boot dont le secret tourne plus tard garde ainsi son
+    tick de 15 s — relecture du fichier partagé — quel que soit le palier
+    (spec 2026-12-06 §6.6).
+
+    Retourne True si une tâche a été créée, False si la boucle tournait déjà.
+    """
+    task = getattr(app.state, "hub_reconnect_task", None)
+    if task is not None and not task.done():
+        return False
+    app.state.hub_reconnect_task = asyncio.create_task(hub_reconnection_loop())
+    return True
 
 
 async def _boot_m2m_probe(*, registered: bool, is_shared: bool) -> tuple[int, bool]:
@@ -230,6 +258,14 @@ def create_app(
         app.state.hub_reconnect_task = None
         if not registered or not hub_auth._jwks_available or not m2m_ok:
             app.state.hub_reconnect_task = asyncio.create_task(hub_reconnection_loop())
+
+        # La boucle s'arrête au premier succès : le coupe-circuit M2M la
+        # relance quand il s'arme (jeton 401, ré-inscription refusée), pour
+        # que l'app garde son tick de 15 s (relecture du fichier partagé).
+        async def _restart_on_dead_end() -> None:
+            start_reconnection_loop(app)
+
+        register_dead_end_hook(_restart_on_dead_end)
         async def _outbox_auth_provider(slug: str) -> dict:
             token = await hub_client.get_m2m_token()
             return {"Authorization": f"Bearer {token}", "X-Slug": slug} if token else {}

@@ -22,7 +22,7 @@ import time
 import uuid
 from contextlib import contextmanager
 from contextvars import ContextVar
-from typing import Optional, List, Dict
+from typing import Optional, List, Dict, Awaitable, Callable
 
 # fcntl n'est pas disponible sur Windows — fallback sans file locking
 try:
@@ -163,6 +163,23 @@ _M2M_JITTER_RATIO: float = 0.2
 def _apply_jitter(seconds: float) -> float:
     """`seconds` perturbé de ± _M2M_JITTER_RATIO (parité jitter_factor de la crate Rust)."""
     return seconds * (1 + random.uniform(-_M2M_JITTER_RATIO, _M2M_JITTER_RATIO))
+
+
+# Hooks d'armement du coupe-circuit de l'impasse M2M : appelés chaque fois que
+# la branche 401 en échec pose un cooldown (jamais pendant le cooldown qui
+# suit). La boucle de reconnexion de l'app (hub_socle.app) s'y inscrit : elle
+# ne tournait qu'au démarrage et s'arrête au premier succès, or une app saine
+# au boot dont le secret tourne plus tard doit garder son tick de 15 s
+# (relecture du fichier partagé — spec 2026-12-06 §6.6).
+_dead_end_hooks: List[Callable[[], Awaitable[None]]] = []
+
+
+def register_dead_end_hook(hook: Callable[[], Awaitable[None]]) -> None:
+    """Abonne `hook` (asynchrone, sans argument) à l'armement du coupe-circuit
+    de l'impasse M2M. Chaque hook est appelé dans un try/except : une erreur
+    ne casse ni les hooks suivants ni le client."""
+    _dead_end_hooks.append(hook)
+
 
 # Durée de cache pour les services découverts (en secondes)
 DISCOVERED_SERVICES_CACHE_TTL = 60
@@ -500,6 +517,20 @@ class HubClient:
             return
         self._dead_end_logged = True
         logger.error(message)
+
+    async def _fire_dead_end_hooks(self) -> None:
+        """Prévient les hooks enregistrés que le coupe-circuit vient de s'armer.
+
+        Chaque hook est isolé (try/except) : un hook défaillant ne casse ni
+        les suivants ni le client. Une annulation de la tâche appelante
+        (CancelledError) n'est jamais avalée.
+        """
+        for hook in list(_dead_end_hooks):
+            try:
+                await hook()
+            except Exception as e:
+                logger.warning(
+                    f"⚠️ Hook d'impasse M2M en erreur ({type(e).__name__}: {e})")
 
     def _load_credentials_from_env(self) -> bool:
         """Charge les credentials M2M depuis les variables d'environnement si fournies.
@@ -1296,6 +1327,7 @@ class HubClient:
                     min(self._m2m_401_strikes - 1, len(_M2M_401_BACKOFF_STEPS_S) - 1)])
                 self._m2m_cooldown_until = datetime.now(timezone.utc) + timedelta(seconds=cooldown_s)
                 self._m2m_unavailable = True
+                await self._fire_dead_end_hooks()
                 return None
             
             elif response.status_code == 403:

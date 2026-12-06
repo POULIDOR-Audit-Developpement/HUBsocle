@@ -239,3 +239,52 @@ async def test_dead_end_error_is_rearmed_after_adoption(dead_end_client, tmp_pat
         assert await hub_client.get_m2m_token() is None
     errors = [r for r in caplog.records if r.levelno == logging.ERROR and "Resync échoué" in r.getMessage()]
     assert len(errors) == 2
+
+
+# ---------------------------------------------------------------
+# Hooks : la boucle de reconnexion est relancée quand le coupe-circuit s'arme
+# ---------------------------------------------------------------
+
+async def test_dead_end_hook_restarts_reconnection_loop(dead_end_client):
+    calls: list = []
+    started: list = []
+
+    async def hook():
+        started.append("started")
+
+    hub_client_module._dead_end_hooks.clear()
+    hub_client_module.register_dead_end_hook(hook)
+    try:
+        with _with_transport(_mk_transport(calls, {"token": 401})):
+            assert await hub_client.get_m2m_token() is None
+            assert await hub_client.get_m2m_token() is None   # cooldown : le hook n'est pas rappelé
+            _time_passes(hub_client)
+            assert await hub_client.get_m2m_token() is None
+    finally:
+        hub_client_module._dead_end_hooks.clear()
+    assert started == ["started", "started"]
+
+
+async def test_dead_end_hook_error_does_not_break_client_nor_next_hook(dead_end_client):
+    """Chaque hook est isolé : un hook qui lève ne casse ni le client (le
+    coupe-circuit s'arme quand même) ni les hooks suivants."""
+    calls: list = []
+    started: list = []
+
+    async def failing_hook():
+        raise RuntimeError("hook cassé")
+
+    async def hook():
+        started.append("started")
+
+    hub_client_module._dead_end_hooks.clear()
+    hub_client_module.register_dead_end_hook(failing_hook)
+    hub_client_module.register_dead_end_hook(hook)
+    try:
+        with _with_transport(_mk_transport(calls, {"token": 401})):
+            assert await hub_client.get_m2m_token() is None
+    finally:
+        hub_client_module._dead_end_hooks.clear()
+    assert started == ["started"]
+    assert hub_client._m2m_401_strikes == 1
+    assert _cooldown_s(hub_client) == pytest.approx(15, abs=1)
