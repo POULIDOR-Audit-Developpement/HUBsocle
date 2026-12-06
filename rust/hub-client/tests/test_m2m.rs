@@ -1617,16 +1617,21 @@ async fn test_adopt_fills_empty_memory_without_network() {
 /// secret est refusé (401 « Identifiants service account invalides »). L'état
 /// du Hub et le fichier poussé s'accordent par construction — pas de course
 /// entre deux maquettes du même chemin (wiremock 0.6 : à priorité égale, la
-/// PREMIÈRE maquette montée l'emporte).
+/// PREMIÈRE maquette montée l'emporte). `valid_secret` est mutable : le test
+/// peut faire tourner le secret côté Hub en cours de scénario.
 struct SecretGate {
-    valid_secret: String,
+    valid_secret: Arc<Mutex<String>>,
     token: ResponseTemplate,
 }
 
 impl Respond for SecretGate {
     fn respond(&self, request: &Request) -> ResponseTemplate {
-        if form_value(&request.body, "client_secret").as_deref() == Some(self.valid_secret.as_str())
-        {
+        let valid_secret = self
+            .valid_secret
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if form_value(&request.body, "client_secret").as_deref() == Some(valid_secret.as_str()) {
             self.token.clone()
         } else {
             ResponseTemplate::new(401)
@@ -1644,7 +1649,7 @@ async fn test_wait_until_ready_adopts_pushed_credentials() {
     Mock::given(method("POST"))
         .and(path("/api/auth/token"))
         .respond_with(SecretGate {
-            valid_secret: "sec-2".to_string(),
+            valid_secret: Arc::new(Mutex::new("sec-2".to_string())),
             token: token_ok(&s.clock, "tok-ok", 28),
         })
         .mount(&server)
@@ -1766,7 +1771,7 @@ async fn test_watch_adopts_pushed_credentials_within_one_tick() {
             .await
             .expect("requêtes enregistrées")
             .is_empty(),
-        "la veille est purement locale : aucun appel réseau"
+        "canal sain : la veille ne fait aucun appel réseau"
     );
 
     // Le shutdown met fin à la veille.
@@ -1837,6 +1842,214 @@ fn test_watch_never_monopolizes_its_runtime() {
         watch_returned.load(Ordering::SeqCst),
         "le shutdown met fin à la veille"
     );
+}
+
+/// Compte les requêtes reçues par le Hub maquetté sur `route`.
+async fn hits(server: &MockServer, route: &str) -> usize {
+    received_at(server, route).await.len()
+}
+
+#[tokio::test]
+async fn test_watch_retries_mint_at_cooldown_expiry_without_app_call() {
+    // Jeton : 200 au démarrage, puis toujours refusé ; ré-inscription :
+    // toujours refusée.
+    let server = MockServer::start().await;
+    let mock = Arc::new(MockClock::new(fixed_epoch()));
+    let manual = Arc::new(ManualClock::new(mock.clone()));
+    let s = setup_with_clock(&server, true, manual.clone(), mock).await;
+    mount_seq(
+        &server,
+        "POST",
+        "/api/auth/token",
+        SeqResponder::new(
+            vec![token_ok(&s.clock, "tok-ok", 30)],
+            ResponseTemplate::new(401),
+        ),
+    )
+    .await;
+    mount_seq(
+        &server,
+        "POST",
+        "/api/apps/register",
+        SeqResponder::new(vec![], ResponseTemplate::new(401)),
+    )
+    .await;
+    s.registry
+        .register()
+        .await
+        .expect("register : cache-hit fichier");
+    let token = "/api/auth/token";
+    let register = "/api/apps/register";
+    let tick = Duration::from_secs(M2M_REPROBE_INTERVAL_S);
+
+    // App saine au démarrage.
+    assert_eq!(s.m2m.get_token().await.expect("premier jeton"), "tok-ok");
+    assert!(!s.m2m.is_m2m_unavailable());
+    let (tx, rx) = tokio::sync::watch::channel(false);
+    let m2m = s.m2m.clone();
+    let watch = tokio::spawn(async move { m2m.watch_shared_credentials(rx).await });
+    manual.wait_sleeps(1).await;
+
+    // Impasse tardive (le secret a tourné côté Hub) : premier refus sur un
+    // appel applicatif, une fois le cache du jeton expiré.
+    manual.advance(Duration::from_secs(30 * 60));
+    assert!(
+        matches!(
+            s.m2m.get_token().await.expect_err("impasse"),
+            M2mError::CooldownUntil { .. }
+        ),
+        "coupe-circuit armé"
+    );
+    assert!(s.m2m.is_m2m_unavailable());
+    assert_eq!(
+        hits(&server, token).await,
+        3,
+        "démarrage + mint + mint de resync"
+    );
+    assert_eq!(hits(&server, register).await, 1);
+    // Tick de la veille à l'instant du refus : cooldown actif, rien.
+    manual.wait_sleeps(2).await;
+    assert_eq!(hits(&server, token).await, 3);
+
+    // Plus aucun appel applicatif : la veille seule retente, à l'échéance de
+    // chaque palier du coupe-circuit.
+    // Palier 1 (15 s) écoulé : mint refusé, resync ignoré (30 s) → palier 2.
+    manual.advance(tick);
+    manual.wait_sleeps(3).await;
+    assert_eq!(hits(&server, token).await, 4, "la veille retente le mint");
+    assert_eq!(hits(&server, register).await, 1);
+    // Palier 2 (30 s) écoulé : impasse complète (2 mints, 1 ré-inscription).
+    manual.advance(Duration::from_secs(30));
+    manual.wait_sleeps(4).await;
+    assert_eq!(hits(&server, token).await, 6);
+    assert_eq!(hits(&server, register).await, 2);
+    // Palier 3 (60 s) écoulé : 3ᵉ ré-inscription reçue par le Hub.
+    manual.advance(Duration::from_secs(60));
+    manual.wait_sleeps(5).await;
+    assert_eq!(
+        hits(&server, register).await,
+        3,
+        "3 ré-inscriptions, dont 2 par la veille seule"
+    );
+    assert_eq!(hits(&server, token).await, 8);
+
+    // Aucune boucle rapide : pendant le palier 4 (120 s), chaque tick de la
+    // veille reste local.
+    for sleeps in 6..=12 {
+        manual.advance(tick);
+        manual.wait_sleeps(sleeps).await;
+        assert_eq!(hits(&server, token).await, 8, "tick {sleeps} : cooldown");
+        assert_eq!(hits(&server, register).await, 3, "tick {sleeps} : cooldown");
+    }
+    manual.advance(tick);
+    manual.wait_sleeps(13).await;
+    assert_eq!(
+        hits(&server, token).await,
+        10,
+        "échéance du palier 4 : la veille retente"
+    );
+    assert_eq!(hits(&server, register).await, 4);
+    assert!(s.m2m.is_m2m_unavailable(), "toujours en impasse");
+    assert!(
+        manual.requested_sleeps().iter().all(|sleep| *sleep == tick),
+        "un seul essai par tick : {:?}",
+        manual.requested_sleeps()
+    );
+
+    tx.send(true).expect("shutdown");
+    tokio::time::timeout(Duration::from_secs(5), watch)
+        .await
+        .expect("la veille s'arrête au shutdown")
+        .expect("tâche de veille");
+}
+
+#[tokio::test]
+async fn test_watch_mints_after_push_so_hub_sees_recovery() {
+    // Hub : un seul secret reconnu (mutable : rotation en cours de scénario) ;
+    // ré-inscription toujours refusée.
+    let server = MockServer::start().await;
+    let mock = Arc::new(MockClock::new(fixed_epoch()));
+    let manual = Arc::new(ManualClock::new(mock.clone()));
+    let s = setup_with_clock(&server, true, manual.clone(), mock).await;
+    let valid_secret = Arc::new(Mutex::new("sec-1".to_string()));
+    Mock::given(method("POST"))
+        .and(path("/api/auth/token"))
+        .respond_with(SecretGate {
+            valid_secret: valid_secret.clone(),
+            token: token_ok(&s.clock, "tok-ok", 30),
+        })
+        .mount(&server)
+        .await;
+    mount_seq(
+        &server,
+        "POST",
+        "/api/apps/register",
+        SeqResponder::new(vec![], ResponseTemplate::new(401)),
+    )
+    .await;
+    s.registry
+        .register()
+        .await
+        .expect("register : cache-hit fichier");
+    let token = "/api/auth/token";
+    let register = "/api/apps/register";
+    let tick = Duration::from_secs(M2M_REPROBE_INTERVAL_S);
+
+    // App saine au démarrage.
+    assert_eq!(s.m2m.get_token().await.expect("premier jeton"), "tok-ok");
+    let (tx, rx) = tokio::sync::watch::channel(false);
+    let m2m = s.m2m.clone();
+    let watch = tokio::spawn(async move { m2m.watch_shared_credentials(rx).await });
+    manual.wait_sleeps(1).await;
+
+    // Le secret tourne côté Hub : l'app est refusée (premier refus sur un
+    // appel applicatif, une fois le cache expiré).
+    *valid_secret
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = "sec-2".to_string();
+    manual.advance(Duration::from_secs(30 * 60));
+    assert!(
+        matches!(
+            s.m2m.get_token().await.expect_err("impasse"),
+            M2mError::CooldownUntil { .. }
+        ),
+        "coupe-circuit armé"
+    );
+    manual.wait_sleeps(2).await;
+
+    // Le Hub pousse le secret réparé (annexe A) : au tick suivant la veille
+    // adopte ET mint — le Hub voit le rétablissement (`last_used_at`).
+    push_secret(&s, "sec-2");
+    manual.advance(tick);
+    manual.wait_sleeps(3).await;
+    let mints = received_at(&server, token).await;
+    assert_eq!(
+        mints.len(),
+        4,
+        "démarrage + refus + resync + mint de la veille"
+    );
+    assert_eq!(
+        sent_secret(mints.last().expect("mint")).as_deref(),
+        Some("sec-2"),
+        "le mint porte le secret poussé"
+    );
+    assert!(!s.m2m.is_m2m_unavailable(), "canal M2M rétabli");
+    assert_eq!(hits(&server, register).await, 1, "aucune ré-inscription");
+
+    // Canal rétabli : la veille ne fait plus aucun appel réseau.
+    manual.advance(tick);
+    manual.wait_sleeps(4).await;
+    assert_eq!(
+        hits(&server, token).await,
+        4,
+        "saine : aucun mint depuis la veille"
+    );
+
+    tx.send(true).expect("shutdown");
+    tokio::time::timeout(Duration::from_secs(5), watch)
+        .await
+        .expect("la veille s'arrête au shutdown")
+        .expect("tâche de veille");
 }
 
 // ---------------------------------------------------------------------------

@@ -21,7 +21,8 @@
 //!   200 elle lance la **veille locale du fichier partagé**
 //!   ([`crate::m2m::M2M::watch_shared_credentials`], tâche distincte) : le
 //!   fichier est relu toutes les 15 s, une réparation poussée par le Hub est
-//!   adoptée quel que soit le palier du coupe-circuit ; (cert_sync hors
+//!   adoptée quel que soit le palier du coupe-circuit, et le mint est retenté
+//!   à l'échéance de chaque palier tant que le canal est refusé ; (cert_sync hors
 //!   périmètre v1, reconnexion JWKS déléguée à HubAuth).
 //! - [`stop_lifespan`] : arrêt des boucles, stop worker, purge outbox
 //!   best-effort, fermeture du pool (parité shutdown create_app).
@@ -231,7 +232,9 @@ pub async fn run_lifespan(
 /// sans retarder le register ni le rejoué, et que le démarrage n'attend pas
 /// (cette tâche de fond n'est rejointe qu'à l'arrêt, par
 /// [`stop_lifespan`]). Sa `JoinHandle` est attendue ici : l'arrêt reste
-/// propre, la veille s'arrête avec les autres boucles.
+/// propre, la veille s'arrête avec les autres boucles. Canal M2M refusé plus
+/// tard (secret tourné, impasse) : la veille retente le mint à l'échéance de
+/// chaque palier du coupe-circuit, sans appel applicatif.
 ///
 /// Si un mint a été refusé avant ce 200 (`recovered`), la poussée faite au
 /// register était partie sans token : l'état déclaré (deps + is_shared) est

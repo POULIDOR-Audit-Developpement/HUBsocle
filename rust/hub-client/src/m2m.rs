@@ -19,7 +19,9 @@
 //!   throttlée — à chaque tick de [`M2M::wait_until_ready`], puis par la
 //!   veille [`M2M::watch_shared_credentials`] une fois le canal établi, et
 //!   dans la garde du cooldown de [`M2M::get_token`] ; une réparation poussée
-//!   par le Hub est adoptée en 15 s et lève le coupe-circuit ;
+//!   par le Hub est adoptée en 15 s et lève le coupe-circuit ; la veille
+//!   retente le mint à l'échéance de chaque palier tant que le canal est
+//!   refusé ;
 //! - 403 « Service account désactivé » (app `pending` sur Hub strict, ou SA
 //!   suspendu) → credentials CONSERVÉES, aucune réinscription (le Hub
 //!   répondrait 401 « Token M2M requis pour réinscrire » → perte définitive,
@@ -903,7 +905,11 @@ impl M2M {
     /// [`M2M_REPROBE_INTERVAL_S`], le fichier est relu
     /// ([`M2M::adopt_shared_credentials_if_changed`]) ; une réparation poussée
     /// par le Hub est adoptée en 15 s, quel que soit le palier du coupe-circuit.
-    /// Aucun appel réseau. Lancée par le lifespan (`app::register_task`) au
+    /// Canal refusé ([`M2M::is_m2m_unavailable`]), la veille retente en plus
+    /// le mint ([`M2M::get_token`]) : sans aucun réseau pendant le cooldown,
+    /// donc à l'échéance de chaque palier du coupe-circuit — jamais plus
+    /// vite. Le mint 200 qui suit une adoption signale le rétablissement au
+    /// Hub (`last_used_at`). Lancée par le lifespan (`app::register_task`) au
     /// premier jeton 200 ; rend la main sur shutdown (même `select!` que
     /// [`M2M::wait_until_ready`]).
     ///
@@ -922,6 +928,25 @@ impl M2M {
             // gelé, shutdown compris).
             tokio::task::yield_now().await;
             self.adopt_shared_credentials_if_changed().await;
+            // Canal M2M refusé (401/403) : retenter le mint, comme la boucle
+            // Python relancée. `get_token` ne fait AUCUN réseau pendant le
+            // cooldown (`CooldownUntil`) : le rappel tombe à l'échéance de
+            // chaque palier du coupe-circuit, jamais plus vite. Un mint 200
+            // met à jour `last_used_at` côté Hub — c'est le critère de
+            // réussite de la réparation.
+            if self.is_m2m_unavailable() {
+                tokio::select! {
+                    result = self.get_token() => {
+                        let _ = result;
+                    }
+                    changed = shutdown.changed() => {
+                        // Sender droppé ou flag posé → arrêt immédiat.
+                        if changed.is_err() || *shutdown.borrow_and_update() {
+                            return;
+                        }
+                    }
+                }
+            }
             tokio::select! {
                 () = self.clock.sleep(Duration::from_secs(M2M_REPROBE_INTERVAL_S)) => {}
                 changed = shutdown.changed() => {
