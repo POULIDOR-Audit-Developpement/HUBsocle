@@ -13,10 +13,12 @@
 //!   : 409 / 200-sans-secret → re-register TRUSTED (même payload, mint SA) ;
 //!   trusted 200-sans-secret → fallback legacy `POST /api/apps/me/regenerate-secret`
 //!   (headers `X-Slug` + `X-Client-ID`) ; trusted 404 → purge + register frais ;
-//!   resync 401 → même chaîne avec cooldown 30 s (cf. `Registry::auto_resync`,
-//!   réservée à la caisse et consommée par `m2m` ; l'horodatage de tentative
-//!   est posé aussi sur un échec, et l'issue détaillée (`ResyncOutcome`)
-//!   alimente le coupe-circuit de l'impasse 401 côté `m2m`) ;
+//!   resync 401 → même chaîne avec cooldown 30 s (`Registry::auto_resync_detailed`,
+//!   réservée à la caisse et consommée par `m2m`, seul appelant : la garde du
+//!   coupe-circuit de l'impasse 401 vit en amont, côté `m2m` ; l'horodatage
+//!   de tentative est posé aussi sur un échec, et l'issue détaillée
+//!   (`ResyncOutcome`) alimente le journal d'impasse côté `m2m`) ; aucune
+//!   voie de resync du registry n'est publique ;
 //! - relecture locale du fichier partagé : adoption sans appel réseau quand
 //!   la mémoire est vide ou que le secret du fichier diffère — jamais
 //!   throttlée, consommée par `m2m` à chaque tick de re-sonde ;
@@ -59,7 +61,7 @@ pub const REGISTER_LOCK_FILE_NAME: &str = ".hub_register.lock";
 /// Cooldown entre resyncs automatiques (401) — parité `_auto_resync`.
 pub const RESYNC_COOLDOWN_SECONDS: i64 = 30;
 
-/// Issue d'un resync automatique ([`Registry::auto_resync`]). Le coupe-circuit
+/// Issue d'un resync automatique ([`Registry::auto_resync_detailed`]). Le coupe-circuit
 /// de l'impasse 401 (`m2m`) doit distinguer un resync *ignoré* — aucun appel
 /// réseau, rien de nouveau à espérer avant 30 s — d'un resync *tenté puis
 /// refusé*, qui arme le cooldown de son palier.
@@ -883,24 +885,11 @@ impl Registry {
         Ok(stored.credentials())
     }
 
-    /// Resynchronisation automatique sur secret invalide (401) : cooldown 30 s
-    /// anti-boucle, invalidation du token, puis re-register trusted (parité
-    /// `_auto_resync` → `_recover_credentials`). Réservée à la caisse : le
-    /// coupe-circuit de l'impasse 401 vit dans `M2M`, qui garde le cooldown
-    /// avant tout resync — un appel direct, hors de la caisse, le
-    /// contournerait. Ne pas repasser cette méthode `pub`.
-    ///
-    /// Sans appelant depuis que `m2m` consomme l'issue détaillée
-    /// ([`Registry::auto_resync_detailed`]) : conservée comme le booléen de
-    /// parité `_auto_resync`, à l'usage exclusif de la caisse.
-    #[allow(dead_code)]
-    pub(crate) async fn auto_resync(&self) -> bool {
-        matches!(self.auto_resync_detailed().await, ResyncOutcome::Recovered)
-    }
-
-    /// [`Registry::auto_resync`] avec son issue détaillée ([`ResyncOutcome`]) :
-    /// le coupe-circuit de `m2m` traite différemment un resync ignoré sans
-    /// réseau et un resync tenté puis refusé.
+    /// Resync automatique avec son issue détaillée ([`ResyncOutcome`]) : seul
+    /// point d'entrée de la récupération offert à `m2m`, qui garde le
+    /// coupe-circuit avant de l'appeler. Parité `_auto_resync` (throttle de
+    /// 30 s, invalidation du token, puis [`Registry::recover_credentials`]) ;
+    /// le booléen de parité est `M2M::auto_resync`, côté garde.
     pub(crate) async fn auto_resync_detailed(&self) -> ResyncOutcome {
         if let Some(last) = *self.lock_last_resync_attempt() {
             let elapsed_ms = (self.clock.now_utc() - last).num_milliseconds();
@@ -931,6 +920,12 @@ impl Registry {
     /// fallback legacy regenerate-secret ; 404 → purge + register frais.
     /// Parité `_recover_credentials`.
     ///
+    /// Réservée à la caisse : elle refait la ré-inscription sans la garde du
+    /// coupe-circuit de l'impasse 401 ni le throttle de 30 s, qui vivent en
+    /// amont ([`Registry::auto_resync_detailed`], sous la garde de `M2M`) —
+    /// publique, elle contournerait le coupe-circuit. Ne pas repasser cette
+    /// méthode `pub`.
+    ///
     /// Anti-course multi-instances : sous `resync_lock` ET après acquisition du
     /// flock fichier, RELIRE le fichier credentials partagé ; si le
     /// `client_secret` lu diffère de celui détenu en mémoire (une autre
@@ -938,7 +933,7 @@ impl Registry {
     /// AUCUN appel réseau (le re-register ré-émettrait un secret et
     /// invaliderait l'autre instance). Sinon (fichier = mémoire = secret
     /// périmé) → chaîne actuelle de rotation.
-    pub async fn recover_credentials(&self) -> Result<Credentials> {
+    pub(crate) async fn recover_credentials(&self) -> Result<Credentials> {
         // Lock anti-régénérations concurrentes (parité _resync_lock).
         let _guard = self.resync_lock.lock().await;
         debug!("🔐 Lock acquis pour régénération des credentials");
@@ -1472,25 +1467,190 @@ mod tests {
         assert_eq!(truncate_chars("ab", 10), "ab");
     }
 
+    // -- resync sous flock : adoption du fichier partagé sans réseau --------
+    // Déplacés de tests/test_registry.rs : `recover_credentials` est
+    // `pub(crate)`, un test d'intégration (hors caisse) ne peut plus l'appeler.
+
+    use std::fs;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    /// Config pointant vers le serveur wiremock (hub_api_internal_url = mock).
+    fn wiremock_config(server_uri: &str) -> Config {
+        let rest = server_uri.strip_prefix("http://").expect("uri http://");
+        let (host, port) = rest.rsplit_once(':').expect("host:port");
+        let pairs = [
+            ("APP_SLUG", "mon-app"),
+            ("HUB_INTERNAL_HOST", host),
+            ("HUB_API_PORT", port),
+        ];
+        Config::from_map(
+            &pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+        )
+    }
+
+    fn register_ok(client_id: &str, client_secret: &str, is_new: bool) -> ResponseTemplate {
+        ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "is_new": is_new,
+            "credentials": {"client_id": client_id, "client_secret": client_secret},
+        }))
+    }
+
+    /// Écrit le fichier partagé `cid\nsecret\n<version courante>`.
+    fn write_shared_credentials(
+        dir: &Path,
+        client_id: &str,
+        client_secret: &str,
+        cfg: &Config,
+    ) -> PathBuf {
+        let file = dir.join(".hub_credentials");
+        fs::write(
+            &file,
+            format!("{client_id}\n{client_secret}\n{}", cfg.app_version()),
+        )
+        .expect("écrire le fichier partagé");
+        file
+    }
+
+    /// Requêtes reçues par le Hub maquetté sur `route`.
+    async fn received_at(server: &MockServer, route: &str) -> Vec<wiremock::Request> {
+        server
+            .received_requests()
+            .await
+            .expect("requêtes enregistrées")
+            .into_iter()
+            .filter(|r| r.url.path() == route)
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn test_recover_adopts_fresher_shared_credentials() {
+        // Storage partagé : nos credentials A sont chargées, puis une autre
+        // instance (worker) a resync avant nous → le fichier contient B.
+        // recover_credentials() doit ADOPTER B sans AUCUN appel réseau (le
+        // re-register ré-émettrait un secret et invaliderait l'autre instance).
+        let server = MockServer::start().await;
+        // Aucune route montée : tout POST qui passerait le filet échouerait le test.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg = wiremock_config(&server.uri());
+        write_shared_credentials(dir.path(), "cid-a", "sec-a", &cfg);
+        let registry =
+            Registry::new(Arc::new(cfg.clone())).with_storage_dir(dir.path().to_path_buf());
+        registry.register().await.expect("cache-hit register (A)");
+
+        // L'autre instance a réécrit le fichier partagé (credentials B).
+        let shared = write_shared_credentials(dir.path(), "cid-b", "sec-b", &cfg);
+
+        let creds = registry
+            .recover_credentials()
+            .await
+            .expect("adoption du fichier partagé");
+        assert_eq!(creds.client_id, "cid-b", "credentials B adoptées");
+        assert_eq!(creds.client_secret, "sec-b");
+        let cached = registry.credentials().expect("état mémoire");
+        assert_eq!(cached.client_id, "cid-b", "mémoire mise à jour vers B");
+        assert_eq!(cached.client_secret, "sec-b");
+
+        assert!(
+            server
+                .received_requests()
+                .await
+                .expect("requêtes enregistrées")
+                .is_empty(),
+            "AUCUN appel réseau lors d'une adoption"
+        );
+        // Fichier intact (adoption sans réécriture).
+        assert_eq!(
+            fs::read_to_string(&shared).expect("lire fichier partagé"),
+            format!("cid-b\nsec-b\n{}", cfg.app_version())
+        );
+    }
+
+    #[tokio::test]
+    async fn test_recover_rotates_when_file_unchanged() {
+        // Fichier = mémoire = A (secret périmé partout) → chaîne actuelle :
+        // re-register → credentials mises à jour depuis la réponse (non-régression).
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/auth/token"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"access_token": "tok-recover"})),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/api/apps/register"))
+            .respond_with(register_ok("cid-new", "sec-new", false))
+            .mount(&server)
+            .await;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg = wiremock_config(&server.uri());
+        write_shared_credentials(dir.path(), "cid-a", "sec-a", &cfg);
+        let registry =
+            Registry::new(Arc::new(cfg.clone())).with_storage_dir(dir.path().to_path_buf());
+        registry.register().await.expect("cache-hit register (A)");
+
+        let creds = registry
+            .recover_credentials()
+            .await
+            .expect("rotation sur fichier inchangé");
+        assert_eq!(creds.client_id, "cid-new");
+        assert_eq!(creds.client_secret, "sec-new");
+
+        let registers = received_at(&server, "/api/apps/register").await;
+        assert_eq!(
+            registers.len(),
+            1,
+            "exactement 1 POST register (chaîne actuelle)"
+        );
+        // Parité enforced : le re-register porte le token SA minté au passage.
+        let auth = registers[0]
+            .headers
+            .get("authorization")
+            .and_then(|v| v.to_str().ok());
+        assert_eq!(auth, Some("Bearer tok-recover"));
+        assert_eq!(
+            fs::read_to_string(dir.path().join(".hub_credentials")).expect("lire"),
+            format!("cid-new\nsec-new\n{}", cfg.app_version()),
+            "credentials mises à jour dans le fichier"
+        );
+    }
+
     #[test]
-    fn test_auto_resync_is_not_public() {
-        // Verrou d'API : `Registry::auto_resync` reste `pub(crate)`. Public,
-        // un appelant de la caisse contourne le coupe-circuit de l'impasse
-        // 401, qui vit dans `M2M` (garde du cooldown avant tout resync) —
-        // seule voie de resync offerte hors du module. Seule une définition
-        // compte : les lignes de commentaire sont ignorées.
-        let definition = include_str!("registry.rs")
+    fn test_recover_credentials_is_not_public() {
+        // Verrou d'API : aucune voie de resync du registry n'est publique.
+        // `recover_credentials` refait la ré-inscription sans la garde du
+        // coupe-circuit ni le throttle de 30 s, qui vivent dans `M2M` —
+        // publique, elle contournerait le coupe-circuit de l'impasse 401.
+        // Toute définition d'une fonction de resync ou de récupération doit
+        // donc être `pub(crate)` au plus large. Seules les définitions
+        // comptent : les lignes de commentaire sont ignorées.
+        let resync_definitions: Vec<&str> = include_str!("registry.rs")
             .lines()
             .map(str::trim_start)
-            .find(|line| {
-                !line.starts_with("//")
-                    && line.starts_with("pub")
-                    && line.contains("fn auto_resync(")
+            .filter(|line| !line.starts_with("//"))
+            .filter(|line| line.starts_with("pub"))
+            .filter(|line| {
+                let name = line.split("fn ").nth(1).unwrap_or_default();
+                name.starts_with("recover_") || name.starts_with("auto_resync")
             })
-            .expect("`Registry::auto_resync` existe");
+            .collect();
         assert!(
-            definition.starts_with("pub(crate)"),
-            "visibilité attendue `pub(crate)`, obtenue : {definition}"
+            resync_definitions
+                .iter()
+                .any(|line| line.contains("fn recover_credentials(")),
+            "le verrou doit voir la définition de `recover_credentials` : {resync_definitions:?}"
         );
+        for definition in resync_definitions {
+            assert!(
+                definition.starts_with("pub(crate)"),
+                "voie de resync publique, attendue `pub(crate)` au plus large : {definition}"
+            );
+        }
     }
 }

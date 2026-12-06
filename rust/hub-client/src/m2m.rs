@@ -639,8 +639,9 @@ impl M2M {
     /// Resync automatique gardé par le coupe-circuit — parité `_auto_resync`
     /// doté de son garde-fou : [`ResyncOutcome::Throttled`] sans aucun appel
     /// réseau tant que le cooldown (401/403) est actif ; sinon délègue à
-    /// [`Registry::auto_resync`]. Couvre aussi les voies de resync directes de
-    /// `call_hub_endpoint`/`call_discovered_service`.
+    /// [`Registry::auto_resync_detailed`] (le throttle de 30 s y est appliqué).
+    /// Couvre aussi les voies de resync des appels (`call_hub_endpoint`,
+    /// `call_discovered_service`) : c'est la seule porte de resync de `M2M`.
     async fn auto_resync_attempt(&self) -> ResyncOutcome {
         // Copie de l'échéance : le garde du mutex est libéré avant tout `await`.
         let cooldown_until = *self.lock_cooldown();
