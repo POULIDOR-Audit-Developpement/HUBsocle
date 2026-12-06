@@ -37,3 +37,22 @@ test-contract: ## Suite de contrat backend-agnostique (CONTRACT_BASE_URL + CONTR
 		exit 0; \
 	fi; \
 	$(PYTHON) -m pytest tests/contract -v
+
+# ============================================================
+# Toolchain Rust du socle (rust/) — mêmes vérifications que le job `rust`
+# de la CI. Avant tout push sur le code Rust : `make rust-check` doit être
+# vert. Sous `-D warnings`, tout avertissement de clippy échoue la cible.
+# ============================================================
+
+.PHONY: rust-fmt rust-clippy rust-test rust-check
+
+rust-fmt: ## Vérifier le formatage du workspace Rust (rustfmt, rien n'est réécrit)
+	cd rust && cargo fmt --all --check
+
+rust-clippy: ## Clippy sur tout le workspace Rust — tout avertissement est une erreur
+	cd rust && cargo clippy --workspace --all-targets --locked -- -D warnings
+
+rust-test: ## Tests du workspace Rust (ceux à base de données se sautent sans DATABASE_URL)
+	cd rust && cargo test --workspace --locked
+
+rust-check: rust-fmt rust-clippy rust-test ## Les trois vérifications Rust, dans l'ordre — vert avant tout push
