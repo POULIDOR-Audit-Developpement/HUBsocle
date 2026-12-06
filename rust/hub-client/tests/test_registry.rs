@@ -622,93 +622,10 @@ async fn test_legacy_2_line_file_reregisters() {
 }
 
 // ---------------------------------------------------------------------------
-// Task 3 — resync sous flock : adoption du fichier partagé sans réseau
+// Task 3 — resync sous flock : adoption du fichier partagé sans réseau.
+// `recover_credentials` est `pub(crate)` : ses deux tests vivent dans le
+// module (src/registry.rs, tests unitaires).
 // ---------------------------------------------------------------------------
-
-#[tokio::test]
-async fn test_recover_adopts_fresher_shared_credentials() {
-    // Storage partagé : nos credentials A sont chargées, puis une autre
-    // instance (worker) a resync avant nous → le fichier contient B.
-    // recover_credentials() doit ADOPTER B sans AUCUN appel réseau (le
-    // re-register ré-émettrait un secret et invaliderait l'autre instance).
-    let server = MockServer::start().await;
-    // Aucune route montée : tout POST qui passerait le filet échouerait le test.
-    let dir = tempfile::tempdir().expect("tempdir");
-    let cfg = test_config(&server.uri(), &[]);
-    write_credentials_file(dir.path(), &format!("cid-a\nsec-a\n{}", cfg.app_version()));
-    let registry = registry_for(cfg.clone(), dir.path());
-    registry.register().await.expect("cache-hit register (A)");
-
-    // L'autre instance a réécrit le fichier partagé (credentials B).
-    let shared = dir.path().join(".hub_credentials");
-    fs::write(&shared, format!("cid-b\nsec-b\n{}", cfg.app_version()))
-        .expect("réécrire fichier partagé (B)");
-
-    let creds = registry
-        .recover_credentials()
-        .await
-        .expect("adoption du fichier partagé");
-    assert_eq!(creds.client_id, "cid-b", "credentials B adoptées");
-    assert_eq!(creds.client_secret, "sec-b");
-    let cached = registry.credentials().expect("état mémoire");
-    assert_eq!(cached.client_id, "cid-b", "mémoire mise à jour vers B");
-    assert_eq!(cached.client_secret, "sec-b");
-
-    assert!(
-        received(&server).await.is_empty(),
-        "AUCUN appel réseau lors d'une adoption (reçu {:?})",
-        received(&server)
-            .await
-            .iter()
-            .map(|r| r.url.path().to_string())
-            .collect::<Vec<_>>()
-    );
-    // Fichier intact (adoption sans réécriture).
-    assert_eq!(
-        fs::read_to_string(&shared).expect("lire fichier partagé"),
-        format!("cid-b\nsec-b\n{}", cfg.app_version())
-    );
-}
-
-#[tokio::test]
-async fn test_recover_rotates_when_file_unchanged() {
-    // Fichier = mémoire = A (secret périmé partout) → chaîne actuelle :
-    // re-register → credentials mises à jour depuis la réponse (non-régression).
-    let server = MockServer::start().await;
-    mount_token(
-        &server,
-        ResponseTemplate::new(200).set_body_json(json!({
-            "access_token": "tok-recover",
-            "expires_at": iso_now_plus(&MockClock::new(fixed_epoch()), 30),
-        })),
-    )
-    .await;
-    mount_register(&server, register_ok_template("cid-new", "sec-new", false)).await;
-
-    let dir = tempfile::tempdir().expect("tempdir");
-    let cfg = test_config(&server.uri(), &[]);
-    write_credentials_file(dir.path(), &format!("cid-a\nsec-a\n{}", cfg.app_version()));
-    let registry = registry_for(cfg.clone(), dir.path());
-    registry.register().await.expect("cache-hit register (A)");
-
-    let creds = registry
-        .recover_credentials()
-        .await
-        .expect("rotation sur fichier inchangé");
-    assert_eq!(creds.client_id, "cid-new");
-    assert_eq!(creds.client_secret, "sec-new");
-
-    assert_eq!(
-        received_at(&server, "/api/apps/register").await.len(),
-        1,
-        "exactement 1 POST register (chaîne actuelle)"
-    );
-    assert_eq!(
-        fs::read_to_string(dir.path().join(".hub_credentials")).expect("lire"),
-        format!("cid-new\nsec-new\n{}", cfg.app_version()),
-        "credentials mises à jour dans le fichier"
-    );
-}
 
 // ---------------------------------------------------------------------------
 // Task 4 — register idempotent : header + secret_rotated:false
