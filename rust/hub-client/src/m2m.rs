@@ -254,6 +254,10 @@ enum CallAbandon {
 /// worker outbox. `max_retries` : 10 par défaut côté socle.
 #[async_trait]
 pub trait GuaranteeSink: Send + Sync {
+    // Paramètres en parité un à un avec la méthode enqueue du socle Python.
+    // Trait public : regrouper ces arguments en struct serait une rupture
+    // d'API pour tout code qui l'implémente — dérogation locale au garde-fou.
+    #[allow(clippy::too_many_arguments)]
     async fn enqueue(
         &self,
         target_url: String,
