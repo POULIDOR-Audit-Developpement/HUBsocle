@@ -180,7 +180,7 @@ impl MockClock {
     /// Avance l'horloge virtuelle (simule l'écoulement sans attendre).
     pub fn advance(&self, duration: Duration) {
         let mut state = self.lock();
-        state.now = state.now + chrono::Duration::milliseconds(duration.as_millis() as i64);
+        state.now += chrono::Duration::milliseconds(duration.as_millis() as i64);
     }
 
     /// Durées demandées à [`Clock::sleep`] depuis la création (assert tests).
@@ -209,7 +209,7 @@ impl Clock for MockClock {
         {
             let mut state = self.lock();
             state.sleeps.push(duration);
-            state.now = state.now + chrono::Duration::milliseconds(duration.as_millis() as i64);
+            state.now += chrono::Duration::milliseconds(duration.as_millis() as i64);
         }
         Box::pin(async {})
     }
@@ -618,6 +618,9 @@ impl Registry {
     async fn acquire_register_lock(&self) -> RegisterLockGuard {
         let file = match std::fs::OpenOptions::new()
             .create(true)
+            // Fichier de lock : jamais vidé, un éventuel contenu est préservé
+            // (le comportement par défaut, rendu explicite).
+            .truncate(false)
             .write(true)
             .read(true)
             .open(self.lock_path())
@@ -1299,13 +1302,10 @@ pub fn resolve_storage_base() -> PathBuf {
 pub fn select_storage_dir(primary: PathBuf) -> PathBuf {
     if std::fs::create_dir_all(&primary).is_ok() {
         let probe = primary.join(format!(".storage_probe_{}", std::process::id()));
-        match std::fs::File::create(&probe) {
-            Ok(file) => {
-                drop(file);
-                let _ = std::fs::remove_file(&probe);
-                return primary;
-            }
-            Err(_) => {}
+        if let Ok(file) = std::fs::File::create(&probe) {
+            drop(file);
+            let _ = std::fs::remove_file(&probe);
+            return primary;
         }
     }
     warn!(
@@ -1405,14 +1405,14 @@ mod tests {
         for nanos in [0u32, 1, 200, 400, 999_999_999] {
             let factor = jitter_factor_from_nanos(nanos);
             assert!(
-                factor >= 0.8 && factor <= 1.2 + 1e-9,
+                (0.8..=1.2 + 1e-9).contains(&factor),
                 "facteur hors ± 20 % : {factor}"
             );
         }
         // Horloge réelle : la gigue vit sur SystemClock.
         let factor = SystemClock.jitter_factor();
         assert!(
-            factor >= 0.8 && factor <= 1.2 + 1e-9,
+            (0.8..=1.2 + 1e-9).contains(&factor),
             "SystemClock : {factor}"
         );
     }

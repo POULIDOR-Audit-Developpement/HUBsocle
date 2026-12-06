@@ -254,6 +254,10 @@ enum CallAbandon {
 /// worker outbox. `max_retries` : 10 par défaut côté socle.
 #[async_trait]
 pub trait GuaranteeSink: Send + Sync {
+    // Paramètres en parité un à un avec la méthode enqueue du socle Python.
+    // Trait public : regrouper ces arguments en struct serait une rupture
+    // d'API pour tout code qui l'implémente — dérogation locale au garde-fou.
+    #[allow(clippy::too_many_arguments)]
     async fn enqueue(
         &self,
         target_url: String,
@@ -333,7 +337,7 @@ impl Drop for UserTokenGuard {
                 let mut tokens = lock_task_tokens();
                 match self.previous.clone() {
                     Some(previous) => {
-                        tokens.insert(id.clone(), Some(previous));
+                        tokens.insert(*id, Some(previous));
                     }
                     None => {
                         tokens.remove(id);
@@ -358,7 +362,7 @@ impl Drop for UserTokenGuard {
 pub fn user_token_context(token: Option<String>) -> UserTokenGuard {
     match tokio::task::try_id() {
         Some(id) => {
-            let previous = lock_task_tokens().insert(id.clone(), token).flatten();
+            let previous = lock_task_tokens().insert(id, token).flatten();
             UserTokenGuard {
                 scope: TokenScope::Task(id),
                 previous,
@@ -1857,7 +1861,7 @@ impl M2M {
             );
             return None;
         };
-        match sink
+        let id = sink
             .enqueue(
                 target_url,
                 method,
@@ -1867,10 +1871,8 @@ impl M2M {
                 Some(auth_context),
                 OUTBOX_DEFAULT_MAX_RETRIES,
             )
-            .await
-        {
-            id => Some(id),
-        }
+            .await;
+        Some(id)
     }
 }
 

@@ -225,7 +225,7 @@ pub(crate) async fn restore_backup(
         .await
         .map_err(|err| RestoreError::Internal(err.to_string()))?;
 
-    let existing_tables = get_all_tables(&mut *tx)
+    let existing_tables = get_all_tables(&mut tx)
         .await
         .map_err(|err| RestoreError::Internal(err.to_string()))?;
     info!("📊 Tables existantes dans la base: {existing_tables:?}");
@@ -233,7 +233,7 @@ pub(crate) async fn restore_backup(
     // 7. Clear existing si demandé — ordre topologique INVERSE + savepoint
     //    par DELETE (backport app-exemple-e 0.4.1 : un parent supprimé avant
     //    ses enfants violait la FK et abortait toute la transaction).
-    let fk_deps = get_fk_dependencies(&mut *tx)
+    let fk_deps = get_fk_dependencies(&mut tx)
         .await
         .map_err(|err| RestoreError::Internal(err.to_string()))?;
 
@@ -256,7 +256,7 @@ pub(crate) async fn restore_backup(
         let mut sp_counter = SavepointCounter::default();
         for table in ordered_clear.iter().rev() {
             let sp_name = sp_counter.next_name();
-            if let Err(err) = super::savepoint_begin(&mut *tx, &sp_name).await {
+            if let Err(err) = super::savepoint_begin(&mut tx, &sp_name).await {
                 warnings.push(format!("Impossible de vider {table}: {err}"));
                 continue;
             }
@@ -265,7 +265,7 @@ pub(crate) async fn restore_backup(
                 .await
             {
                 Ok(_) => {
-                    if let Err(err) = super::savepoint_release(&mut *tx, &sp_name).await {
+                    if let Err(err) = super::savepoint_release(&mut tx, &sp_name).await {
                         warnings.push(format!("Impossible de vider {table}: {err}"));
                     } else {
                         info!("  🗑️ Table {table} vidée");
@@ -274,7 +274,7 @@ pub(crate) async fn restore_backup(
                 Err(err) => {
                     // SAVEPOINT obligatoire : sans lui, l'échec d'un DELETE
                     // aborterait la transaction entière (transaction préservée).
-                    if let Err(rb) = super::savepoint_rollback(&mut *tx, &sp_name).await {
+                    if let Err(rb) = super::savepoint_rollback(&mut tx, &sp_name).await {
                         warnings.push(format!("Impossible de vider {table}: {rb}"));
                     }
                     warnings.push(format!("Impossible de vider {table}: {err}"));
@@ -325,11 +325,11 @@ pub(crate) async fn restore_backup(
             // Savepoint PAR TABLE : une table en échec n'empoisonne pas la
             // transaction des autres (bug app-exemple 06/09/2026).
             let sp_name = sp_counter.next_name();
-            if let Err(err) = super::savepoint_begin(&mut *tx, &sp_name).await {
+            if let Err(err) = super::savepoint_begin(&mut tx, &sp_name).await {
                 return Err(err.to_string());
             }
             let stats = import_table_data(
-                &mut *tx,
+                &mut tx,
                 table,
                 table_data,
                 clear_existing_bool,
@@ -338,7 +338,7 @@ pub(crate) async fn restore_backup(
             .await;
             match stats {
                 Ok(stats) => {
-                    if let Err(err) = super::savepoint_release(&mut *tx, &sp_name).await {
+                    if let Err(err) = super::savepoint_release(&mut tx, &sp_name).await {
                         tables_restored.insert(
                             table.clone(),
                             TableStats {
@@ -376,7 +376,7 @@ pub(crate) async fn restore_backup(
                 }
                 Err(err) => {
                     // Savepoint rollback : la table échouée n'abîme pas les autres.
-                    if let Err(rb) = super::savepoint_rollback(&mut *tx, &sp_name).await {
+                    if let Err(rb) = super::savepoint_rollback(&mut tx, &sp_name).await {
                         error!("⚠️ Rollback savepoint {table} impossible: {rb}");
                     }
                     errors.push(format!("Table {table}: {err}"));
@@ -419,17 +419,17 @@ pub(crate) async fn restore_backup(
     // key. CHAQUE table est isolée par un savepoint.
     for table in &ordered_tables {
         let sp_name = sp_counter.next_name();
-        if super::savepoint_begin(&mut *tx, &sp_name).await.is_err() {
+        if super::savepoint_begin(&mut tx, &sp_name).await.is_err() {
             continue;
         }
-        let resync = resync_sequence(&mut *tx, table).await;
+        let resync = resync_sequence(&mut tx, table).await;
         match resync {
             Ok(true) => {
-                let _ = super::savepoint_release(&mut *tx, &sp_name).await;
+                let _ = super::savepoint_release(&mut tx, &sp_name).await;
             }
             _ => {
                 // Table sans colonne 'id' ou sans séquence : rollback + skip.
-                let _ = super::savepoint_rollback(&mut *tx, &sp_name).await;
+                let _ = super::savepoint_rollback(&mut tx, &sp_name).await;
             }
         }
     }

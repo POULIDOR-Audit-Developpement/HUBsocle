@@ -18,6 +18,19 @@ cargo test --offline -p hub-client
 cargo test --offline -p app-skeleton   # squelette (items démo, 7 tests canari)
 ```
 
+Avant tout push sur le code Rust, `make rust-check` — depuis la racine
+HUBsocle — doit être vert. C'est ce que fait le job `rust` de la CI :
+
+```bash
+make rust-check      # rust-fmt, puis rust-clippy, puis rust-test
+make rust-clippy     # chacune des trois cibles s'utilise aussi seule
+```
+
+Sous `-D warnings`, tout avertissement — de clippy comme de rustc — devient
+une erreur : la cible échoue au lieu de laisser passer une ligne que personne
+ne lit. Un push ne peut donc pas ajouter d'avertissement ; les seules
+exceptions sont des `#[allow]` explicites, posés à la main à l'endroit motivé.
+
 Les tests d'intégration `database` (`tests/test_database.rs`) et les tests
 CRUD du squelette (`app-skeleton/tests/test_items.rs`, dont le test
 2-sessions) exigent un PostgreSQL : **sans `DATABASE_URL`, ils se sautent

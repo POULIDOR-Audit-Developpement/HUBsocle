@@ -16,7 +16,7 @@
 //! les tests DB se sautent silencieusement (convention rust/README.md).
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use axum::body::Body;
@@ -81,8 +81,8 @@ async fn state_with_dirs(
     server: &MockServer,
     pool: PgPool,
     key: &RsaPrivateKey,
-    uploads: &PathBuf,
-    registry: &PathBuf,
+    uploads: &Path,
+    registry: &Path,
 ) -> Arc<AppState> {
     let public = RsaPublicKey::from(key);
     let jwks = json!({
@@ -344,7 +344,7 @@ CREATE TABLE ts_events (
 impl TestDb {
     /// Applique la migration temporaire (tables parent/enfant FK) dans la
     /// base jetable — ordre FK testé par les restores.
-    async fn with_tables(mut self) -> (Self, PgPool) {
+    async fn with_tables(self) -> (Self, PgPool) {
         let dir = tempfile::tempdir().expect("tmpdir migrations");
         std::fs::write(dir.path().join("001_test_tables.sql"), TEST_TABLES_SQL)
             .expect("écriture migration");
@@ -357,7 +357,7 @@ impl TestDb {
 
     /// Migration fix round 1 (tables numeric_edges / ts_events), appliquée
     /// EN PLUS de 001 — uniquement pour les tests I1/I2.
-    async fn with_tables_fix1(mut self) -> (Self, PgPool) {
+    async fn with_tables_fix1(self) -> (Self, PgPool) {
         let (this, pool) = self.with_tables().await;
         let dir = tempfile::tempdir().expect("tmpdir migrations fix1");
         std::fs::write(dir.path().join("002_fix1_tables.sql"), FIX1_TABLES_SQL)
