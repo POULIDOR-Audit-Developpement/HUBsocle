@@ -913,6 +913,69 @@ async fn test_401_dead_end_logs_error_once() {
 }
 
 #[tokio::test]
+async fn test_401_dead_end_error_announces_cause_and_delay_before_next_try() {
+    // Parité `test_dead_end_error_announces_cause_and_delay_before_next_try` :
+    // l'ERROR d'épisode dit sa cause (jeton M2M refusé 401, ré-inscription
+    // refusée : identifiants orphelins) et le délai avant la nouvelle
+    // tentative — celui du palier réellement armé. Gigue neutre : 15 s au
+    // premier épisode, puis 30 s et 60 s pour les répétitions, en DEBUG.
+    let server = MockServer::start().await;
+    let s = setup(&server).await;
+    dead_end_mocks(&server).await;
+    let logs = LogCapture::start();
+    for _ in 0..3 {
+        let _ = s.m2m.get_token().await;
+        s.clock.advance(Duration::from_secs(1801));
+    }
+    let episode = |level| logs.lines(level, "Resync échoué");
+    assert_eq!(episode(tracing::Level::ERROR).len(), 1, "un seul ERROR");
+    assert_eq!(
+        episode(tracing::Level::DEBUG).len(),
+        2,
+        "les répétitions en DEBUG"
+    );
+    let first = &episode(tracing::Level::ERROR)[0];
+    assert!(first.contains("401"), "la cause : {first}");
+    assert!(
+        first.contains("ré-inscription refusée"),
+        "la cause : {first}"
+    );
+    assert!(
+        first.contains("nouvelle tentative dans 15s"),
+        "le délai armé : {first}"
+    );
+    let debugs = episode(tracing::Level::DEBUG);
+    assert!(
+        debugs[0].contains("nouvelle tentative dans 30s"),
+        "le délai de SA répétition : {}",
+        debugs[0]
+    );
+    assert!(
+        debugs[1].contains("nouvelle tentative dans 60s"),
+        "le délai de SA répétition : {}",
+        debugs[1]
+    );
+}
+
+#[tokio::test]
+async fn test_401_dead_end_error_announces_jittered_delay() {
+    // Le délai annoncé est celui du palier réellement armé, gigue comprise :
+    // 15 s × 1,2 → 18 s, 15 s × 0,8 → 12 s.
+    for (factor, expected) in [(1.2, "18s"), (0.8, "12s")] {
+        let server = MockServer::start().await;
+        let s = setup_with(&server, true, Some(factor)).await;
+        dead_end_mocks(&server).await;
+        let logs = LogCapture::start();
+        let _ = s.m2m.get_token().await;
+        let first = &logs.lines(tracing::Level::ERROR, "Resync échoué")[0];
+        assert!(
+            first.contains(&format!("nouvelle tentative dans {expected}")),
+            "gigue × {factor} : {first}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn test_401_dead_end_first_200_resets_strikes() {
     let server = MockServer::start().await;
     let s = setup(&server).await;

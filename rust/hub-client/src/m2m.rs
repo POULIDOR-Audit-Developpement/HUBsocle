@@ -566,14 +566,16 @@ impl M2M {
     /// [`dead_end_cooldown_seconds`] × gigue de l'horloge (± 20 % en
     /// production, neutre sur `MockClock`). Aucun appel réseau (jeton,
     /// ré-inscription) jusqu'à l'échéance rendue ; la relecture locale du
-    /// fichier partagé, elle, n'est jamais throttlée.
-    fn arm_dead_end(&self) -> DateTime<Utc> {
+    /// fichier partagé, elle, n'est jamais throttlée. Rend l'échéance et le
+    /// délai armé (secondes, gigue comprise), pour le journal de l'appelant
+    /// — parité `_arm_dead_end`.
+    fn arm_dead_end(&self) -> (DateTime<Utc>, u64) {
         let strikes = self.m2m_401_strikes.fetch_add(1, Ordering::SeqCst) + 1;
         let cooldown_s = dead_end_cooldown_seconds(strikes);
         let cooldown_ms = (cooldown_s as f64 * self.clock.jitter_factor() * 1000.0).round() as i64;
         let until = self.clock.now_utc() + chrono::Duration::milliseconds(cooldown_ms);
         *self.lock_cooldown() = Some(until);
-        until
+        (until, (cooldown_ms as f64 / 1000.0).round() as u64)
     }
 
     /// Secret M2M tenu en mémoire (`None` : mémoire vide) — parité
@@ -842,13 +844,18 @@ impl M2M {
                 // 15 s → 1 800 s au lieu d'un cycle réseau à chaque appel.
                 // Resync tenté et refusé ou ignoré (throttle 30 s) : le
                 // cooldown est armé dans les deux cas — c'est lui la cause
-                // première de l'échec des prochains appels.
-                let until = self.arm_dead_end();
-                self.log_dead_end(&format!("❌ Resync échoué (reprise après {until})"));
+                // première de l'échec des prochains appels. Le journal dit
+                // la cause et le délai armé (parité du 403).
+                let (until, cooldown_s) = self.arm_dead_end();
+                self.log_dead_end(&format!(
+                    "❌ Resync échoué — jeton M2M refusé (401), ré-inscription refusée \
+                     par le Hub : identifiants M2M orphelins ; nouvelle tentative \
+                     dans {cooldown_s}s"
+                ));
                 self.m2m_unavailable.store(true, Ordering::Relaxed);
                 return Err(M2mError::CooldownUntil { until });
             }
-            self.arm_dead_end();
+            let _ = self.arm_dead_end();
             self.log_dead_end(&format!(
                 "❌ Max tentatives atteint ({MAX_RESYNC_ATTEMPTS}), abandon"
             ));
