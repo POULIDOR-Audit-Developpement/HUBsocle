@@ -81,7 +81,10 @@ async def _request(method: str, url: str, *, token: str, timeout: float,
     response = await client.request(method, url, headers=_headers(token),
                                     timeout=timeout, **kwargs)
     if response.status_code == 401:  # token expiré → resync → 1 retry
-        if await hub_client._auto_resync():
+        # Resync gardé, conclusion unique de son échec chez le client
+        # (armement du coupe-circuit, ERROR informatif, hooks) : l'appel
+        # reste alors en échec explicite pour l'appelant.
+        if await hub_client._resync_after_401(hub_client._secret_in_memory(), mint_refused=False):
             token = await hub_client.get_m2m_token()
             response = await client.request(method, url, headers=_headers(token),
                                             timeout=timeout, **kwargs)
@@ -99,7 +102,8 @@ async def _push_simple(api_url: str, token: str, flux_id: str, path: Path,
         client = await hub_client._get_client()
         response = await client.post(url, headers=_headers(token), files=files,
                                      timeout=timeout)
-        if response.status_code == 401 and await hub_client._auto_resync():
+        if response.status_code == 401 and await hub_client._resync_after_401(
+                hub_client._secret_in_memory(), mint_refused=False):
             token = await hub_client.get_m2m_token()
             fh.seek(0)
             response = await client.post(url, headers=_headers(token), files=files,

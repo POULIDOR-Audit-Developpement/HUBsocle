@@ -105,7 +105,7 @@ class TestBinaryModes:
              patch.object(hub_client, "_get_client",
                           AsyncMock(return_value=httpx.AsyncClient(
                               transport=httpx.MockTransport(handler)))), \
-             patch.object(hub_client, "_auto_resync", AsyncMock(return_value=True)):
+             patch.object(hub_client, "_resync_after_401", AsyncMock(return_value=True)):
             result = await hub_client.call_discovered_service(
                 "peer", "/api/file", response_format="bytes")
         assert result == b"BIN"
@@ -143,7 +143,7 @@ class TestStreamMode:
              patch.object(hub_client, "_get_client",
                           AsyncMock(return_value=httpx.AsyncClient(
                               transport=httpx.MockTransport(handler)))), \
-             patch.object(hub_client, "_auto_resync", AsyncMock(return_value=True)):
+             patch.object(hub_client, "_resync_after_401", AsyncMock(return_value=True)):
             result = await hub_client.call_discovered_service(
                 "peer", "/api/stream", response_format="stream")
         assert isinstance(result, httpx.Response)
