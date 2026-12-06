@@ -76,6 +76,12 @@ pip install -e backend[dev]
 cd backend && python -m pytest -q     # 28 fichiers de tests
 ```
 
+### Tests Rust
+
+```bash
+make rust-check     # rustfmt, clippy (-D warnings) puis tests du workspace rust/
+```
+
 ### Utiliser le socle dans une app (frontend)
 
 ```js
@@ -98,7 +104,8 @@ git submodule update --init --recursive
 
 ## CI
 
-- **`test.yml`** (push/PR sur `main`) : pytest backend, build des deux images Docker,
+- **`test.yml`** (push/PR sur `main`) : pytest backend, job `rust` (rustfmt, clippy
+  sous `-D warnings`, tests du workspace), build des deux images Docker,
   vérification de cohérence des versions (`frontend/package.json` == `VERSION`).
 - **`publish.yml`** (tags `v*`) : publication `ghcr.io` (socle-api, socle-web) + wheel
   attachée à la GitHub Release.
