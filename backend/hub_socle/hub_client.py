@@ -544,6 +544,30 @@ class HubClient:
         self._m2m_unavailable = True
         return cooldown_s
 
+    def _secret_in_memory(self) -> Optional[str]:
+        """Secret M2M tenu en mémoire (None : mémoire vide)."""
+        creds = self._credentials
+        return creds.client_secret if creds is not None else None
+
+    def _replaced_during_resync(self, secret_before: Optional[str]) -> bool:
+        """True si le secret en mémoire a changé depuis `secret_before`.
+
+        Course adoption / récupération en vol : pendant un resync en cours
+        (await réseau), le tick de la boucle ou la relecture en cooldown peut
+        adopter un fichier corrigé, ou la voie 404 vider la mémoire.
+        L'échec qui arrive ensuite porte sur des identifiants qui ne sont
+        plus ceux en mémoire : il ne conclut pas l'impasse — ni armement,
+        ni journal d'épisode. Le tick suivant mint avec les nouveaux
+        identifiants (même critère que l'adoption : le secret).
+        """
+        if self._secret_in_memory() == secret_before:
+            return False
+        logger.debug(
+            "🔁 Identifiants M2M remplacés pendant la récupération — "
+            "l'échec reçu ne concerne plus ceux en mémoire : pas d'armement, "
+            "le prochain tick mint avec les nouveaux identifiants")
+        return True
+
     async def _fire_dead_end_hooks(self) -> None:
         """Prévient les hooks enregistrés que le coupe-circuit vient de s'armer.
 
@@ -1332,7 +1356,9 @@ class HubClient:
                 return self._credentials.access_token
             
             elif response.status_code == 401:
-                # Secret invalide → resync automatique
+                # Secret invalide → resync automatique. Secret en mémoire
+                # capturé avant le resync : voir _replaced_during_resync.
+                secret_before = self._secret_in_memory()
                 if _retry_count < MAX_RESYNC_ATTEMPTS:
                     logger.warning(f"⚠️ Erreur 401 - Secret invalide (tentative {_retry_count + 1}/{MAX_RESYNC_ATTEMPTS})")
                     if await self._auto_resync():
@@ -1341,6 +1367,8 @@ class HubClient:
                         logger.info(f"🔄 Retry après resync (backoff {backoff}s)...")
                         await asyncio.sleep(backoff)
                         return await self.get_m2m_token(_retry_count=_retry_count + 1)
+                    if self._replaced_during_resync(secret_before):
+                        return None
                     # Impasse : jeton 401 et resync refusé ou impossible. Le
                     # coupe-circuit coupe TOUT appel réseau (mint et register)
                     # jusqu'au cooldown — palier _M2M_401_BACKOFF_STEPS_S,
@@ -1719,6 +1747,7 @@ class HubClient:
             elif response.status_code == 401 and _retry_on_401:
                 # Token rejeté → resync et retry
                 logger.warning(f"⚠️ 401 sur {method} {url}, tentative de resync...")
+                secret_before = self._secret_in_memory()
                 if await self._auto_resync():
                     logger.info(f"🔄 Retry après resync...")
                     return await self.call_discovered_service(
@@ -1729,7 +1758,8 @@ class HubClient:
                         response_format=response_format,
                         **kwargs
                     )
-                self._log_dead_end("❌ Resync échoué, abandon de l'appel")
+                if not self._replaced_during_resync(secret_before):
+                    self._log_dead_end("❌ Resync échoué, abandon de l'appel")
                 return None
             
             elif response.status_code == 404 and _retry_on_discover:
@@ -1958,6 +1988,7 @@ class HubClient:
             
             elif response.status_code == 401 and _retry_on_401:
                 logger.warning(f"⚠️ 401 sur {method} {url}, tentative de resync...")
+                secret_before = self._secret_in_memory()
                 if await self._auto_resync():
                     return await self.call_hub_endpoint(
                         endpoint, method,
@@ -1965,7 +1996,8 @@ class HubClient:
                         timeout=timeout,
                         **kwargs
                     )
-                self._log_dead_end("❌ Resync échoué, abandon de l'appel Hub")
+                if not self._replaced_during_resync(secret_before):
+                    self._log_dead_end("❌ Resync échoué, abandon de l'appel Hub")
                 return None
             
             else:

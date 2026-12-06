@@ -263,6 +263,94 @@ async def test_dead_end_error_is_rearmed_after_adoption(dead_end_client, tmp_pat
 
 
 # ---------------------------------------------------------------
+# Course entre une adoption et une récupération en vol : l'échec qui
+# arrive après le remplacement des identifiants en mémoire ne conclut
+# pas l'impasse (ni armement, ni journal d'épisode).
+# ---------------------------------------------------------------
+
+def _resync_losing_the_race(tmp_path):
+    """`_auto_resync` de remplacement : pendant que la récupération est en
+    vol, le tick de la boucle adopte un fichier corrigé (le secret en mémoire
+    change) — puis l'échec de la récupération arrive."""
+    async def _auto_resync():
+        (tmp_path / ".hub_credentials").write_text("sa_incident\nsecret-neuf\ntest\n")
+        assert hub_client.adopt_shared_credentials_if_changed() is True
+        return False
+    return _auto_resync
+
+
+def _episode_records(caplog) -> list:
+    return [r for r in caplog.records if "Resync échoué" in r.getMessage()]
+
+
+async def test_adoption_during_in_flight_resync_does_not_arm_dead_end(dead_end_client, tmp_path, caplog):
+    caplog.set_level(logging.DEBUG, logger="hub_socle.hub_client")
+    calls: list = []
+    with _with_transport(_mk_transport(calls, {"token": 401})), \
+            patch.object(hub_client, "_auto_resync", _resync_losing_the_race(tmp_path)):
+        assert await hub_client.get_m2m_token() is None
+    assert hub_client._m2m_cooldown_until is None
+    assert hub_client._m2m_401_strikes == 0
+    assert hub_client.is_m2m_unavailable is False
+    assert _episode_records(caplog) == []
+
+
+async def test_after_lost_race_next_tick_mints_with_adopted_secret(dead_end_client, tmp_path):
+    calls: list = []
+    state = {"token": 401}
+    with _with_transport(_mk_transport(calls, state)), \
+            patch.object(hub_client, "_auto_resync", _resync_losing_the_race(tmp_path)):
+        assert await hub_client.get_m2m_token() is None
+        state["token"] = 200
+        assert await hub_client.get_m2m_token() == "tok.ok"            # le tick suivant, sans attendre un cooldown
+    assert calls[-1][0] == "/api/auth/token"
+    assert "secret-neuf" in calls[-1][1]
+
+
+async def test_memory_cleared_during_in_flight_resync_does_not_arm_dead_end(dead_end_client, tmp_path, monkeypatch, caplog):
+    """Voie 404 (app disparue du Hub) : la récupération vide la mémoire puis
+    échoue à réinscrire. L'échec ne concerne plus les identifiants d'avant —
+    pas d'armement, et get_m2m_token rend None sans lever."""
+    monkeypatch.setattr(hub_client_module, "_register_401_logged", False)
+    caplog.set_level(logging.DEBUG, logger="hub_socle.hub_client")
+    calls: list = []
+    register_statuses = iter([404, 401])
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(str(request.url.path))
+        if request.url.path == "/api/auth/token":
+            return httpx.Response(401, content=b'{"detail": "Identifiants service account invalides"}', request=request)
+        return httpx.Response(next(register_statuses, 401), content=b'{"detail": "refuse"}', request=request)
+
+    with _with_transport(httpx.MockTransport(handler)):
+        assert await hub_client.get_m2m_token() is None
+    assert hub_client._credentials is None
+    assert hub_client._m2m_cooldown_until is None
+    assert hub_client.is_m2m_unavailable is False
+    assert _episode_records(caplog) == []
+
+
+async def test_call_hub_endpoint_resync_race_does_not_log_episode(dead_end_client, tmp_path, caplog):
+    caplog.set_level(logging.DEBUG, logger="hub_socle.hub_client")
+    calls: list = []
+    with _with_transport(_mk_transport(calls, {"token": 200})), \
+            patch.object(hub_client, "_auto_resync", _resync_losing_the_race(tmp_path)):
+        assert await hub_client.call_hub_endpoint("/api/apps/me/shared", method="PUT") is None
+    assert _episode_records(caplog) == []
+
+
+async def test_call_discovered_service_resync_race_does_not_log_episode(dead_end_client, tmp_path, caplog):
+    caplog.set_level(logging.DEBUG, logger="hub_socle.hub_client")
+    calls: list = []
+    peer = hub_client_module.DiscoveredService(slug="peer", name="Peer", api_url="http://peer:9000")
+    with _with_transport(_mk_transport(calls, {"token": 200})), \
+            patch.object(hub_client, "_auto_resync", _resync_losing_the_race(tmp_path)), \
+            patch.object(hub_client, "get_service_by_slug", AsyncMock(return_value=peer)):
+        assert await hub_client.call_discovered_service("peer", "/api/x") is None
+    assert _episode_records(caplog) == []
+
+
+# ---------------------------------------------------------------
 # Hooks : la boucle de reconnexion est relancée quand le coupe-circuit s'arme
 # ---------------------------------------------------------------
 
