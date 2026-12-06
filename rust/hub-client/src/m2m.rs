@@ -575,6 +575,50 @@ impl M2M {
         until
     }
 
+    /// Secret M2M tenu en mémoire (`None` : mémoire vide) — parité
+    /// `_secret_in_memory`.
+    fn secret_in_memory(&self) -> Option<String> {
+        self.registry
+            .credentials()
+            .map(|credentials| credentials.client_secret)
+    }
+
+    /// Vrai si le secret en mémoire a changé depuis `secret_before` — parité
+    /// `_replaced_during_resync`. Course adoption / récupération en vol :
+    /// pendant un resync en cours (appel réseau), le tick de la veille ou la
+    /// relecture en cooldown adopte un fichier corrigé, ou la voie 404 vide la
+    /// mémoire. L'échec qui arrive ensuite porte sur des identifiants qui ne
+    /// sont plus ceux en mémoire : il ne conclut pas l'impasse — ni armement,
+    /// ni journal d'épisode. L'appel suivant minte avec les nouveaux
+    /// identifiants (même critère que l'adoption : le secret).
+    fn replaced_during_resync(&self, secret_before: Option<&str>) -> bool {
+        if self.secret_in_memory().as_deref() == secret_before {
+            return false;
+        }
+        debug!(
+            "🔁 Identifiants M2M remplacés pendant la récupération — l'échec reçu \
+             ne concerne plus ceux en mémoire : pas d'armement, le prochain appel \
+             mint avec les nouveaux identifiants"
+        );
+        true
+    }
+
+    /// Resync d'un 401 d'appel (JSON, multipart, service découvert), gardé par
+    /// le coupe-circuit. Échec : journalise l'abandon (`message`) comme
+    /// épisode d'impasse — sauf si le resync a perdu la course contre une
+    /// adoption ([`M2M::replaced_during_resync`]) : l'échec reçu ne concerne
+    /// plus les identifiants en mémoire, il n'y a pas d'épisode à conclure.
+    async fn auto_resync_or_log_abandon(&self, message: &str) -> bool {
+        let secret_before = self.secret_in_memory();
+        if self.auto_resync().await {
+            return true;
+        }
+        if !self.replaced_during_resync(secret_before.as_deref()) {
+            self.log_dead_end(message);
+        }
+        false
+    }
+
     /// Resync automatique gardé par le coupe-circuit — parité `_auto_resync`
     /// doté de son garde-fou : [`ResyncOutcome::Throttled`] sans aucun appel
     /// réseau tant que le cooldown (401/403) est actif ; sinon délègue à
@@ -666,7 +710,13 @@ impl M2M {
     /// tenté et refusé ou seulement ignoré, le coupe-circuit coupe les
     /// prochains appels réseau, il est la cause première de leur échec.
     /// [`M2mError::ResyncFailed`] ne provient de cette branche que quand aucun
-    /// cooldown n'est actif à l'issue de l'appel.
+    /// cooldown n'est actif à l'issue de l'appel : le secret en mémoire a été
+    /// remplacé pendant l'appel (fichier partagé adopté par la veille ou par
+    /// un appel concurrent, ou mémoire purgée par la voie 404). Le 401 et
+    /// l'échec du resync portent alors sur les identifiants d'avant — rien
+    /// n'est armé, le canal n'est pas déclaré indisponible, aucun épisode
+    /// n'est journalisé, et l'appel suivant repart des identifiants en
+    /// mémoire.
     ///
     /// Parité `get_m2m_token`.
     pub async fn get_token(&self) -> Result<String> {
@@ -775,6 +825,16 @@ impl M2M {
                     info!("🔄 Retry après resync (backoff {backoff}s)…");
                     self.clock.sleep(Duration::from_secs(backoff)).await;
                     return Box::pin(self.get_token_attempt(retry_count + 1)).await;
+                }
+                // Course avec une adoption (veille du fichier partagé,
+                // get_token concurrent) ou purge par la voie 404 : le secret en
+                // mémoire a changé depuis le mint refusé — le 401 et l'échec
+                // du resync portent sur les identifiants d'avant. Rien à
+                // armer : le prochain appel repart des identifiants en mémoire.
+                if self.replaced_during_resync(Some(stored.client_secret.as_str())) {
+                    return Err(M2mError::ResyncFailed(
+                        "identifiants remplacés pendant le resync".to_string(),
+                    ));
                 }
                 // Coupe-circuit de l'impasse : identifiants en mémoire mais
                 // refusées (jeton 401, ré-inscription 401) → cooldown espacé
@@ -1080,14 +1140,16 @@ impl M2M {
 
         if status == 401 && allow_401_retry {
             warn!("⚠️ 401 sur {method} {url} (multipart), tentative de resync…");
-            if self.auto_resync().await {
+            if self
+                .auto_resync_or_log_abandon("❌ Resync échoué, abandon de l'appel Hub (multipart)")
+                .await
+            {
                 self.invalidate_token_cache();
                 return Box::pin(self.call_hub_endpoint_multipart_inner(
                     endpoint, method, timeout, None, upload, false,
                 ))
                 .await;
             }
-            self.log_dead_end("❌ Resync échoué, abandon de l'appel Hub (multipart)");
             return None;
         }
 
@@ -1193,7 +1255,10 @@ impl M2M {
 
         if status == 401 && allow_401_retry {
             warn!("⚠️ 401 sur {method} {url}, tentative de resync…");
-            if self.auto_resync().await {
+            if self
+                .auto_resync_or_log_abandon("❌ Resync échoué, abandon de l'appel Hub")
+                .await
+            {
                 self.invalidate_token_cache();
                 // Parité : le retry ne repasse PAS le token explicite — la
                 // résolution repart de zéro (ContextVar puis M2M).
@@ -1202,7 +1267,6 @@ impl M2M {
                 )
                 .await;
             }
-            self.log_dead_end("❌ Resync échoué, abandon de l'appel Hub");
             return None;
         }
 
@@ -1481,7 +1545,10 @@ impl M2M {
         if status == 401 && retry_on_401 {
             // Token rejeté → resync et retry (une seule fois).
             warn!("⚠️ 401 sur {method} {url}, tentative de resync…");
-            if self.auto_resync().await {
+            if self
+                .auto_resync_or_log_abandon("❌ Resync échoué, abandon de l'appel")
+                .await
+            {
                 self.invalidate_token_cache();
                 info!("🔄 Retry après resync…");
                 return Box::pin(self.call_discovered_inner(
@@ -1496,7 +1563,6 @@ impl M2M {
                 ))
                 .await;
             }
-            self.log_dead_end("❌ Resync échoué, abandon de l'appel");
             return Err(M2mError::ResyncFailed("resync échoué sur 401".to_string()));
         }
 

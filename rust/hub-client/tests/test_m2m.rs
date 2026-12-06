@@ -2247,6 +2247,500 @@ async fn test_watch_mints_after_push_so_hub_sees_recovery() {
 }
 
 // ---------------------------------------------------------------------------
+// Course entre une adoption et une récupération en vol : les identifiants
+// stockés changent (fichier partagé adopté par la veille ou par un get_token
+// concurrent) pendant le resync déclenché par un 401. Le refus qui arrive
+// ensuite porte sur les identifiants d'avant : il n'arme pas le coupe-circuit.
+// ---------------------------------------------------------------------------
+
+/// Réponse de ré-inscription laissée « en vol » par le Hub maquetté : le temps
+/// d'agir pendant le resync qu'elle conclut.
+const RESYNC_IN_FLIGHT: Duration = Duration::from_millis(800);
+
+/// Ré-inscription refusée par un Hub strict (401 « Token M2M requis pour
+/// réinscrire cette application »), réponse en vol.
+fn register_refused_in_flight() -> ResponseTemplate {
+    ResponseTemplate::new(401)
+        .set_body_json(json!({"detail": "Token M2M requis pour réinscrire cette application"}))
+        .set_delay(RESYNC_IN_FLIGHT)
+}
+
+/// Attend que le Hub maquetté ait reçu `n` requêtes sur `route` — la réponse
+/// de la dernière peut être encore en vol (`set_delay`).
+async fn wait_for_hits(server: &MockServer, route: &str, n: usize) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while hits(server, route).await < n {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("requêtes reçues par le Hub");
+}
+
+/// L'erreur rendue par `get_token` est le constat explicite de la course.
+fn assert_replaced_during_resync(err: M2mError) {
+    assert!(
+        matches!(
+            &err,
+            M2mError::ResyncFailed(message)
+                if message.contains("identifiants remplacés pendant le resync")
+        ),
+        "attendu ResyncFailed (identifiants remplacés pendant le resync), obtenu {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_401_failure_after_adoption_during_resync_does_not_arm_cooldown() {
+    // Le Hub pousse un secret réparé (annexe A) pendant que la ré-inscription
+    // déclenchée par un 401 est en vol ; la veille l'adopte ; la
+    // ré-inscription finit refusée. Ce refus porte sur les identifiants
+    // d'avant : ni coupe-circuit, ni canal indisponible, ni épisode
+    // journalisé — le secret adopté n'a jamais été essayé.
+    let server = MockServer::start().await;
+    let s = setup(&server).await;
+    // Hub : seul `sec-2` (le secret poussé) mintera.
+    Mock::given(method("POST"))
+        .and(path("/api/auth/token"))
+        .respond_with(SecretGate {
+            valid_secret: Arc::new(Mutex::new("sec-2".to_string())),
+            token: token_ok(&s.clock, "tok-ok", 28),
+        })
+        .mount(&server)
+        .await;
+    mount_seq(
+        &server,
+        "POST",
+        "/api/apps/register",
+        SeqResponder::new(vec![], register_refused_in_flight()),
+    )
+    .await;
+    let logs = LogCapture::start();
+    let returned = AtomicBool::new(false);
+    // L'appel et l'adoption vivent dans la même tâche de test (le journal
+    // capturé est celui du thread courant).
+    let call = async {
+        let result = s.m2m.get_token().await;
+        returned.store(true, Ordering::SeqCst);
+        result
+    };
+    // La ré-inscription est en vol quand le secret réparé est adopté — ce que
+    // fait la veille à son tick, ou un get_token concurrent dans la garde du
+    // cooldown.
+    let adopt = async {
+        wait_for_hits(&server, "/api/apps/register", 1).await;
+        push_secret(&s, "sec-2");
+        assert!(
+            s.m2m.adopt_shared_credentials_if_changed().await,
+            "adoption pendant le resync en vol"
+        );
+        assert!(
+            !returned.load(Ordering::SeqCst),
+            "l'adoption a bien eu lieu pendant le resync, pas après"
+        );
+    };
+    let (result, ()) = tokio::join!(call, adopt);
+
+    assert_replaced_during_resync(result.expect_err("ré-inscription refusée"));
+    assert!(
+        !s.m2m.is_m2m_unavailable(),
+        "le secret adopté n'a pas été essayé : le canal n'est pas déclaré indisponible"
+    );
+    // Aucun épisode journalisé : le drapeau est posé par le premier ERROR de
+    // l'épisode (`dead_end_logged`), et aucune ligne ERROR n'est capturée —
+    // la garde ne laisse qu'une trace DEBUG, qui prouve que le journal de
+    // l'appel est bien capturé.
+    assert!(!s.m2m.dead_end_logged(), "aucun épisode journalisé");
+    assert_eq!(
+        logs.lines(
+            tracing::Level::DEBUG,
+            "Identifiants M2M remplacés pendant la récupération"
+        )
+        .len(),
+        1,
+        "la garde laisse une trace DEBUG"
+    );
+    assert!(
+        logs.lines(tracing::Level::ERROR, "").is_empty(),
+        "aucun ERROR pour un refus portant sur des identifiants périmés : {:?}",
+        logs.lines(tracing::Level::ERROR, "")
+    );
+
+    // Le cooldown n'est pas armé : l'appel suivant minte avec le secret adopté.
+    assert_eq!(
+        s.m2m
+            .get_token()
+            .await
+            .expect("cooldown non armé : mint avec le secret adopté"),
+        "tok-ok"
+    );
+    let mints = received_at(&server, "/api/auth/token").await;
+    assert_eq!(
+        sent_secret(mints.last().expect("mint")).as_deref(),
+        Some("sec-2"),
+        "le mint porte le secret adopté"
+    );
+    assert_eq!(
+        hits(&server, "/api/apps/register").await,
+        1,
+        "aucune nouvelle ré-inscription"
+    );
+}
+
+#[tokio::test]
+async fn test_401_failure_after_adoption_during_resync_keeps_401_strikes() {
+    // Même course, mais le secret adopté est refusé à son tour : l'impasse
+    // qui suit repart au palier 1 (15 s) — la course n'a consommé aucun
+    // strike 401.
+    let server = MockServer::start().await;
+    let s = setup(&server).await;
+    mount_seq(
+        &server,
+        "POST",
+        "/api/auth/token",
+        SeqResponder::new(vec![], ResponseTemplate::new(401)),
+    )
+    .await;
+    mount_seq(
+        &server,
+        "POST",
+        "/api/apps/register",
+        SeqResponder::new(vec![], register_refused_in_flight()),
+    )
+    .await;
+    let call = s.m2m.get_token();
+    let adopt = async {
+        wait_for_hits(&server, "/api/apps/register", 1).await;
+        push_secret(&s, "sec-2");
+        assert!(s.m2m.adopt_shared_credentials_if_changed().await);
+    };
+    // Variante constatée par les deux autres tests : ici, seuls les strikes
+    // importent.
+    let (result, ()) = tokio::join!(call, adopt);
+    let _ = result.expect_err("ré-inscription refusée");
+
+    // Le secret adopté est refusé à son tour (resync ignoré : throttle de
+    // 30 s) : premier strike, palier 1.
+    s.clock.advance(Duration::from_secs(16));
+    let _ = s
+        .m2m
+        .get_token()
+        .await
+        .expect_err("impasse sur le secret adopté");
+    assert_eq!(
+        remaining_secs(
+            &s,
+            s.m2m.get_token().await.expect_err("cooldown du palier 1")
+        ),
+        15,
+        "la course n'a pas consommé de strike 401"
+    );
+}
+
+#[tokio::test]
+async fn test_401_on_stale_secret_during_adoption_does_not_arm_cooldown() {
+    // Variante « mint en vol » : le jeton refusé a été demandé avec
+    // l'ancien secret, le nouveau est adopté pendant la requête. Le resync
+    // qui suit est ignoré (throttle de 30 s) : même constat — rien à armer,
+    // le prochain appel repart du secret adopté.
+    let server = MockServer::start().await;
+    let s = setup(&server).await;
+    // Jetons : impasse (mint, mint SA, ré-inscription refusée), puis le mint en
+    // vol avec l'ancien secret, puis 200 pour le secret adopté.
+    mount_seq(
+        &server,
+        "POST",
+        "/api/auth/token",
+        SeqResponder::new(
+            vec![
+                ResponseTemplate::new(401),
+                ResponseTemplate::new(401),
+                ResponseTemplate::new(401).set_delay(RESYNC_IN_FLIGHT),
+            ],
+            token_ok(&s.clock, "tok-ok", 28),
+        ),
+    )
+    .await;
+    mount_seq(
+        &server,
+        "POST",
+        "/api/apps/register",
+        SeqResponder::new(
+            vec![],
+            ResponseTemplate::new(401).set_body_json(
+                json!({"detail": "Token M2M requis pour réinscrire cette application"}),
+            ),
+        ),
+    )
+    .await;
+
+    // Impasse : coupe-circuit armé (15 s), throttle de resync posé (30 s).
+    assert_eq!(
+        remaining_secs(&s, s.m2m.get_token().await.expect_err("impasse")),
+        15
+    );
+    assert!(s.m2m.dead_end_logged());
+
+    // 16 s plus tard : le coupe-circuit est levé, pas le throttle. Le mint
+    // part avec l'ancien secret ; le Hub pousse le secret réparé pendant la
+    // requête, la veille l'adopte.
+    s.clock.advance(Duration::from_secs(16));
+    let logs = LogCapture::start();
+    let call = s.m2m.get_token();
+    let adopt = async {
+        wait_for_hits(&server, "/api/auth/token", 3).await;
+        push_secret(&s, "sec-2");
+        assert!(s.m2m.adopt_shared_credentials_if_changed().await);
+    };
+    let (result, ()) = tokio::join!(call, adopt);
+    assert_replaced_during_resync(result.expect_err("jeton refusé sur l'ancien secret"));
+
+    // Aucun épisode : l'adoption a réarmé le journal, la course ne le repose
+    // pas. Le drapeau d'indisponibilité, lui, reste celui de l'impasse
+    // précédente : c'est le prochain mint qui en décide.
+    assert!(
+        !s.m2m.dead_end_logged(),
+        "pas de nouvel épisode pour un refus sur l'ancien secret"
+    );
+    assert_eq!(
+        logs.lines(
+            tracing::Level::DEBUG,
+            "Identifiants M2M remplacés pendant la récupération"
+        )
+        .len(),
+        1,
+        "la garde laisse une trace DEBUG"
+    );
+    assert!(
+        logs.lines(tracing::Level::ERROR, "").is_empty(),
+        "aucun ERROR : {:?}",
+        logs.lines(tracing::Level::ERROR, "")
+    );
+    assert_eq!(
+        s.m2m
+            .get_token()
+            .await
+            .expect("cooldown non armé : mint avec le secret adopté"),
+        "tok-ok"
+    );
+    assert!(!s.m2m.is_m2m_unavailable(), "levé au mint 200");
+    let mints = received_at(&server, "/api/auth/token").await;
+    assert_eq!(
+        mints.len(),
+        4,
+        "impasse (2) + mint en vol + mint du secret adopté"
+    );
+    assert_eq!(
+        sent_secret(mints.last().expect("mint")).as_deref(),
+        Some("sec-2")
+    );
+    assert_eq!(
+        hits(&server, "/api/apps/register").await,
+        1,
+        "resync ignoré : aucune nouvelle ré-inscription"
+    );
+}
+
+#[tokio::test]
+async fn test_401_failure_after_memory_cleared_during_resync_does_not_arm_cooldown() {
+    // Parité `test_memory_cleared_during_in_flight_resync_does_not_arm_dead_end` :
+    // voie 404 (application disparue du Hub) — la récupération purge les
+    // identifiants, puis la ré-inscription fraîche échoue (401). L'échec ne
+    // concerne plus les identifiants d'avant : pas d'armement, le canal n'est
+    // pas déclaré indisponible, aucun épisode.
+    let server = MockServer::start().await;
+    let s = setup(&server).await;
+    mount_seq(
+        &server,
+        "POST",
+        "/api/auth/token",
+        SeqResponder::new(vec![], ResponseTemplate::new(401)),
+    )
+    .await;
+    // Ré-inscription : 404 (purge), puis 401 à la ré-inscription fraîche.
+    mount_seq(
+        &server,
+        "POST",
+        "/api/apps/register",
+        SeqResponder::new(
+            vec![ResponseTemplate::new(404), ResponseTemplate::new(401)],
+            ResponseTemplate::new(401),
+        ),
+    )
+    .await;
+    let logs = LogCapture::start();
+
+    assert_replaced_during_resync(
+        s.m2m
+            .get_token()
+            .await
+            .expect_err("ré-inscription refusée après la purge"),
+    );
+    assert!(
+        s.registry.credentials().is_none(),
+        "mémoire purgée par la voie 404"
+    );
+    assert!(
+        !s.m2m.is_m2m_unavailable(),
+        "le canal n'est pas déclaré indisponible"
+    );
+    assert!(!s.m2m.dead_end_logged(), "aucun épisode journalisé");
+    assert!(
+        logs.lines(tracing::Level::ERROR, "Resync échoué")
+            .is_empty(),
+        "aucun ERROR d'épisode : {:?}",
+        logs.lines(tracing::Level::ERROR, "Resync échoué")
+    );
+
+    // Rien d'armé : l'appel suivant repart par une inscription (pas de
+    // CooldownUntil).
+    assert!(matches!(
+        s.m2m.get_token().await,
+        Err(M2mError::NotRegistered(_))
+    ));
+    assert_eq!(
+        hits(&server, "/api/apps/register").await,
+        3,
+        "404, ré-inscription refusée, puis une inscription par l'appel suivant"
+    );
+}
+
+#[tokio::test]
+async fn test_caller_resync_race_does_not_log_episode() {
+    // Parité `test_call_hub_endpoint_resync_race_does_not_log_episode` et
+    // `test_call_discovered_service_resync_race_does_not_log_episode` : sur
+    // un 401 d'appel, un resync qui perd la course contre une adoption ne
+    // conclut pas l'épisode — les trois appelants (JSON, multipart, service
+    // découvert) ne journalisent rien.
+    let server = MockServer::start().await;
+    let s = setup(&server).await;
+    mount_seq(
+        &server,
+        "POST",
+        "/api/auth/token",
+        SeqResponder::new(vec![], token_ok(&s.clock, "tok-ok", 30)),
+    )
+    .await;
+    mount_seq(
+        &server,
+        "GET",
+        "/api/apps/discover",
+        SeqResponder::new(
+            vec![],
+            ResponseTemplate::new(200).set_body_json(json!({
+                "shared_services": [{"slug": "svc-a", "api_url": server.uri()}],
+            })),
+        ),
+    )
+    .await;
+    // Tout appel applicatif est refusé en 401 ; la ré-inscription, en vol,
+    // est refusée.
+    for (verb, route) in [
+        ("GET", "/api/thing"),
+        ("POST", "/api/blob"),
+        ("GET", "/api/ping"),
+    ] {
+        mount_seq(
+            &server,
+            verb,
+            route,
+            SeqResponder::new(vec![], ResponseTemplate::new(401)),
+        )
+        .await;
+    }
+    mount_seq(
+        &server,
+        "POST",
+        "/api/apps/register",
+        SeqResponder::new(vec![], register_refused_in_flight()),
+    )
+    .await;
+    let upload = MultipartUpload {
+        file_field: "file".to_string(),
+        file_name: "backup_x.zip".to_string(),
+        file_content_type: "application/zip".to_string(),
+        file_bytes: Vec::new(),
+        fields: Vec::new(),
+    };
+    let timeout = Duration::from_secs(30);
+    // L'app détient un jeton en cache quand l'épisode commence.
+    assert_eq!(s.m2m.get_token().await.expect("jeton en cache"), "tok-ok");
+    let logs = LogCapture::start();
+
+    // Un appelant perd la course : le Hub pousse un secret réparé pendant
+    // la ré-inscription que son 401 a déclenchée. Le throttle de resync
+    // (30 s) est écoulé avant chaque appel.
+    async fn losing_race<F: Future>(
+        s: &Setup,
+        server: &MockServer,
+        attempt: usize,
+        call: F,
+    ) -> F::Output {
+        s.clock.advance(Duration::from_secs(31));
+        let adopt = async {
+            wait_for_hits(server, "/api/apps/register", attempt).await;
+            push_secret(&s, &format!("sec-{}", attempt + 1));
+            assert!(s.m2m.adopt_shared_credentials_if_changed().await);
+        };
+        tokio::join!(call, adopt).0
+    }
+    assert!(losing_race(
+        &s,
+        &server,
+        1,
+        s.m2m
+            .call_hub_endpoint("/api/thing", "GET", timeout, Some("user-tok"), None),
+    )
+    .await
+    .is_none());
+    assert!(losing_race(
+        &s,
+        &server,
+        2,
+        s.m2m
+            .call_hub_endpoint_multipart("/api/blob", "POST", timeout, Some("user-tok"), &upload),
+    )
+    .await
+    .is_none());
+    assert!(losing_race(
+        &s,
+        &server,
+        3,
+        s.m2m.call_discovered_service(
+            "svc-a",
+            "/api/ping",
+            "GET",
+            timeout,
+            ResponseFormat::Json,
+            None,
+        ),
+    )
+    .await
+    .is_err());
+    assert_eq!(hits(&server, "/api/apps/register").await, 3);
+
+    assert!(
+        !s.m2m.dead_end_logged(),
+        "aucun épisode journalisé pour une course perdue"
+    );
+    for level in [tracing::Level::ERROR, tracing::Level::DEBUG] {
+        assert!(
+            logs.lines(level, "Resync échoué, abandon").is_empty(),
+            "pas d'abandon d'épisode en {level} : {:?}",
+            logs.lines(level, "Resync échoué, abandon")
+        );
+    }
+    assert_eq!(
+        logs.lines(
+            tracing::Level::DEBUG,
+            "Identifiants M2M remplacés pendant la récupération"
+        )
+        .len(),
+        3,
+        "chaque course perdue laisse sa trace DEBUG"
+    );
+}
+
+// ---------------------------------------------------------------------------
 // Re-sonde M2M (parité hub_reconnection_loop) : boucle wait_until_ready
 // ---------------------------------------------------------------------------
 
