@@ -28,23 +28,77 @@ import hub_socle.hub_client as hub_client_module
 from hub_socle.hub_client import hub_client, HubCredentials
 
 
-def _mk_transport(calls: list, state: dict):
-    """Jeton : state["token"] à chaque appel (200 → « tok.ok ») ; ré-inscription : toujours 401.
-    calls reçoit (chemin, corps décodé) pour vérifier le secret envoyé."""
+def _reply(request: httpx.Request, state: dict) -> httpx.Response:
+    """Réponse du Hub factice. Jeton : `state["token"]` à chaque appel
+    (200 → « tok.ok »). Tout autre chemin (ré-inscription, appel applicatif) :
+    `state["register"]` (défaut 401), ou une erreur réseau quand
+    `state["register_unreachable"]` est vrai."""
     details = {
         403: "Service account désactivé",
         401: "Identifiants service account invalides",
     }
+    if request.url.path == "/api/auth/token":
+        status = state["token"]
+        if status == 200:
+            return httpx.Response(200, content=b'{"access_token": "tok.ok", "expires_at": "2099-01-01T00:00:00Z"}', request=request)
+        return httpx.Response(status, content=f'{{"detail": "{details.get(status, "refusé")}"}}'.encode("utf-8"), request=request)
+    if state.get("register_unreachable"):
+        raise httpx.ConnectError("Hub injoignable", request=request)
+    status = state.get("register", 401)
+    detail = "Token M2M requis pour réinscrire cette application" if status == 401 else "refuse"
+    return httpx.Response(status, content=f'{{"detail": "{detail}"}}', request=request)
 
+
+def _mk_transport(calls: list, state: dict):
+    """Jeton : state["token"] à chaque appel ; ré-inscription : toujours 401.
+    calls reçoit (chemin, corps décodé) pour vérifier le secret envoyé."""
     def handler(request: httpx.Request) -> httpx.Response:
         calls.append((str(request.url.path), request.content.decode("utf-8", "replace")))
-        if request.url.path == "/api/auth/token":
-            status = state["token"]
-            if status == 200:
-                return httpx.Response(200, content=b'{"access_token": "tok.ok", "expires_at": "2099-01-01T00:00:00Z"}', request=request)
-            return httpx.Response(status, content=f'{{"detail": "{details.get(status, "refusé")}"}}'.encode("utf-8"), request=request)
-        return httpx.Response(401, content='{"detail": "Token M2M requis pour réinscrire cette application"}'.encode("utf-8"), request=request)
+        return _reply(request, state)
     return httpx.MockTransport(handler)
+
+
+class _Gate:
+    """Requête tenue EN VOL par le transport : `arrived` se pose à son
+    arrivée, elle attend `release` avant d'être répondue. Le test agit donc
+    pendant que la requête (un resync, un mint) est réellement en vol —
+    déterministe, sans maquette de `_auto_resync`."""
+
+    def __init__(self):
+        self.arrived = asyncio.Event()
+        self.release = asyncio.Event()
+
+
+def _mk_gated_transport(calls: list, state: dict, gates: dict):
+    """Même Hub factice que `_mk_transport`, avec des portes : `gates`
+    associe un chemin à une `_Gate` ; la PREMIÈRE requête de ce chemin est
+    tenue jusqu'à sa libération, les suivantes sont répondues normalement."""
+    pending = dict(gates)
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        calls.append((str(request.url.path), request.content.decode("utf-8", "replace")))
+        gate = pending.pop(str(request.url.path), None)
+        if gate is not None:
+            gate.arrived.set()
+            await gate.release.wait()
+        return _reply(request, state)
+    return httpx.MockTransport(handler)
+
+
+async def _while_held(coro, gate: _Gate, action):
+    """Lance `coro` en tâche, attend que sa requête tenue soit en vol, exécute
+    `action` pendant ce temps, libère la requête et rend le résultat."""
+    task = asyncio.create_task(coro)
+    try:
+        await asyncio.wait_for(gate.arrived.wait(), timeout=1)
+        action()
+        gate.release.set()
+        return await asyncio.wait_for(task, timeout=1)
+    finally:
+        if not task.done():
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
 
 
 def _with_transport(transport):
@@ -306,27 +360,38 @@ async def test_dead_end_error_is_rearmed_after_adoption(dead_end_client, tmp_pat
 # pas l'impasse (ni armement, ni journal d'épisode).
 # ---------------------------------------------------------------
 
-def _resync_losing_the_race(tmp_path):
-    """`_auto_resync` de remplacement : pendant que la récupération est en
-    vol, le tick de la boucle adopte un fichier corrigé (le secret en mémoire
-    change) — puis l'échec de la récupération arrive."""
-    async def _auto_resync():
-        (tmp_path / ".hub_credentials").write_text("sa_incident\nsecret-neuf\ntest\n")
-        assert hub_client.adopt_shared_credentials_if_changed() is True
-        return False
-    return _auto_resync
+def _adopt_corrected_file(tmp_path) -> None:
+    """Le tick de la boucle pendant que la récupération est en vol : le
+    fichier partagé corrigé est adopté — le secret en mémoire change."""
+    (tmp_path / ".hub_credentials").write_text("sa_incident\nsecret-neuf\ntest\n")
+    assert hub_client.adopt_shared_credentials_if_changed() is True
 
 
 def _episode_records(caplog) -> list:
+    """Toutes les lignes d'épisode « Resync échoué », tout niveau."""
     return [r for r in caplog.records if "Resync échoué" in r.getMessage()]
 
 
+def _episode_errors(caplog) -> list:
+    """Les lignes d'épisode « Resync échoué » passées en ERROR."""
+    return [r for r in caplog.records
+            if r.levelno == logging.ERROR and "Resync échoué" in r.getMessage()]
+
+
 async def test_adoption_during_in_flight_resync_does_not_arm_dead_end(dead_end_client, tmp_path, caplog):
+    """Le resync est RÉELLEMENT en vol : sa ré-inscription est tenue par le
+    transport, le tick adopte le fichier corrigé pendant ce temps, puis le
+    refus (401) arrive. Il porte sur des identifiants qui ne sont plus en
+    mémoire : rien n'est armé, aucun épisode n'est journalisé."""
     caplog.set_level(logging.DEBUG, logger="hub_socle.hub_client")
     calls: list = []
-    with _with_transport(_mk_transport(calls, {"token": 401})), \
-            patch.object(hub_client, "_auto_resync", _resync_losing_the_race(tmp_path)):
-        assert await hub_client.get_m2m_token() is None
+    gate = _Gate()                                  # la ré-inscription du resync, tenue en vol
+    with _with_transport(_mk_gated_transport(calls, {"token": 401}, {"/api/apps/register": gate})):
+        result = await _while_held(hub_client.get_m2m_token(), gate,
+                                   lambda: _adopt_corrected_file(tmp_path))
+    assert result is None
+    assert [path for path, _ in calls][:3] == [
+        "/api/auth/token", "/api/auth/token", "/api/apps/register"], "un vrai resync a été tenté"
     assert hub_client._m2m_cooldown_until is None
     assert hub_client._m2m_401_strikes == 0
     assert hub_client.is_m2m_unavailable is False
@@ -336,9 +401,10 @@ async def test_adoption_during_in_flight_resync_does_not_arm_dead_end(dead_end_c
 async def test_after_lost_race_next_tick_mints_with_adopted_secret(dead_end_client, tmp_path):
     calls: list = []
     state = {"token": 401}
-    with _with_transport(_mk_transport(calls, state)), \
-            patch.object(hub_client, "_auto_resync", _resync_losing_the_race(tmp_path)):
-        assert await hub_client.get_m2m_token() is None
+    gate = _Gate()
+    with _with_transport(_mk_gated_transport(calls, state, {"/api/apps/register": gate})):
+        assert await _while_held(hub_client.get_m2m_token(), gate,
+                                 lambda: _adopt_corrected_file(tmp_path)) is None
         state["token"] = 200
         assert await hub_client.get_m2m_token() == "tok.ok"            # le tick suivant, sans attendre un cooldown
     assert calls[-1][0] == "/api/auth/token"
@@ -368,24 +434,38 @@ async def test_memory_cleared_during_in_flight_resync_does_not_arm_dead_end(dead
     assert _episode_records(caplog) == []
 
 
+def _cached_token(hub) -> None:
+    """Jeton en cache encore valide : aucun mint, l'épisode commence par l'appel."""
+    hub._credentials.access_token = "tok.en.cache"
+    hub._credentials.token_expires_at = datetime(2099, 1, 1, tzinfo=timezone.utc)
+
+
 async def test_call_hub_endpoint_resync_race_does_not_log_episode(dead_end_client, tmp_path, caplog):
     caplog.set_level(logging.DEBUG, logger="hub_socle.hub_client")
     calls: list = []
-    with _with_transport(_mk_transport(calls, {"token": 200})), \
-            patch.object(hub_client, "_auto_resync", _resync_losing_the_race(tmp_path)):
-        assert await hub_client.call_hub_endpoint("/api/apps/me/shared", method="PUT") is None
-    assert _episode_records(caplog) == []
+    _cached_token(hub_client)
+    gate = _Gate()
+    with _with_transport(_mk_gated_transport(calls, {"token": 200}, {"/api/apps/register": gate})):
+        result = await _while_held(hub_client.call_hub_endpoint("/api/apps/me/shared", method="PUT"), gate,
+                                   lambda: _adopt_corrected_file(tmp_path))
+    assert result is None
+    assert _episode_errors(caplog) == []
+    assert hub_client._m2m_cooldown_until is None
 
 
 async def test_call_discovered_service_resync_race_does_not_log_episode(dead_end_client, tmp_path, caplog):
     caplog.set_level(logging.DEBUG, logger="hub_socle.hub_client")
     calls: list = []
+    _cached_token(hub_client)
     peer = hub_client_module.DiscoveredService(slug="peer", name="Peer", api_url="http://peer:9000")
-    with _with_transport(_mk_transport(calls, {"token": 200})), \
-            patch.object(hub_client, "_auto_resync", _resync_losing_the_race(tmp_path)), \
+    gate = _Gate()
+    with _with_transport(_mk_gated_transport(calls, {"token": 200}, {"/api/apps/register": gate})), \
             patch.object(hub_client, "get_service_by_slug", AsyncMock(return_value=peer)):
-        assert await hub_client.call_discovered_service("peer", "/api/x") is None
-    assert _episode_records(caplog) == []
+        result = await _while_held(hub_client.call_discovered_service("peer", "/api/x"), gate,
+                                   lambda: _adopt_corrected_file(tmp_path))
+    assert result is None
+    assert _episode_errors(caplog) == []
+    assert hub_client._m2m_cooldown_until is None
 
 
 # ---------------------------------------------------------------
