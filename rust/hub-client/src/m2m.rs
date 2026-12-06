@@ -14,6 +14,11 @@
 //!   compteur d'échecs remis à zéro au premier mint 200, un seul `ERROR` par
 //!   épisode puis `DEBUG` ([`M2M::dead_end_logged`]) ; toute voie de resync
 //!   passe le coupe-circuit (`M2M::auto_resync`) ;
+//! - relecture locale du fichier partagé
+//!   ([`M2M::adopt_shared_credentials_if_changed`]) : sans réseau, JAMAIS
+//!   throttlée — à chaque tick de [`M2M::wait_until_ready`] et dans la garde
+//!   du cooldown de [`M2M::get_token`] ; une réparation poussée par le Hub
+//!   est adoptée en 15 s et lève le coupe-circuit ;
 //! - 403 « Service account désactivé » (app `pending` sur Hub strict, ou SA
 //!   suspendu) → credentials CONSERVÉES, aucune réinscription (le Hub
 //!   répondrait 401 « Token M2M requis pour réinscrire » → perte définitive,
@@ -599,6 +604,35 @@ impl M2M {
         }
     }
 
+    // -- relecture locale du fichier partagé --------------------------------
+
+    /// Relecture locale du fichier partagé, sans aucun appel réseau et
+    /// JAMAIS throttlée — parité `adopt_shared_credentials_if_changed`. Le
+    /// coupe-circuit espace les appels réseau (jeton, ré-inscription), jamais
+    /// cette relecture : une réparation poussée par le Hub (annexe A) est
+    /// adoptée en un tick, quel que soit le palier.
+    ///
+    /// Adopte le fichier quand la mémoire est vide ou que son secret diffère :
+    /// lève alors le cooldown (401/403), remet à zéro les strikes 401 et 403
+    /// et le journal d'impasse, abandonne le token en cache (minté avec
+    /// l'ancien secret) et rend `true` ; sinon ne touche à rien et rend
+    /// `false`. `is_m2m_unavailable` est laissé tel quel : le mint suivant
+    /// décide.
+    pub async fn adopt_shared_credentials_if_changed(&self) -> bool {
+        if !self.registry.adopt_shared_credentials_if_changed() {
+            return false;
+        }
+        // Levée du coupe-circuit : cooldown, compteurs 401/403 et journal
+        // d'impasse ; le token en cache a été minté avec l'ancien secret.
+        self.invalidate_token_cache();
+        *self.lock_cooldown() = None;
+        self.m2m_401_strikes.store(0, Ordering::SeqCst);
+        self.m2m_403_strikes.store(0, Ordering::SeqCst);
+        self.dead_end_logged.store(false, Ordering::SeqCst);
+        info!("🔁 Fichier partagé adopté — coupe-circuit M2M levé");
+        true
+    }
+
     fn cached_valid_token(&self) -> Option<String> {
         let state = self.lock_token();
         let cached = state.as_ref()?;
@@ -618,7 +652,9 @@ impl M2M {
     /// désactivé (credentials conservées, AUCUNE réinscription, cooldown long
     /// borné dès le premier refus) et l'impasse 401 — jeton 401 puis
     /// ré-inscription refusée : coupe-circuit [`M2M_401_BACKOFF_STEPS_S`],
-    /// `Err(CooldownUntil)` dès qu'il est armé.
+    /// `Err(CooldownUntil)` dès qu'il est armé. En cooldown, le fichier
+    /// partagé est relu à chaque appel : un secret poussé par le Hub y est
+    /// adopté sans attendre la fin du cooldown.
     /// Parité `get_m2m_token`.
     pub async fn get_token(&self) -> Result<String> {
         self.get_token_attempt(0).await
@@ -637,10 +673,14 @@ impl M2M {
 
         // Cooldown M2M (403 SA désactivé ou impasse 401) : aucun appel réseau
         // tant qu'il est actif — l'app réessaiera au prochain cycle
-        // applicatif. Levé au premier mint 200.
+        // applicatif. Levé au premier mint 200. La relecture locale du
+        // fichier partagé, elle, n'est jamais throttlée : une réparation
+        // poussée par le Hub est adoptée même en plein cooldown.
         let now = self.clock.now_utc();
-        if let Some(until) = *self.lock_cooldown() {
-            if now < until {
+        // Copie de l'échéance : le garde du mutex est libéré avant tout `await`.
+        let cooldown_until = *self.lock_cooldown();
+        if let Some(until) = cooldown_until {
+            if now < until && !self.adopt_shared_credentials_if_changed().await {
                 debug!("⏸️ Cooldown M2M actif jusqu'à {until} — pas de tentative");
                 return Err(M2mError::CooldownUntil { until });
             }
@@ -790,6 +830,11 @@ impl M2M {
     /// Vivant dans la tâche de register du lifespan (aucune `JoinHandle`
     /// supplémentaire).
     ///
+    /// Tick local : à chaque tour, le fichier partagé est relu
+    /// ([`M2M::adopt_shared_credentials_if_changed`]) AVANT toute décision
+    /// d'appel réseau — une réparation poussée par le Hub est adoptée en un
+    /// tick (15 s), quel que soit le palier du coupe-circuit.
+    ///
     /// Retourne `(token, recovered)` : `recovered` est vrai dès qu'au moins un
     /// mint refusé a précédé le 200 — parité `sync_declared_state()` à la
     /// transition refus → succès. Au register, l'état déclaré (deps +
@@ -808,6 +853,13 @@ impl M2M {
         // sont jamais `Shutdown` : celui-ci sort du `select!` et retourne.
         let mut recovered = false;
         loop {
+            // Tick local, jamais throtulé (parité de l'appel à
+            // `adopt_shared_credentials_if_changed` après chaque `sleep` de
+            // `hub_reconnection_loop`) : le fichier partagé est relu AVANT de
+            // décider d'un appel réseau — une réparation poussée par le Hub
+            // est adoptée en un tick (15 s), quel que soit le palier du
+            // coupe-circuit.
+            self.adopt_shared_credentials_if_changed().await;
             // Mint sous `select!` : l'arrêt est observé même pendant une
             // requête HTTP en cours.
             let minted = tokio::select! {

@@ -17,6 +17,9 @@
 //!   consommé par `m2m` ; l'horodatage de tentative est posé aussi sur un
 //!   échec, et l'issue détaillée (`ResyncOutcome`) alimente le coupe-circuit
 //!   de l'impasse 401 côté `m2m`) ;
+//! - relecture locale du fichier partagé : adoption sans appel réseau quand
+//!   la mémoire est vide ou que le secret du fichier diffère — jamais
+//!   throttlée, consommée par `m2m` à chaque tick de re-sonde ;
 //! - mint d'un token SA avant le register quand des credentials locales
 //!   existent (mode enforced du Hub, parité `_mint_access_token`) ;
 //! - `push_depends` : depends.yaml → `POST /api/apps/dependencies` ;
@@ -409,6 +412,38 @@ impl Registry {
             self.credentials_path().display()
         );
         self.set_stored(stored);
+        true
+    }
+
+    /// Credentials du fichier partagé quand elles diffèrent de la mémoire —
+    /// mémoire vide ou `client_secret` différent. `None` si le fichier est
+    /// absent, illisible ou identique à la mémoire.
+    fn changed_shared_credentials(&self) -> Option<StoredCredentials> {
+        let shared = self.read_credentials_file()?;
+        let differs = self
+            .stored_clone()
+            .map(|current| shared.client_secret != current.client_secret)
+            .unwrap_or(true);
+        differs.then_some(shared)
+    }
+
+    /// Adoption locale, sans appel réseau — parité
+    /// `adopt_shared_credentials_if_changed` : relit le fichier partagé et
+    /// l'adopte quand la mémoire est vide ou que son secret diffère. Rend
+    /// `false` sans rien toucher sinon (fichier absent, illisible, inchangé).
+    /// Ne pose aucun horodatage de tentative de resync : aucune tentative
+    /// réseau n'a lieu.
+    pub(crate) fn adopt_shared_credentials_if_changed(&self) -> bool {
+        let Some(shared) = self.changed_shared_credentials() else {
+            return false;
+        };
+        self.set_stored(shared);
+        let count = self.resync_count.fetch_add(1, Ordering::SeqCst) + 1;
+        info!(
+            "🔁 Credentials adoptées depuis le fichier partagé pour '{}' (resync #{count}) — \
+             sans appel réseau",
+            self.config.app_slug
+        );
         true
     }
 
@@ -911,30 +946,22 @@ impl Registry {
         };
 
         // Adoption sans réseau : le fichier partagé contient des credentials
-        // plus fraîches que la mémoire (autre instance a resync avant nous).
-        if let Some(shared) = self.read_credentials_file() {
-            let differs = self
-                .stored_clone()
-                .map(|current| shared.client_secret != current.client_secret)
-                .unwrap_or(true);
-            if differs {
-                info!(
-                    "🔁 Credentials plus récentes détectées dans le fichier partagé \
-                     — adoption sans appel réseau (slug: {})",
-                    self.config.app_slug
-                );
-                self.set_stored(shared);
-                *self
-                    .last_resync_attempt
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(self.clock.now_utc());
-                let count = self.resync_count.fetch_add(1, Ordering::SeqCst) + 1;
-                info!(
-                    "✅ Credentials adoptées depuis le fichier partagé pour '{}' (resync #{count})",
-                    self.config.app_slug
-                );
-                return Ok(self.stored_clone().expect("état adopté").credentials());
-            }
+        // plus fraîches que la mémoire (autre instance a resync avant nous,
+        // ou mémoire vide + fichier présent).
+        if let Some(shared) = self.changed_shared_credentials() {
+            info!(
+                "🔁 Credentials plus récentes détectées dans le fichier partagé \
+                 — adoption sans appel réseau (slug: {})",
+                self.config.app_slug
+            );
+            self.set_stored(shared);
+            *self.lock_last_resync_attempt() = Some(self.clock.now_utc());
+            let count = self.resync_count.fetch_add(1, Ordering::SeqCst) + 1;
+            info!(
+                "✅ Credentials adoptées depuis le fichier partagé pour '{}' (resync #{count})",
+                self.config.app_slug
+            );
+            return Ok(self.stored_clone().expect("état adopté").credentials());
         }
 
         let payload = self.register_payload();

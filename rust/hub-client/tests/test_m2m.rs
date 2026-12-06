@@ -1203,6 +1203,422 @@ async fn test_register_success_resets_401_flag() {
 }
 
 // ---------------------------------------------------------------------------
+// Relecture locale du fichier partagé — adoption sans réseau, jamais throttlée
+// (parité adopt_shared_credentials_if_changed) : une réparation poussée par le
+// Hub (annexe A) est adoptée en un tick, quel que soit le palier du coupe-circuit
+// ---------------------------------------------------------------------------
+
+/// Champ d'un corps `application/x-www-form-urlencoded` (mint
+/// `client_credentials`) — non décodé (secrets de test alphanumériques).
+fn form_value(body: &[u8], field: &str) -> Option<String> {
+    let body = std::str::from_utf8(body).ok()?;
+    body.split('&')
+        .find_map(|pair| pair.strip_prefix(&format!("{field}=")))
+        .map(str::to_string)
+}
+
+/// Secret porté par une requête de mint (`client_secret=…`).
+fn sent_secret(req: &Request) -> Option<String> {
+    form_value(&req.body, "client_secret")
+}
+
+/// Pousse dans le fichier partagé un secret différent de celui en mémoire
+/// (`sec-1`) — ce que fait la réparation Hub (annexe A).
+fn push_secret(s: &Setup, secret: &str) {
+    fs::write(
+        s.dir.join(".hub_credentials"),
+        format!("cid-1\n{secret}\n0.0.0"),
+    )
+    .expect("pousse");
+}
+
+#[tokio::test]
+async fn test_401_dead_end_adopts_pushed_credentials() {
+    let server = MockServer::start().await;
+    let s = setup(&server).await;
+    mount_seq(
+        &server,
+        "POST",
+        "/api/auth/token",
+        SeqResponder::new(
+            vec![ResponseTemplate::new(401), ResponseTemplate::new(401)],
+            token_ok(&s.clock, "tok-ok", 28),
+        ),
+    )
+    .await;
+    mount_seq(
+        &server,
+        "POST",
+        "/api/apps/register",
+        SeqResponder::new(vec![], ResponseTemplate::new(401)),
+    )
+    .await;
+
+    assert!(s.m2m.get_token().await.is_err()); // impasse, cooldown posé
+    push_secret(&s, "sec-2");
+    assert!(s.m2m.adopt_shared_credentials_if_changed().await);
+    let token = s.m2m.get_token().await.expect("mint avec le secret adopté");
+    assert_eq!(token, "tok-ok");
+    let mints = received_at(&server, "/api/auth/token").await;
+    assert_eq!(
+        sent_secret(mints.last().expect("mint")).as_deref(),
+        Some("sec-2"),
+        "le mint porte le secret adopté"
+    );
+    assert_eq!(
+        received_at(&server, "/api/apps/register").await.len(),
+        1,
+        "aucune re-inscription"
+    );
+}
+
+#[tokio::test]
+async fn test_get_token_adopts_during_cooldown_without_tick() {
+    // Parité `test_get_m2m_token_adopts_during_cooldown_without_tick` : c'est
+    // la garde du cooldown elle-même qui relit le fichier — l'adoption ne
+    // dépend pas du tick de la boucle de reconnexion.
+    let server = MockServer::start().await;
+    let s = setup(&server).await;
+    mount_seq(
+        &server,
+        "POST",
+        "/api/auth/token",
+        SeqResponder::new(
+            vec![ResponseTemplate::new(401), ResponseTemplate::new(401)],
+            token_ok(&s.clock, "tok-ok", 28),
+        ),
+    )
+    .await;
+    mount_seq(
+        &server,
+        "POST",
+        "/api/apps/register",
+        SeqResponder::new(vec![], ResponseTemplate::new(401)),
+    )
+    .await;
+
+    assert_eq!(
+        remaining_secs(&s, s.m2m.get_token().await.expect_err("impasse")),
+        15,
+        "cooldown posé"
+    );
+    push_secret(&s, "sec-2");
+    assert_eq!(
+        s.m2m
+            .get_token()
+            .await
+            .expect("cooldown levé par l'adoption"),
+        "tok-ok"
+    );
+    let mints = received_at(&server, "/api/auth/token").await;
+    assert_eq!(
+        sent_secret(mints.last().expect("mint")).as_deref(),
+        Some("sec-2")
+    );
+    assert_eq!(
+        received_at(&server, "/api/apps/register").await.len(),
+        1,
+        "aucune re-inscription"
+    );
+}
+
+#[tokio::test]
+async fn test_adopt_is_noop_when_file_unchanged() {
+    // Parité `test_adopt_is_noop_when_file_unchanged`, étendue : un fichier
+    // inchangé ne lève ni le cooldown ni les compteurs.
+    let server = MockServer::start().await;
+    let s = setup(&server).await;
+    // App saine — credentials chargées en mémoire, comme après le register
+    // de démarrage (cache-hit fichier, aucun réseau) : fichier = mémoire →
+    // rien à adopter.
+    s.registry
+        .register()
+        .await
+        .expect("register : cache-hit fichier");
+    assert!(!s.m2m.adopt_shared_credentials_if_changed().await);
+
+    dead_end_mocks(&server).await;
+    assert_eq!(
+        remaining_secs(&s, s.m2m.get_token().await.expect_err("impasse 1")),
+        15
+    );
+    s.clock.advance(Duration::from_secs(16));
+    let _ = s
+        .m2m
+        .get_token()
+        .await
+        .expect_err("impasse 2 (resync ignoré)");
+    s.clock.advance(Duration::from_secs(31));
+    assert_eq!(
+        remaining_secs(&s, s.m2m.get_token().await.expect_err("impasse 3")),
+        60
+    );
+
+    assert!(!s.m2m.adopt_shared_credentials_if_changed().await);
+    assert_eq!(
+        remaining_secs(&s, s.m2m.get_token().await.expect_err("cooldown conservé")),
+        60,
+        "sans adoption, le cooldown reste posé"
+    );
+    // La prochaine impasse continue au palier 4 (120 s), pas au palier 1.
+    s.clock.advance(Duration::from_secs(61));
+    assert_eq!(
+        remaining_secs(&s, s.m2m.get_token().await.expect_err("impasse 4")),
+        120,
+        "compteur 401 conservé"
+    );
+}
+
+#[tokio::test]
+async fn test_adopted_secret_still_invalid_restarts_at_step_one() {
+    // Parité `test_adopted_secret_still_invalid_restarts_at_step_one` : le
+    // secret adopté est encore invalide → le cycle repart au palier 1, sans
+    // boucle rapide.
+    let server = MockServer::start().await;
+    let s = setup(&server).await;
+    dead_end_mocks(&server).await;
+    assert_eq!(
+        remaining_secs(&s, s.m2m.get_token().await.expect_err("impasse")),
+        15
+    );
+    assert!(s.m2m.dead_end_logged());
+
+    push_secret(&s, "sec-faux");
+    assert!(s.m2m.adopt_shared_credentials_if_changed().await);
+    assert!(
+        !s.m2m.dead_end_logged(),
+        "l'adoption réarme le journal : nouvel épisode"
+    );
+
+    // Le secret adopté est refusé : un seul mint (le resync reste ignoré
+    // 30 s après l'échec), aucune ré-inscription, cooldown du palier 1.
+    let _ = s
+        .m2m
+        .get_token()
+        .await
+        .expect_err("secret adopté encore invalide");
+    let mints = received_at(&server, "/api/auth/token").await;
+    assert_eq!(
+        mints.len(),
+        3,
+        "un seul mint : pas de nouvelle impasse réseau"
+    );
+    assert_eq!(
+        sent_secret(mints.last().expect("mint")).as_deref(),
+        Some("sec-faux"),
+        "le mint porte le secret adopté"
+    );
+    assert_eq!(
+        remaining_secs(&s, s.m2m.get_token().await.expect_err("cooldown")),
+        15,
+        "le cycle repart au palier 1"
+    );
+    assert_eq!(
+        received_at(&server, "/api/apps/register").await.len(),
+        1,
+        "aucune re-inscription"
+    );
+}
+
+#[tokio::test]
+async fn test_adopt_drops_token_cached_with_previous_secret() {
+    // L'adoption remplace les credentials (nouvel objet, sans token) : le
+    // token en cache, minté avec l'ancien secret, n'est jamais resservi.
+    let server = MockServer::start().await;
+    let s = setup(&server).await;
+    mount_seq(
+        &server,
+        "POST",
+        "/api/auth/token",
+        SeqResponder::new(
+            vec![token_ok(&s.clock, "tok-old", 30)],
+            token_ok(&s.clock, "tok-new", 30),
+        ),
+    )
+    .await;
+    assert_eq!(s.m2m.get_token().await.expect("jeton initial"), "tok-old");
+    assert_eq!(s.m2m.get_token().await.expect("jeton en cache"), "tok-old");
+
+    push_secret(&s, "sec-2");
+    assert!(s.m2m.adopt_shared_credentials_if_changed().await);
+    assert_eq!(
+        s.m2m.get_token().await.expect("mint avec le secret adopté"),
+        "tok-new"
+    );
+    let mints = received_at(&server, "/api/auth/token").await;
+    assert_eq!(mints.len(), 2, "un nouveau mint, pas le cache");
+    assert_eq!(
+        sent_secret(mints.last().expect("mint")).as_deref(),
+        Some("sec-2")
+    );
+}
+
+#[tokio::test]
+async fn test_adopt_resets_403_strikes() {
+    // Parité : l'adoption remet aussi à zéro les strikes 403 — un nouveau 403
+    // repart à 60 s, même sans jeton 200 entre-temps.
+    let server = MockServer::start().await;
+    let s = setup(&server).await;
+    mount_seq(
+        &server,
+        "POST",
+        "/api/auth/token",
+        SeqResponder::new(
+            vec![ResponseTemplate::new(403), ResponseTemplate::new(403)],
+            ResponseTemplate::new(403),
+        ),
+    )
+    .await;
+    mount_seq(
+        &server,
+        "POST",
+        "/api/apps/register",
+        SeqResponder::new(vec![], ResponseTemplate::new(401)),
+    )
+    .await;
+
+    assert_eq!(
+        remaining_secs(&s, s.m2m.get_token().await.expect_err("403 #1")),
+        60
+    );
+    s.clock.advance(Duration::from_secs(61));
+    assert_eq!(
+        remaining_secs(&s, s.m2m.get_token().await.expect_err("403 #2")),
+        120
+    );
+
+    push_secret(&s, "sec-2");
+    assert!(s.m2m.adopt_shared_credentials_if_changed().await);
+    assert_eq!(
+        remaining_secs(&s, s.m2m.get_token().await.expect_err("403 après adoption")),
+        60,
+        "strike 403 remis à zéro par l'adoption"
+    );
+    assert_eq!(received_at(&server, "/api/apps/register").await.len(), 0);
+}
+
+#[tokio::test]
+async fn test_adopt_fills_empty_memory_without_network() {
+    // « Adopte le fichier quand la mémoire est vide » : une app sans
+    // identifiants en mémoire (annexe A, cas sans identifiants au
+    // démarrage) n'attend plus sa prochaine tentative de ré-inscription pour
+    // relire le fichier.
+    let server = MockServer::start().await;
+    // `setup` écrit le fichier sans charger la mémoire (pas de register).
+    let s = setup(&server).await;
+    assert!(s.registry.credentials().is_none(), "mémoire vide");
+    mount_seq(
+        &server,
+        "POST",
+        "/api/auth/token",
+        SeqResponder::new(vec![], token_ok(&s.clock, "tok-ok", 30)),
+    )
+    .await;
+
+    assert!(s.m2m.adopt_shared_credentials_if_changed().await);
+    assert_eq!(s.m2m.get_token().await.expect("mint direct"), "tok-ok");
+    assert_eq!(
+        received_at(&server, "/api/apps/register").await.len(),
+        0,
+        "aucune ré-inscription"
+    );
+}
+
+/// Répondeur unique du `/api/auth/token` pour le scénario « réparation
+/// poussée » : le Hub simulé ne reconnaît que `valid_secret`, tout autre
+/// secret est refusé (401 « Identifiants service account invalides »). L'état
+/// du Hub et le fichier poussé s'accordent par construction — pas de course
+/// entre deux maquettes du même chemin (wiremock 0.6 : à priorité égale, la
+/// PREMIÈRE maquette montée l'emporte).
+struct SecretGate {
+    valid_secret: String,
+    token: ResponseTemplate,
+}
+
+impl Respond for SecretGate {
+    fn respond(&self, request: &Request) -> ResponseTemplate {
+        if form_value(&request.body, "client_secret").as_deref() == Some(self.valid_secret.as_str())
+        {
+            self.token.clone()
+        } else {
+            ResponseTemplate::new(401)
+                .set_body_json(json!({"detail": "Identifiants service account invalides"}))
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_wait_until_ready_adopts_pushed_credentials() {
+    let server = MockServer::start().await;
+    let s = setup(&server).await;
+    // Hub : seul `sec-2` (le secret que la réparation pousse) est accepté ;
+    // la ré-inscription sans jeton est toujours refusée.
+    Mock::given(method("POST"))
+        .and(path("/api/auth/token"))
+        .respond_with(SecretGate {
+            valid_secret: "sec-2".to_string(),
+            token: token_ok(&s.clock, "tok-ok", 28),
+        })
+        .mount(&server)
+        .await;
+    mount_seq(
+        &server,
+        "POST",
+        "/api/apps/register",
+        SeqResponder::new(vec![], ResponseTemplate::new(401)),
+    )
+    .await;
+    let (_tx, rx) = tokio::sync::watch::channel(false);
+    let m2m = s.m2m.clone();
+    let wait = tokio::spawn(async move { m2m.wait_until_ready(rx).await });
+
+    // Première impasse : 2 mints refusés + 1 ré-inscription refusée →
+    // coupe-circuit armé (palier 1, 15 s).
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while received_at(&server, "/api/apps/register").await.is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("premiere impasse");
+
+    // Le Hub pousse le secret réparé dans le fichier partagé (annexe A) : la
+    // boucle le relit à son tick suivant, en plein coupe-circuit.
+    push_secret(&s, "sec-2");
+    let (token, recovered) = tokio::time::timeout(Duration::from_secs(5), wait)
+        .await
+        .expect("adoption en 15 s")
+        .expect("tâche de re-sonde")
+        .expect("Ok");
+    assert_eq!(token, "tok-ok");
+    assert!(recovered, "un refus a précédé le jeton 200");
+
+    let mints = received_at(&server, "/api/auth/token").await;
+    assert_eq!(
+        mints
+            .iter()
+            .filter(|r| sent_secret(r).as_deref() == Some("sec-1"))
+            .count(),
+        2,
+        "après la poussée, plus aucun mint avec l'ancien secret"
+    );
+    assert_eq!(
+        sent_secret(mints.last().expect("mint")).as_deref(),
+        Some("sec-2")
+    );
+    assert_eq!(
+        received_at(&server, "/api/apps/register").await.len(),
+        1,
+        "aucune re-inscription"
+    );
+    assert_eq!(
+        s.clock.recorded_sleeps(),
+        vec![Duration::from_secs(15)],
+        "adoption au tick suivant : un seul tick d'attente, aucun backoff de retry"
+    );
+}
+
+// ---------------------------------------------------------------------------
 // Re-sonde M2M (parité hub_reconnection_loop) : boucle wait_until_ready
 // ---------------------------------------------------------------------------
 
