@@ -210,6 +210,27 @@ async def test_dead_end_logs_error_once_then_debug(dead_end_client, caplog):
     assert len(debugs) == 2
 
 
+async def test_dead_end_error_announces_cause_and_delay_before_next_try(dead_end_client, caplog):
+    """L'ERROR d'épisode dit sa cause (jeton M2M refusé 401, ré-inscription
+    refusée : identifiants orphelins) et le délai avant la nouvelle tentative
+    — celui du palier réellement armé. Gigue neutralisée : 15 s au premier
+    épisode, puis 30 s et 60 s pour les répétitions, restées en DEBUG."""
+    caplog.set_level(logging.DEBUG, logger="hub_socle.hub_client")
+    calls: list = []
+    with _with_transport(_mk_transport(calls, {"token": 401})):
+        for _ in range(3):
+            assert await hub_client.get_m2m_token() is None
+            _time_passes(hub_client)
+    episode = [r for r in caplog.records if "Resync échoué" in r.getMessage()]
+    assert [r.levelno for r in episode] == [logging.ERROR, logging.DEBUG, logging.DEBUG]
+    first = episode[0].getMessage()
+    assert "401" in first
+    assert "ré-inscription refusée" in first
+    assert "nouvelle tentative dans 15s" in first
+    assert "nouvelle tentative dans 30s" in episode[1].getMessage()
+    assert "nouvelle tentative dans 60s" in episode[2].getMessage()
+
+
 async def test_dead_end_error_is_rearmed_after_success(dead_end_client, caplog):
     caplog.set_level(logging.DEBUG, logger="hub_socle.hub_client")
     calls: list = []

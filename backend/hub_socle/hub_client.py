@@ -530,6 +530,20 @@ class HubClient:
         self._dead_end_logged = True
         logger.error(message)
 
+    def _arm_dead_end(self) -> float:
+        """Arme le coupe-circuit de l'impasse M2M : un échec de plus, le
+        cooldown partagé (401/403) repoussé au palier de ce compte — palier
+        gigué de _M2M_401_BACKOFF_STEPS_S — et le canal M2M marqué
+        indisponible. Renvoie le délai effectif (secondes) avant la nouvelle
+        tentative, pour le journal de l'appelant. Parité arm_dead_end de la
+        crate Rust hub-client (qui rend l'échéance)."""
+        self._m2m_401_strikes += 1
+        cooldown_s = _apply_jitter(_M2M_401_BACKOFF_STEPS_S[
+            min(self._m2m_401_strikes - 1, len(_M2M_401_BACKOFF_STEPS_S) - 1)])
+        self._m2m_cooldown_until = datetime.now(timezone.utc) + timedelta(seconds=cooldown_s)
+        self._m2m_unavailable = True
+        return cooldown_s
+
     async def _fire_dead_end_hooks(self) -> None:
         """Prévient les hooks enregistrés que le coupe-circuit vient de s'armer.
 
@@ -1327,18 +1341,19 @@ class HubClient:
                         logger.info(f"🔄 Retry après resync (backoff {backoff}s)...")
                         await asyncio.sleep(backoff)
                         return await self.get_m2m_token(_retry_count=_retry_count + 1)
-                    self._log_dead_end("❌ Resync échoué")
+                    # Impasse : jeton 401 et resync refusé ou impossible. Le
+                    # coupe-circuit coupe TOUT appel réseau (mint et register)
+                    # jusqu'au cooldown — palier _M2M_401_BACKOFF_STEPS_S,
+                    # compteur distinct des strikes 403, même cooldown. Le
+                    # journal dit la cause et le délai armé (parité du 403).
+                    cooldown_s = self._arm_dead_end()
+                    self._log_dead_end(
+                        f"❌ Resync échoué — jeton M2M refusé (401), "
+                        f"ré-inscription refusée par le Hub : identifiants M2M "
+                        f"orphelins ; nouvelle tentative dans {cooldown_s:.0f}s")
                 else:
+                    self._arm_dead_end()
                     logger.error(f"❌ Max tentatives atteint ({MAX_RESYNC_ATTEMPTS}), abandon")
-                # Impasse : jeton 401 et resync refusé ou impossible. Le
-                # coupe-circuit coupe TOUT appel réseau (mint et register)
-                # jusqu'au cooldown — palier _M2M_401_BACKOFF_STEPS_S,
-                # compteur distinct des strikes 403, même cooldown.
-                self._m2m_401_strikes += 1
-                cooldown_s = _apply_jitter(_M2M_401_BACKOFF_STEPS_S[
-                    min(self._m2m_401_strikes - 1, len(_M2M_401_BACKOFF_STEPS_S) - 1)])
-                self._m2m_cooldown_until = datetime.now(timezone.utc) + timedelta(seconds=cooldown_s)
-                self._m2m_unavailable = True
                 await self._fire_dead_end_hooks()
                 return None
             
