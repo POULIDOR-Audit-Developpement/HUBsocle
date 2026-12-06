@@ -16,6 +16,7 @@ Fonctionnalités :
 import httpx
 import asyncio
 import os
+import random
 import tempfile
 import time
 import uuid
@@ -146,6 +147,23 @@ _RESYNC_COOLDOWN_SECONDS = 30
 _M2M_403_COOLDOWN_BASE_S = 60
 _M2M_403_COOLDOWN_MAX_S = 300
 
+# Coupe-circuit de l'impasse M2M (spec 2026-12-06 §6.6) : identifiants en
+# mémoire, mais jeton 401 PUIS ré-inscription refusée (401 « Token M2M
+# requis pour réinscrire cette application »). Avant : 2 mints + 1 register
+# à chaque cycle applicatif (15 s), indéfiniment. La branche 401 en échec
+# pose le cooldown M2M sur ces paliers, comptés par _m2m_401_strikes —
+# distinct des strikes 403, même cooldown : un seul silence réseau pour les
+# deux. Remis à zéro au premier jeton 200. Gigue ± 20 % pour que les apps
+# d'une flotte ne retombent pas toutes en même temps. Parité
+# M2M_401_BACKOFF_STEPS_S de la crate Rust hub-client.
+_M2M_401_BACKOFF_STEPS_S: tuple[int, ...] = (15, 30, 60, 120, 300, 600, 1200, 1800)
+_M2M_JITTER_RATIO: float = 0.2
+
+
+def _apply_jitter(seconds: float) -> float:
+    """`seconds` perturbé de ± _M2M_JITTER_RATIO (parité jitter_factor de la crate Rust)."""
+    return seconds * (1 + random.uniform(-_M2M_JITTER_RATIO, _M2M_JITTER_RATIO))
+
 # Durée de cache pour les services découverts (en secondes)
 DISCOVERED_SERVICES_CACHE_TTL = 60
 
@@ -255,9 +273,14 @@ class HubClient:
         self._last_register_unchanged = False
         # Cooldown M2M après 403 « SA désactivé » (voir _M2M_403_COOLDOWN_*) :
         # None = pas de cooldown ; sinon datetime UTC jusqu'auquel on ne
-        # tente NI mint NI register (renvoie None sans appel réseau).
+        # tente NI mint NI register (renvoie None sans appel réseau). Posé
+        # aussi par la branche 401 en échec (impasse, voir
+        # _M2M_401_BACKOFF_STEPS_S) : un seul cooldown pour les deux.
         self._m2m_cooldown_until: Optional[datetime] = None
         self._m2m_403_strikes: int = 0
+        # Échecs consécutifs de l'impasse 401 (jeton 401, resync en échec) :
+        # index du palier de cooldown. Remis à zéro au premier jeton 200.
+        self._m2m_401_strikes: int = 0
         # Canal M2M indisponible : posé quand un mint est refusé (403 SA
         # désactivé / 401 secret invalide), levé au mint 200. Lu par la
         # santé (hub_connected) — app.state.is_registered, figé au boot,
@@ -1056,14 +1079,26 @@ class HubClient:
     async def _auto_resync(self) -> bool:
         """
         Resynchronisation automatique en cas de secret invalide.
-        Protection contre les boucles: max 1 resync toutes les 30 secondes.
+        Protection contre les boucles: max 1 resync toutes les 30 secondes,
+        et AUCUN appel réseau tant que le cooldown M2M est actif (403 SA
+        désactivé ou impasse 401 — coupe-circuit, spec 2026-12-06 §6.6).
         
         Returns:
             True si resync réussi, False sinon
         """
+        now_utc = datetime.now(timezone.utc)
+        # Coupe-circuit M2M : aucun réseau. get_m2m_token est déjà gardé ;
+        # ce garde-fou couvre call_discovered_service et call_hub_endpoint,
+        # qui appellent _auto_resync directement (401 sur un appel de
+        # service) — et toute autre voie de resync.
+        if self._m2m_cooldown_until and now_utc < self._m2m_cooldown_until:
+            logger.debug(
+                f"⏸️ Resync ignoré (cooldown M2M actif jusqu'à "
+                f"{self._m2m_cooldown_until.isoformat()}) — pas d'appel réseau")
+            return False
         # Protection contre les boucles de resync
         if self._last_resync_attempt:
-            elapsed = (datetime.now(timezone.utc) - self._last_resync_attempt).total_seconds()
+            elapsed = (now_utc - self._last_resync_attempt).total_seconds()
             if elapsed < _RESYNC_COOLDOWN_SECONDS:
                 logger.warning(f"⚠️ Resync ignoré (dernier il y a {elapsed:.0f}s, cooldown 30s)")
                 return False
@@ -1076,7 +1111,13 @@ class HubClient:
             self._credentials.access_token = None
             self._credentials.token_expires_at = None
         
-        return await self._recover_credentials()
+        recovered = await self._recover_credentials()
+        if not recovered:
+            # Tentative en échec : l'horodater. Sans cela le cooldown de
+            # resync de 30 s ne s'appliquait jamais (il n'était posé que
+            # sur les succès) — spec 2026-12-06 §6.6.
+            self._last_resync_attempt = datetime.now(timezone.utc)
+        return recovered
     
     async def get_m2m_token(self, _retry_count: int = 0) -> Optional[str]:
         """
@@ -1100,14 +1141,15 @@ class HubClient:
             logger.error("❌ Impossible d'enregistrer l'application")
             return None
 
-        # Cooldown post-403 : renvoyer None sans AUCUN appel réseau (ni mint
-        # ni register) tant que le délai n'est pas écoulé — l'app réessaiera
-        # au prochain cycle applicatif. Levé au premier mint 200.
+        # Coupe-circuit M2M (403 SA désactivé ou impasse 401) : renvoyer None
+        # sans AUCUN appel réseau (ni mint ni register) tant que le délai
+        # n'est pas écoulé — l'app réessaiera au prochain cycle applicatif.
+        # Levé au premier mint 200.
         now_utc = datetime.now(timezone.utc)
         if self._m2m_cooldown_until and now_utc < self._m2m_cooldown_until:
             logger.debug(
                 f"⏸️ Cooldown M2M actif jusqu'à {self._m2m_cooldown_until.isoformat()} "
-                f"(403 SA désactivé) — pas de tentative")
+                f"(jeton refusé) — pas de tentative")
             return None
         
         # Vérifier si le token actuel est encore valide (marge de 2 min)
@@ -1134,10 +1176,11 @@ class HubClient:
             if response.status_code == 200:
                 data = response.json()
                 self._credentials.access_token = data["access_token"]
-                # Mint réussi → rétablissement : cooldown, strikes et flag
-                # d'indisponibilité M2M remis à zéro
+                # Mint réussi → rétablissement : cooldown, strikes 403 et
+                # 401, flag d'indisponibilité M2M remis à zéro
                 self._m2m_cooldown_until = None
                 self._m2m_403_strikes = 0
+                self._m2m_401_strikes = 0
                 self._m2m_unavailable = False
                 
                 # Parser l'expiration si fournie
@@ -1167,10 +1210,17 @@ class HubClient:
                         logger.info(f"🔄 Retry après resync (backoff {backoff}s)...")
                         await asyncio.sleep(backoff)
                         return await self.get_m2m_token(_retry_count=_retry_count + 1)
-                    else:
-                        logger.error(f"❌ Resync échoué")
+                    logger.error(f"❌ Resync échoué")
                 else:
                     logger.error(f"❌ Max tentatives atteint ({MAX_RESYNC_ATTEMPTS}), abandon")
+                # Impasse : jeton 401 et resync refusé ou impossible. Le
+                # coupe-circuit coupe TOUT appel réseau (mint et register)
+                # jusqu'au cooldown — palier _M2M_401_BACKOFF_STEPS_S,
+                # compteur distinct des strikes 403, même cooldown.
+                self._m2m_401_strikes += 1
+                cooldown_s = _apply_jitter(_M2M_401_BACKOFF_STEPS_S[
+                    min(self._m2m_401_strikes - 1, len(_M2M_401_BACKOFF_STEPS_S) - 1)])
+                self._m2m_cooldown_until = datetime.now(timezone.utc) + timedelta(seconds=cooldown_s)
                 self._m2m_unavailable = True
                 return None
             
