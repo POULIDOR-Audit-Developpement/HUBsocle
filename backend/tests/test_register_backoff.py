@@ -286,6 +286,36 @@ async def test_lifespan_unregisters_dead_end_hook_on_shutdown():
     assert len(hooks) == before, "l'arrêt de l'app retire son hook"
 
 
+async def test_loop_registers_after_adoption_filled_empty_memory(monkeypatch):
+    """Mémoire vide au départ, fichier partagé pourvu entre-temps : le tick
+    adopte et l'app devient « enregistrée » — la boucle doit quand même
+    passer par register(), qui pousse l'état déclaré (depends.yaml,
+    is_shared) et réinscrit sur changement de version. Sans lui, rien de
+    tout cela ne part avant un redémarrage."""
+    delays: list = []
+    monkeypatch.setattr(app_module.asyncio, "sleep", _fake_sleep_recorder(delays, stop_after=3))
+    fake_hub = _patch_hub(monkeypatch)                  # is_registered False au départ
+    order: list = []
+
+    def _adopt():
+        if fake_hub.is_registered:
+            return False
+        order.append("adopt")
+        fake_hub.is_registered = True                   # le fichier partagé a pourvu la mémoire vide
+        return True
+
+    fake_hub.adopt_shared_credentials_if_changed = MagicMock(side_effect=_adopt)
+    fake_hub.register = AsyncMock(side_effect=lambda: order.append("register") or True)
+    fake_hub.get_m2m_token = AsyncMock(side_effect=lambda: order.append("token") or "tok")
+
+    await hub_reconnection_loop()
+
+    assert fake_hub.register.await_count == 1, "l'adoption ne doit pas court-circuiter register()"
+    assert order[:3] == ["adopt", "register", "token"], "register() passe avant la suite du tour"
+    assert order.count("token") == 2, "la boucle poursuit normalement (sonde M2M à chaque tour)"
+    assert delays == [15, 15, 15], "app enregistrée : compteur d'échecs au palier minimal"
+
+
 # ============================================================
 # S1b — log 401 unique dans _do_register (hub_socle.hub_client)
 # ============================================================

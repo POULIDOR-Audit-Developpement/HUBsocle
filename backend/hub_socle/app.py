@@ -107,6 +107,9 @@ async def hub_reconnection_loop():
     ainsi adoptée en 15 s, quel que soit le palier du coupe-circuit (spec
     2026-12-06 §6.6). L'espacement des appels réseau, lui, est porté par le
     coupe-circuit du client.
+
+    Cette relecture ne court-circuite pas register() : la ré-inscription se
+    décide sur l'état d'enregistrement d'AVANT le tick, comme sans lui.
     """
     attempt = 0  # échecs consécutifs depuis le dernier enregistrement réussi
     m2m_refused = False  # True quand un mint a été refusé depuis le dernier mint 200
@@ -114,10 +117,15 @@ async def hub_reconnection_loop():
         try:
             await asyncio.sleep(
                 _BACKOFF_STEPS[min(attempt, len(_BACKOFF_STEPS) - 1)])
+            # Décision de ré-inscription prise sur l'état AVANT le tick : si
+            # l'adoption comble une mémoire vide, register() doit quand même
+            # passer — c'est lui qui pousse l'état déclaré (depends.yaml,
+            # is_shared) et réinscrit sur changement de version.
+            was_registered = hub_client.is_registered
             # Tick local : relire le fichier partagé avant de décider d'un
             # appel réseau (lecture seule, jamais throttlée).
             hub_client.adopt_shared_credentials_if_changed()
-            if not hub_client.is_registered:
+            if not was_registered:
                 logger.info("🔄 Hub non enregistré, tentative de reconnexion...")
                 if await hub_client.register():
                     await hub_auth.initialize()
