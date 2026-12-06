@@ -12,9 +12,17 @@
 //! - coupe-circuit de l'impasse 401 (identifiants en mémoire mais refusées :
 //!   jeton 401 puis ré-inscription 401) : cooldown [`M2M_401_BACKOFF_STEPS_S`]
 //!   (15 s → 1 800 s en plafond, gigue ± 20 % via [`Clock::jitter_factor`]),
-//!   compteur d'échecs remis à zéro au premier mint 200, un seul `ERROR` par
-//!   épisode puis `DEBUG` ([`M2M::dead_end_logged`]) ; toute voie de resync
-//!   passe le coupe-circuit (`M2M::auto_resync`) ;
+//!   compteur d'échecs remis à zéro au premier mint 200 ; un seul `ERROR` par
+//!   épisode — il dit la cause et le délai armé — puis `DEBUG`
+//!   ([`M2M::dead_end_logged`]) ; après un 401, resync refusé ou ignoré, le
+//!   cooldown armé est rendu [`M2mError::CooldownUntil`] ; toute voie de
+//!   resync passe le coupe-circuit (`M2M::auto_resync`) ;
+//! - course adoption / récupération en vol : le secret en mémoire change
+//!   pendant le resync d'un 401 (fichier partagé adopté par la veille ou un
+//!   appel concurrent, mémoire purgée par la voie 404) — l'échec qui arrive
+//!   ensuite ne conclut pas l'impasse : ni armement, ni `m2m_unavailable`,
+//!   ni épisode journalisé ; l'appel suivant repart des identifiants en
+//!   mémoire (parité `_replaced_during_resync`) ;
 //! - relecture locale du fichier partagé
 //!   ([`M2M::adopt_shared_credentials_if_changed`]) : sans réseau, JAMAIS
 //!   throttlée — à chaque tick de [`M2M::wait_until_ready`], puis par la
@@ -130,11 +138,17 @@ pub enum M2mError {
     #[error("app non enregistrée : {0}")]
     NotRegistered(String),
     /// Cooldown M2M actif (403 SA désactivé, ou impasse 401) : aucun appel
-    /// réseau jusqu'à `until`.
+    /// réseau jusqu'à `until`. Rendu aussi par un mint 401 dont le resync a
+    /// été refusé ou ignoré (throttle de 30 s) : le coupe-circuit armé est
+    /// alors la cause première de l'échec des prochains appels.
     #[error("cooldown M2M actif jusqu'à {until}")]
     CooldownUntil { until: DateTime<Utc> },
     #[error("token M2M refusé : HTTP {status}")]
     TokenRejected { status: u16 },
+    /// Resync impossible, sans cooldown armé par l'appel. `0` dit pourquoi :
+    /// « identifiants remplacés pendant le resync » (course adoption /
+    /// récupération en vol, mémoire purgée par la voie 404), resync d'un
+    /// appel applicatif refusé ou ignoré.
     #[error("resync impossible : {0}")]
     ResyncFailed(String),
     #[error("max tentatives de resync atteint ({0})")]
@@ -646,7 +660,9 @@ impl M2M {
 
     /// Journal de l'impasse M2M — parité `_log_dead_end` : un seul `ERROR` par
     /// épisode, puis `DEBUG` tant qu'il dure ; réarmé au premier mint 200 et à
-    /// l'adoption du fichier partagé. Le secret ne figure jamais ici.
+    /// l'adoption du fichier partagé. Le message de l'épisode du mint dit la
+    /// cause et le délai armé (cf. [`M2M::get_token`]). Le secret ne figure
+    /// jamais ici.
     fn log_dead_end(&self, message: &str) {
         if self.dead_end_logged.swap(true, Ordering::SeqCst) {
             debug!("{message}");
