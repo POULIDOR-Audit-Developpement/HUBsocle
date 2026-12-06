@@ -14,7 +14,9 @@
 //!   trusted 200-sans-secret → fallback legacy `POST /api/apps/me/regenerate-secret`
 //!   (headers `X-Slug` + `X-Client-ID`) ; trusted 404 → purge + register frais ;
 //!   resync 401 → même chaîne avec cooldown 30 s (cf. [`Registry::auto_resync`],
-//!   consommé par `m2m`) ;
+//!   consommé par `m2m` ; l'horodatage de tentative est posé aussi sur un
+//!   échec, et l'issue détaillée (`ResyncOutcome`) alimente le coupe-circuit
+//!   de l'impasse 401 côté `m2m`) ;
 //! - mint d'un token SA avant le register quand des credentials locales
 //!   existent (mode enforced du Hub, parité `_mint_access_token`) ;
 //! - `push_depends` : depends.yaml → `POST /api/apps/dependencies` ;
@@ -54,6 +56,23 @@ pub const REGISTER_LOCK_FILE_NAME: &str = ".hub_register.lock";
 /// Cooldown entre resyncs automatiques (401) — parité `_auto_resync`.
 pub const RESYNC_COOLDOWN_SECONDS: i64 = 30;
 
+/// Issue d'un resync automatique ([`Registry::auto_resync`]). Le coupe-circuit
+/// de l'impasse 401 (`m2m`) doit distinguer un resync *ignoré* — aucun appel
+/// réseau, rien de nouveau à espérer avant 30 s — d'un resync *tenté puis
+/// refusé*, qui arme le cooldown de son palier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ResyncOutcome {
+    /// Credentials récupérées (rotation côté Hub, adoption du fichier
+    /// partagé, fallback legacy).
+    Recovered,
+    /// Resync ignoré, sans appel réseau : cooldown de 30 s non écoulé depuis
+    /// la dernière tentative.
+    Throttled,
+    /// Resync tenté et refusé : impasse (jeton 401, puis ré-inscription 401),
+    /// Hub injoignable…
+    Failed,
+}
+
 /// Marqueur idempotent envoyé sur CHAQUE POST register (valeur `"1"`) : un Hub
 /// récent répond alors `secret_rotated:false` sans ré-émettre le secret quand
 /// la preuve M2M du token SA est valide (anti-course multi-instances). Un Hub
@@ -65,6 +84,11 @@ pub const REGISTER_IDEMPOTENT_HEADER: &str = "X-Hub-Register-Idempotent";
 pub const TOKEN_EXPIRY_FALLBACK_MINUTES: i64 = 28;
 /// Marge de renouvellement du token en cache — parité 2 min.
 pub const TOKEN_CACHE_MARGIN_MINUTES: i64 = 2;
+
+/// Gigue des paliers du coupe-circuit 401 : ± 20 % — parité
+/// `_M2M_JITTER_RATIO`. Appliquée via [`Clock::jitter_factor`] : réelle sur
+/// [`SystemClock`], neutre (1,0) sur [`MockClock`] pour des tests exacts.
+pub const M2M_JITTER_RATIO: f64 = 0.2;
 
 // ---------------------------------------------------------------------------
 // Horloge injectable (deadlines cooldown/cache testables sans sleep réel)
@@ -79,6 +103,21 @@ pub trait Clock: Send + Sync + 'static {
     /// Attend `duration`. Les horloges de test avancent virtuellement et
     /// retournent immédiatement (aucun sleep réel dans les tests).
     fn sleep(&self, duration: Duration) -> Pin<Box<dyn Future<Output = ()> + Send>>;
+    /// Facteur de gigue des paliers du coupe-circuit 401 (parité
+    /// `_apply_jitter`, ± [`M2M_JITTER_RATIO`]). Défaut neutre : les horloges
+    /// de test gardent des durées exactes ; [`SystemClock`] porte la gigue
+    /// réelle.
+    fn jitter_factor(&self) -> f64 {
+        1.0
+    }
+}
+
+/// Gigue « ± 20 % » dérivée des sous-secondes de l'horloge — équivalent
+/// déterministe du `random.uniform(-0.2, 0.2)` de `_apply_jitter` (aucun
+/// générateur aléatoire à semer) : `0.8 + (nanos % 401) / 1000` parcourt
+/// exactement [0.8 ; 1.2].
+pub(crate) fn jitter_factor_from_nanos(subsec_nanos: u32) -> f64 {
+    (1.0 - M2M_JITTER_RATIO) + f64::from(subsec_nanos % 401) / 1000.0
 }
 
 /// Horloge réelle (production) : UTC système + `tokio::time::sleep`.
@@ -93,11 +132,19 @@ impl Clock for SystemClock {
     fn sleep(&self, duration: Duration) -> Pin<Box<dyn Future<Output = ()> + Send>> {
         Box::pin(tokio::time::sleep(duration))
     }
+
+    /// Gigue réelle des paliers du coupe-circuit 401, prélevée sur les
+    /// sous-secondes de l'horloge système.
+    fn jitter_factor(&self) -> f64 {
+        jitter_factor_from_nanos(Utc::now().timestamp_subsec_nanos())
+    }
 }
 
 /// Horloge virtuelle (tests) : `now` fixe au départ, avancée par
 /// [`MockClock::advance`] et par chaque [`Clock::sleep`] (le sleep enregistre
-/// la durée demandée — assert des backoffs — puis avance l'horloge).
+/// la durée demandée — assert des backoffs — puis avance l'horloge). Gigue
+/// neutre ([`Clock::jitter_factor`] = 1,0) : les durées de cooldown sont
+/// exactes.
 pub struct MockClock {
     state: Mutex<MockState>,
 }
@@ -227,6 +274,10 @@ pub struct Registry {
     resync_lock: tokio::sync::Mutex<()>,
     last_resync_attempt: Mutex<Option<DateTime<Utc>>>,
     resync_count: AtomicU64,
+    /// Le 401 de ré-inscription a déjà été journalisé en `ERROR` (chemin «
+    /// sans identifiants ») — parité `_register_401_logged` ; les répétitions
+    /// passent en `DEBUG`. Réarmé quand `register()` réussit.
+    register_401_logged: AtomicBool,
 }
 
 impl Registry {
@@ -242,6 +293,7 @@ impl Registry {
             resync_lock: tokio::sync::Mutex::new(()),
             last_resync_attempt: Mutex::new(None),
             resync_count: AtomicU64::new(0),
+            register_401_logged: AtomicBool::new(false),
         }
     }
 
@@ -271,6 +323,12 @@ impl Registry {
 
     fn lock_state(&self) -> MutexGuard<'_, Option<StoredCredentials>> {
         self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn lock_last_resync_attempt(&self) -> MutexGuard<'_, Option<DateTime<Utc>>> {
+        self.last_resync_attempt
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
@@ -443,7 +501,20 @@ impl Registry {
     /// 3. override env `M2M_CLIENT_ID`/`M2M_CLIENT_SECRET` ;
     /// 4. lock fichier flock (attente d'un autre worker éventuel) puis
     ///    enregistrement réel [`Registry::do_register`].
+    ///
+    /// Un register réussi réarme le journal du 401 de ré-inscription
+    /// (`register_401_logged`) : le prochain 401 se journalise de
+    /// nouveau en `ERROR` (nouvel incident, nouveau diagnostic lisible).
     pub async fn register(&self) -> Result<Credentials> {
+        let result = self.register_inner().await;
+        if result.is_ok() {
+            self.register_401_logged.store(false, Ordering::SeqCst);
+        }
+        result
+    }
+
+    /// Corps de [`Registry::register`] (voir son ordre de résolution).
+    async fn register_inner(&self) -> Result<Credentials> {
         // Appel ré-entrant : pas de lock (chaînes 401/409/404 — la cascade 403
         // → réenregistrement n'existe plus).
         if self.register_in_progress.load(Ordering::SeqCst) {
@@ -575,10 +646,20 @@ impl Registry {
         let status = response.status().as_u16();
         if status != 200 && status != 409 {
             let body = response.text().await.unwrap_or_default();
-            error!(
+            let message = format!(
                 "❌ Échec enregistrement Hub: {status} - {}",
                 truncate_chars(&body, 200)
             );
+            // Ré-inscription refusée (401 « Token M2M requis pour réinscrire
+            // cette application ») : une seule ligne ERROR, les répétitions en
+            // DEBUG — parité `_register_401_logged` (chemin « sans
+            // identifiants », la boucle de reconnexion backoffe). Les autres
+            // statuts restent en ERROR.
+            if status == 401 && self.register_401_logged.swap(true, Ordering::SeqCst) {
+                debug!("{message}");
+            } else {
+                error!("{message}");
+            }
             return Err(RegistryError::RegisterFailed { status });
         }
 
@@ -771,23 +852,35 @@ impl Registry {
     /// anti-boucle, invalidation du token, puis re-register trusted (parité
     /// `_auto_resync` → `_recover_credentials`). Consommé par `m2m`.
     pub async fn auto_resync(&self) -> bool {
-        if let Some(last) = *self
-            .last_resync_attempt
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-        {
+        matches!(self.auto_resync_detailed().await, ResyncOutcome::Recovered)
+    }
+
+    /// [`Registry::auto_resync`] avec son issue détaillée ([`ResyncOutcome`]) :
+    /// le coupe-circuit de `m2m` traite différemment un resync ignoré sans
+    /// réseau et un resync tenté puis refusé.
+    pub(crate) async fn auto_resync_detailed(&self) -> ResyncOutcome {
+        if let Some(last) = *self.lock_last_resync_attempt() {
             let elapsed_ms = (self.clock.now_utc() - last).num_milliseconds();
             if elapsed_ms < RESYNC_COOLDOWN_SECONDS * 1000 {
                 warn!(
                     "⚠️ Resync ignoré (dernier il y a {}s, cooldown 30s)",
                     elapsed_ms / 1000
                 );
-                return false;
+                return ResyncOutcome::Throttled;
             }
         }
         warn!("🔄 Secret invalide détecté, resynchronisation automatique…");
         self.invalidate_cached_token();
-        self.recover_credentials().await.is_ok()
+        match self.recover_credentials().await {
+            Ok(_) => ResyncOutcome::Recovered,
+            Err(_) => {
+                // Resync tenté et refusé : poser l'horodatage de tentative,
+                // le cooldown de 30 s s'applique enfin (il n'était posé que
+                // sur un succès — le chemin en échec repartait à chaque appel).
+                *self.lock_last_resync_attempt() = Some(self.clock.now_utc());
+                ResyncOutcome::Failed
+            }
+        }
     }
 
     /// Self-heal trusted : ré-enregistrement complet (`POST /api/apps/register`)
@@ -886,10 +979,23 @@ impl Registry {
         }
         if status != 200 {
             let body = response.text().await.unwrap_or_default();
-            error!(
-                "❌ Impossible de récupérer les credentials: {status} - {}",
-                truncate_chars(&body, 200)
-            );
+            // 401 « Token M2M requis pour réinscrire cette application » :
+            // signature de l'impasse (jeton 401 puis ré-inscription refusée),
+            // qui se répète à chaque tentative du coupe-circuit. Le `ERROR` de
+            // la signature est porté par `m2m` (un seul par épisode, cf.
+            // `M2M::log_dead_end`) — ici en `DEBUG`, comme le chemin « sans
+            // identifiants ». Les autres statuts restent en `ERROR`.
+            if status == 401 {
+                debug!(
+                    "❌ Impossible de récupérer les credentials: {status} - {}",
+                    truncate_chars(&body, 200)
+                );
+            } else {
+                error!(
+                    "❌ Impossible de récupérer les credentials: {status} - {}",
+                    truncate_chars(&body, 200)
+                );
+            }
             return Err(RegistryError::RegisterFailed { status });
         }
 
@@ -1241,6 +1347,39 @@ mod tests {
             fixed_epoch() + chrono::Duration::seconds(30)
         );
         assert_eq!(clock.recorded_sleeps(), vec![Duration::from_secs(30)]);
+    }
+
+    #[test]
+    fn test_jitter_factor_stays_within_20_percent() {
+        // Parité _apply_jitter : palier × (1 ± _M2M_JITTER_RATIO), soit 12 s
+        // et 18 s pour un palier de 15 s. La gigue dérivée des sous-secondes
+        // de l'horloge couvre exactement [0.8 ; 1.2], modulo 401.
+        assert!((jitter_factor_from_nanos(0) - 0.8).abs() < 1e-9);
+        assert!((jitter_factor_from_nanos(400) - 1.2).abs() < 1e-9);
+        assert!(
+            (jitter_factor_from_nanos(401) - 0.8).abs() < 1e-9,
+            "modulo 401"
+        );
+        for nanos in [0u32, 1, 200, 400, 999_999_999] {
+            let factor = jitter_factor_from_nanos(nanos);
+            assert!(
+                factor >= 0.8 && factor <= 1.2 + 1e-9,
+                "facteur hors ± 20 % : {factor}"
+            );
+        }
+        // Horloge réelle : la gigue vit sur SystemClock.
+        let factor = SystemClock.jitter_factor();
+        assert!(
+            factor >= 0.8 && factor <= 1.2 + 1e-9,
+            "SystemClock : {factor}"
+        );
+    }
+
+    #[test]
+    fn test_mock_clock_jitter_is_neutral() {
+        // Les assertions chiffrées (paliers exacts) exigent une gigue neutre
+        // sur l'horloge de test : la gigue réelle est portée par SystemClock.
+        assert_eq!(MockClock::new(fixed_epoch()).jitter_factor(), 1.0);
     }
 
     #[test]

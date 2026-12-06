@@ -10,7 +10,9 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::future::Future;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -22,8 +24,10 @@ use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
 use hub_client::config::Config;
-use hub_client::m2m::{user_token_context, GuaranteeSink, M2mError, ResponseFormat, M2M};
-use hub_client::registry::{Clock, MockClock, Registry};
+use hub_client::m2m::{
+    user_token_context, GuaranteeSink, M2mError, MultipartUpload, ResponseFormat, M2M,
+};
+use hub_client::registry::{Clock, MockClock, Registry, RegistryError};
 
 fn map(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
     pairs
@@ -108,6 +112,69 @@ async fn received_at(server: &MockServer, route: &str) -> Vec<Request> {
         .collect()
 }
 
+// -- capture des journaux (parité caplog) ---------------------------------------
+
+/// Tampon partagé des lignes émises par le subscriber de capture.
+#[derive(Clone, Default)]
+struct LogBuffer(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for LogBuffer {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Capture des événements `tracing` du thread courant (parité `caplog`) :
+/// `#[tokio::test]` est mono-thread, tout ce que le test attend émet donc
+/// ici. Ligne : `<LEVEL> <cible>: <message>` (DEBUG inclus).
+struct LogCapture {
+    buffer: LogBuffer,
+    _guard: tracing::subscriber::DefaultGuard,
+}
+
+impl LogCapture {
+    fn start() -> LogCapture {
+        let buffer = LogBuffer::default();
+        let writer = {
+            let buffer = buffer.clone();
+            move || buffer.clone()
+        };
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::DEBUG)
+            .with_ansi(false)
+            .without_time()
+            .with_writer(writer)
+            .finish();
+        LogCapture {
+            buffer,
+            _guard: tracing::subscriber::set_default(subscriber),
+        }
+    }
+
+    /// Lignes capturées au niveau `level` et contenant `needle`.
+    fn lines(&self, level: tracing::Level, needle: &str) -> Vec<String> {
+        let bytes = self
+            .buffer
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        String::from_utf8_lossy(&bytes)
+            .lines()
+            .filter(|line| line.starts_with(&format!("{level} ")) && line.contains(needle))
+            .map(str::to_string)
+            .collect()
+    }
+}
+
 // -- sink outbox de test -------------------------------------------------------
 
 #[derive(Debug, Clone)]
@@ -169,23 +236,61 @@ impl GuaranteeSink for MockSink {
 
 struct Setup {
     m2m: Arc<M2M>,
+    registry: Arc<Registry>,
     clock: Arc<MockClock>,
     sink: MockSink,
     dir: PathBuf,
     _dir: tempfile::TempDir,
 }
 
+/// Horloge virtuelle à gigue forcée (parité `_apply_jitter` borné) : même
+/// temps virtuel que [`MockClock`], [`Clock::jitter_factor`] fixé.
+struct JitterClock {
+    inner: Arc<MockClock>,
+    factor: f64,
+}
+
+impl Clock for JitterClock {
+    fn now_utc(&self) -> DateTime<Utc> {
+        self.inner.now_utc()
+    }
+
+    fn sleep(&self, duration: Duration) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+        self.inner.sleep(duration)
+    }
+
+    fn jitter_factor(&self) -> f64 {
+        self.factor
+    }
+}
+
 /// M2M avec credentials pré-chargées (fichier version courante → cache-hit
 /// register : aucun appel réseau avant le mint).
 async fn setup(server: &MockServer) -> Setup {
+    setup_with(server, true, None).await
+}
+
+/// `credentials = false` : app jamais enregistrée (aucun fichier
+/// `.hub_credentials`, mémoire vide). `jitter = Some(f)` : horloge virtuelle à
+/// gigue forcée `f` — [`Setup::clock`] reste le `MockClock` sous-jacent.
+async fn setup_with(server: &MockServer, credentials: bool, jitter: Option<f64>) -> Setup {
     let dir = tempfile::tempdir().expect("tempdir");
     let cfg = test_config(&server.uri());
-    fs::write(
-        dir.path().join(".hub_credentials"),
-        format!("cid-1\nsec-1\n{}", cfg.app_version()),
-    )
-    .expect("credentials préchargées");
-    let clock = Arc::new(MockClock::new(fixed_epoch()));
+    if credentials {
+        fs::write(
+            dir.path().join(".hub_credentials"),
+            format!("cid-1\nsec-1\n{}", cfg.app_version()),
+        )
+        .expect("credentials préchargées");
+    }
+    let mock = Arc::new(MockClock::new(fixed_epoch()));
+    let clock: Arc<dyn Clock> = match jitter {
+        Some(factor) => Arc::new(JitterClock {
+            inner: mock.clone(),
+            factor,
+        }),
+        None => mock.clone(),
+    };
     let registry = Arc::new(
         Registry::new(Arc::new(cfg.clone()))
             .with_storage_dir(dir.path().to_path_buf())
@@ -193,13 +298,14 @@ async fn setup(server: &MockServer) -> Setup {
     );
     let sink = MockSink::default();
     let m2m = Arc::new(
-        M2M::new(Arc::new(cfg), registry)
+        M2M::new(Arc::new(cfg), registry.clone())
             .with_sink(Arc::new(sink.clone()))
-            .with_clock(clock.clone()),
+            .with_clock(clock),
     );
     Setup {
         m2m,
-        clock,
+        registry,
+        clock: mock,
         sink,
         dir: dir.path().to_path_buf(),
         _dir: dir,
@@ -532,6 +638,568 @@ async fn test_401_invalid_secret_flags_m2m_unavailable() {
         s.m2m.is_m2m_unavailable(),
         "secret invalide → canal M2M indisponible"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Coupe-circuit 401 — impasse « jeton 401 puis ré-inscription 401 » :
+// cooldown 15 s → 1800 s (parité _M2M_401_BACKOFF_STEPS_S), un seul ERROR
+// par épisode, tout remis à zéro au premier jeton 200
+// ---------------------------------------------------------------------------
+
+/// Hub en impasse : le jeton est toujours refusé (401 « Identifiants service
+/// account invalides ») et la ré-inscription sans jeton aussi (401 « Token M2M
+/// requis pour réinscrire cette application ») — incident du 06/12/2026.
+async fn dead_end_mocks(server: &MockServer) {
+    mount_seq(
+        server,
+        "POST",
+        "/api/auth/token",
+        SeqResponder::new(vec![], ResponseTemplate::new(401)),
+    )
+    .await;
+    mount_seq(
+        server,
+        "POST",
+        "/api/apps/register",
+        SeqResponder::new(
+            vec![],
+            ResponseTemplate::new(401).set_body_json(
+                json!({"detail": "Token M2M requis pour réinscrire cette application"}),
+            ),
+        ),
+    )
+    .await;
+}
+
+/// Échéance portée par une erreur `CooldownUntil` (panique sur tout autre
+/// variant : le message porte la fausse réponse).
+fn cooldown_until(err: M2mError) -> DateTime<Utc> {
+    match err {
+        M2mError::CooldownUntil { until } => until,
+        other => unreachable!("{other:?}"),
+    }
+}
+
+/// Secondes restant avant l'échéance du cooldown annoncé par `err`.
+fn remaining_secs(s: &Setup, err: M2mError) -> i64 {
+    (cooldown_until(err) - s.clock.now_utc()).num_seconds()
+}
+
+#[tokio::test]
+async fn test_401_dead_end_cooldown_follows_steps() {
+    let server = MockServer::start().await;
+    let s = setup(&server).await;
+    dead_end_mocks(&server).await;
+    let mut durations = vec![];
+    for _ in 0..9 {
+        let err = s.m2m.get_token().await.expect_err("impasse");
+        durations.push(remaining_secs(&s, err));
+        s.clock.advance(Duration::from_secs(1801)); // le temps passe
+    }
+    assert_eq!(durations, vec![15, 30, 60, 120, 300, 600, 1200, 1800, 1800]);
+    assert_eq!(
+        received_at(&server, "/api/auth/token").await.len(),
+        18,
+        "2 mints par cycle"
+    );
+    assert_eq!(
+        received_at(&server, "/api/apps/register").await.len(),
+        9,
+        "1 ré-inscription par cycle"
+    );
+}
+
+#[tokio::test]
+async fn test_401_dead_end_logs_error_once() {
+    let server = MockServer::start().await;
+    let s = setup(&server).await;
+    dead_end_mocks(&server).await;
+    assert!(!s.m2m.dead_end_logged());
+    let logs = LogCapture::start();
+    for _ in 0..3 {
+        let _ = s.m2m.get_token().await;
+        s.clock.advance(Duration::from_secs(1801));
+    }
+    assert!(
+        s.m2m.dead_end_logged(),
+        "le drapeau est posé au premier ERROR, pas répété"
+    );
+    assert_eq!(received_at(&server, "/api/apps/register").await.len(), 3);
+    // Parité caplog (`test_dead_end_logs_error_once_then_debug`) : un seul
+    // ERROR pour la signature d'impasse, les répétitions en DEBUG.
+    assert_eq!(
+        logs.lines(tracing::Level::ERROR, "Resync échoué").len(),
+        1,
+        "un seul ERROR par épisode : {:?}",
+        logs.lines(tracing::Level::ERROR, "Resync échoué")
+    );
+    assert_eq!(
+        logs.lines(tracing::Level::DEBUG, "Resync échoué").len(),
+        2,
+        "les répétitions passent en DEBUG"
+    );
+    // Le 401 de ré-inscription vu par le registry n'ajoute pas un ERROR par
+    // tentative : la signature est portée par `m2m`, une fois.
+    assert!(
+        logs.lines(
+            tracing::Level::ERROR,
+            "Impossible de récupérer les credentials"
+        )
+        .is_empty(),
+        "le 401 de recover_credentials ne doit pas se journaliser en ERROR"
+    );
+    assert_eq!(
+        logs.lines(
+            tracing::Level::DEBUG,
+            "Impossible de récupérer les credentials"
+        )
+        .len(),
+        3,
+        "chaque tentative de ré-inscription refusée reste tracée en DEBUG"
+    );
+}
+
+#[tokio::test]
+async fn test_401_dead_end_first_200_resets_strikes() {
+    let server = MockServer::start().await;
+    let s = setup(&server).await;
+    // Impasse, impasse, jeton 200, puis de nouveau l'impasse.
+    mount_seq(
+        &server,
+        "POST",
+        "/api/auth/token",
+        SeqResponder::new(
+            vec![
+                ResponseTemplate::new(401),
+                ResponseTemplate::new(401),
+                ResponseTemplate::new(401),
+                ResponseTemplate::new(401),
+                token_ok(&s.clock, "tok-ok", 30),
+            ],
+            ResponseTemplate::new(401),
+        ),
+    )
+    .await;
+    mount_seq(
+        &server,
+        "POST",
+        "/api/apps/register",
+        SeqResponder::new(vec![], ResponseTemplate::new(401)),
+    )
+    .await;
+
+    assert_eq!(
+        remaining_secs(&s, s.m2m.get_token().await.expect_err("impasse 1")),
+        15,
+        "strike 1"
+    );
+    s.clock.advance(Duration::from_secs(1801));
+    assert_eq!(
+        remaining_secs(&s, s.m2m.get_token().await.expect_err("impasse 2")),
+        30,
+        "strike 2"
+    );
+    s.clock.advance(Duration::from_secs(1801));
+    assert_eq!(s.m2m.get_token().await.expect("jeton 200"), "tok-ok");
+    assert!(!s.m2m.is_m2m_unavailable());
+
+    // Premier jeton 200 : compteur remis à zéro → la prochaine impasse
+    // repart au palier 1 (pas 60 s).
+    s.clock.advance(Duration::from_secs(30 * 60)); // cache token expiré (marge 2 min)
+    assert_eq!(
+        remaining_secs(&s, s.m2m.get_token().await.expect_err("impasse 3")),
+        15,
+        "compteur 401 remis à zéro au premier jeton 200"
+    );
+}
+
+#[tokio::test]
+async fn test_401_dead_end_error_is_rearmed_after_success() {
+    let server = MockServer::start().await;
+    let s = setup(&server).await;
+    // Impasse, jeton 200, puis de nouveau l'impasse : deux épisodes.
+    mount_seq(
+        &server,
+        "POST",
+        "/api/auth/token",
+        SeqResponder::new(
+            vec![
+                ResponseTemplate::new(401),
+                ResponseTemplate::new(401),
+                token_ok(&s.clock, "tok-ok", 30),
+                ResponseTemplate::new(401),
+                ResponseTemplate::new(401),
+            ],
+            ResponseTemplate::new(401),
+        ),
+    )
+    .await;
+    mount_seq(
+        &server,
+        "POST",
+        "/api/apps/register",
+        SeqResponder::new(vec![], ResponseTemplate::new(401)),
+    )
+    .await;
+    let logs = LogCapture::start();
+
+    assert_eq!(
+        remaining_secs(&s, s.m2m.get_token().await.expect_err("impasse 1")),
+        15
+    );
+    assert!(s.m2m.dead_end_logged());
+    s.clock.advance(Duration::from_secs(1801));
+    assert_eq!(s.m2m.get_token().await.expect("jeton 200"), "tok-ok");
+    assert!(
+        !s.m2m.dead_end_logged(),
+        "le mint 200 réarme le journal d'impasse"
+    );
+
+    s.clock.advance(Duration::from_secs(28 * 60)); // cache token expiré (marge 2 min)
+    assert_eq!(
+        remaining_secs(&s, s.m2m.get_token().await.expect_err("impasse 2")),
+        15
+    );
+    assert!(s.m2m.dead_end_logged());
+    // Parité caplog (`test_dead_end_error_is_rearmed_after_success`) : un
+    // ERROR par épisode, jamais de DEBUG sans ERROR d'abord.
+    assert_eq!(
+        logs.lines(tracing::Level::ERROR, "Resync échoué").len(),
+        2,
+        "un nouvel épisode réémet un ERROR"
+    );
+    assert!(logs
+        .lines(tracing::Level::DEBUG, "Resync échoué")
+        .is_empty());
+}
+
+#[tokio::test]
+async fn test_403_during_401_dead_end_shares_cooldown_keeps_counters_apart() {
+    let server = MockServer::start().await;
+    let s = setup(&server).await;
+    // Jeton : impasse (401 ×2), 403, impasse (401 ×2), jeton 200, 403,
+    // impasse (401 ×2).
+    mount_seq(
+        &server,
+        "POST",
+        "/api/auth/token",
+        SeqResponder::new(
+            vec![
+                ResponseTemplate::new(401),
+                ResponseTemplate::new(401),
+                ResponseTemplate::new(403),
+                ResponseTemplate::new(401),
+                ResponseTemplate::new(401),
+                token_ok(&s.clock, "tok-ok", 30),
+                ResponseTemplate::new(403),
+                ResponseTemplate::new(401),
+                ResponseTemplate::new(401),
+            ],
+            ResponseTemplate::new(403),
+        ),
+    )
+    .await;
+    mount_seq(
+        &server,
+        "POST",
+        "/api/apps/register",
+        SeqResponder::new(vec![], ResponseTemplate::new(401)),
+    )
+    .await;
+
+    // Impasse 401 : strike 401 = 1 → 15 s (2 mints refusés, 1 ré-inscription refusée).
+    assert_eq!(
+        remaining_secs(&s, s.m2m.get_token().await.expect_err("impasse 401")),
+        15
+    );
+    assert_eq!(received_at(&server, "/api/apps/register").await.len(), 1);
+
+    // 403 pendant l'impasse : strike 403 = 1 → 60 s (pas 120 : l'impasse 401
+    // ne compte pas), aucune ré-inscription.
+    s.clock.advance(Duration::from_secs(16));
+    let until_403 = cooldown_until(s.m2m.get_token().await.expect_err("403"));
+    assert_eq!(
+        (until_403 - s.clock.now_utc()).num_seconds(),
+        60,
+        "le 403 ne compte pas les strikes 401"
+    );
+    assert_eq!(
+        received_at(&server, "/api/apps/register").await.len(),
+        1,
+        "403 : aucune réinscription"
+    );
+
+    // Un seul cooldown pour les deux : tant qu'il est actif, plus aucun appel
+    // réseau, quel que soit le motif.
+    let until = cooldown_until(s.m2m.get_token().await.expect_err("cooldown du 403"));
+    assert_eq!(until, until_403, "cooldown partagé 401/403");
+    assert_eq!(received_at(&server, "/api/auth/token").await.len(), 3);
+
+    // Compteurs distincts : l'impasse 401 reprend à SON palier 2 (30 s),
+    // ignorant le strike 403.
+    s.clock.advance(Duration::from_secs(61));
+    assert_eq!(
+        remaining_secs(&s, s.m2m.get_token().await.expect_err("impasse 401")),
+        30,
+        "strike 401 = 2"
+    );
+
+    // Premier jeton 200 : tout est remis à zéro.
+    s.clock.advance(Duration::from_secs(31));
+    assert_eq!(s.m2m.get_token().await.expect("jeton 200"), "tok-ok");
+    assert!(!s.m2m.is_m2m_unavailable());
+
+    // Un nouveau 403 repart à 60 s (strike 403 = 1)…
+    s.clock.advance(Duration::from_secs(30 * 60)); // cache token expiré (marge 2 min)
+    assert_eq!(
+        remaining_secs(&s, s.m2m.get_token().await.expect_err("403 après 200")),
+        60,
+        "strike 403 remis à zéro au premier jeton 200"
+    );
+    // …et une nouvelle impasse au palier 1 (strike 401 = 1).
+    s.clock.advance(Duration::from_secs(61));
+    assert_eq!(
+        remaining_secs(&s, s.m2m.get_token().await.expect_err("impasse après 200")),
+        15,
+        "strike 401 remis à zéro au premier jeton 200"
+    );
+    assert_eq!(
+        received_at(&server, "/api/apps/register").await.len(),
+        3,
+        "une ré-inscription par impasse, jamais sur 403"
+    );
+}
+
+#[tokio::test]
+async fn test_401_dead_end_cooldown_applies_clock_jitter() {
+    // Parité `test_apply_jitter_stays_within_20_percent` : un palier de 15 s
+    // donne 18 s (× 1,2) ou 12 s (× 0,8) selon la gigue de l'horloge.
+    for (factor, expected) in [(1.2, 18), (0.8, 12)] {
+        let server = MockServer::start().await;
+        let s = setup_with(&server, true, Some(factor)).await;
+        dead_end_mocks(&server).await;
+        assert_eq!(
+            remaining_secs(&s, s.m2m.get_token().await.expect_err("impasse")),
+            expected,
+            "gigue × {factor}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_401_dead_end_cooldown_blocks_every_resync_path() {
+    let server = MockServer::start().await;
+    let s = setup(&server).await;
+    dead_end_mocks(&server).await;
+    // Appels Hub portant un token explicite (aucun mint) : 401 → resync.
+    mount_seq(
+        &server,
+        "GET",
+        "/api/thing",
+        SeqResponder::new(vec![], ResponseTemplate::new(401)),
+    )
+    .await;
+    mount_seq(
+        &server,
+        "POST",
+        "/api/blob",
+        SeqResponder::new(vec![], ResponseTemplate::new(401)),
+    )
+    .await;
+    let upload = MultipartUpload {
+        file_field: "file".to_string(),
+        file_name: "backup_x.zip".to_string(),
+        file_content_type: "application/zip".to_string(),
+        file_bytes: Vec::new(),
+        fields: Vec::new(),
+    };
+
+    // Impasse : cooldown posé (palier 1), canal M2M indisponible.
+    assert_eq!(
+        remaining_secs(&s, s.m2m.get_token().await.expect_err("impasse")),
+        15
+    );
+    assert!(s.m2m.is_m2m_unavailable());
+    assert_eq!(received_at(&server, "/api/auth/token").await.len(), 2);
+    assert_eq!(received_at(&server, "/api/apps/register").await.len(), 1);
+
+    // Cooldown actif : aucun appel réseau.
+    assert!(matches!(
+        s.m2m.get_token().await.expect_err("cooldown"),
+        M2mError::CooldownUntil { .. }
+    ));
+    assert_eq!(
+        received_at(&server, "/api/auth/token").await.len(),
+        2,
+        "cooldown : pas de mint"
+    );
+
+    // 16 s plus tard : le coupe-circuit (15 s) est levé, mais le resync en
+    // échec a posé son horodatage — le cooldown de 30 s s'applique enfin.
+    // Un mint, aucune ré-inscription ; le compte 401 monte au palier 2.
+    s.clock.advance(Duration::from_secs(16));
+    assert!(matches!(
+        s.m2m.get_token().await.expect_err("resync ignoré (30 s)"),
+        M2mError::ResyncFailed(_)
+    ));
+    assert_eq!(received_at(&server, "/api/auth/token").await.len(), 3);
+    assert_eq!(
+        received_at(&server, "/api/apps/register").await.len(),
+        1,
+        "resync ignoré : pas de ré-inscription"
+    );
+
+    // 31 s plus tard : nouvelle impasse complète, palier 3 (60 s).
+    s.clock.advance(Duration::from_secs(31));
+    assert_eq!(
+        remaining_secs(&s, s.m2m.get_token().await.expect_err("impasse")),
+        60
+    );
+    assert_eq!(received_at(&server, "/api/apps/register").await.len(), 2);
+
+    // 31 s plus tard : le cooldown de resync (30 s) est écoulé, pas le
+    // coupe-circuit. Les voies de resync directes (`call_hub_endpoint` et sa
+    // variante multipart) restent coupées : aucun mint, aucune ré-inscription.
+    s.clock.advance(Duration::from_secs(31));
+    let logs = LogCapture::start();
+    let call = "/api/thing";
+    assert!(s
+        .m2m
+        .call_hub_endpoint(call, "GET", Duration::from_secs(30), Some("user-tok"), None)
+        .await
+        .is_none());
+    assert!(s
+        .m2m
+        .call_hub_endpoint_multipart(
+            "/api/blob",
+            "POST",
+            Duration::from_secs(30),
+            Some("user-tok"),
+            &upload,
+        )
+        .await
+        .is_none());
+    assert_eq!(
+        received_at(&server, "/api/auth/token").await.len(),
+        5,
+        "coupe-circuit actif : aucun mint par les voies de resync directes"
+    );
+    assert_eq!(
+        received_at(&server, "/api/apps/register").await.len(),
+        2,
+        "coupe-circuit actif : aucune ré-inscription par les voies directes"
+    );
+    assert_eq!(received_at(&server, "/api/thing").await.len(), 1);
+    assert_eq!(received_at(&server, "/api/blob").await.len(), 1);
+    // Les abandons passent par le journal d'impasse : l'épisode est déjà
+    // journalisé en ERROR (première impasse), ils restent en DEBUG.
+    assert!(
+        logs.lines(tracing::Level::ERROR, "abandon de l'appel Hub")
+            .is_empty(),
+        "pas de second ERROR dans le même épisode : {:?}",
+        logs.lines(tracing::Level::ERROR, "abandon de l'appel Hub")
+    );
+    assert_eq!(
+        logs.lines(tracing::Level::DEBUG, "abandon de l'appel Hub")
+            .len(),
+        2,
+        "chaque abandon reste tracé en DEBUG"
+    );
+    assert!(matches!(
+        s.m2m.get_token().await.expect_err("cooldown"),
+        M2mError::CooldownUntil { .. }
+    ));
+}
+
+// Chemin « sans identifiants » (app jamais enregistrée) : ré-inscription
+// refusée en 401 — parité `_register_401_logged` (socle 2.41.0).
+
+#[tokio::test]
+async fn test_register_401_logged_once() {
+    // Parité `test_register_401_logged_once` : 401 répété → la 1ʳᵉ occurrence
+    // en ERROR, la suivante en DEBUG.
+    let server = MockServer::start().await;
+    let s = setup_with(&server, false, None).await;
+    mount_seq(
+        &server,
+        "POST",
+        "/api/apps/register",
+        SeqResponder::new(
+            vec![],
+            ResponseTemplate::new(401).set_body_json(
+                json!({"detail": "Token M2M requis pour réinscrire cette application"}),
+            ),
+        ),
+    )
+    .await;
+    let logs = LogCapture::start();
+    for _ in 0..2 {
+        assert!(matches!(
+            s.registry.register().await,
+            Err(RegistryError::RegisterFailed { status: 401 })
+        ));
+    }
+    let errors = logs.lines(tracing::Level::ERROR, "Échec enregistrement Hub: 401");
+    assert_eq!(
+        errors.len(),
+        1,
+        "le 401 de ré-inscription ne doit se journaliser en ERROR qu'une fois : {errors:?}"
+    );
+    assert_eq!(
+        logs.lines(tracing::Level::DEBUG, "Échec enregistrement Hub: 401")
+            .len(),
+        1,
+        "les 401 suivants passent en DEBUG"
+    );
+}
+
+#[tokio::test]
+async fn test_register_success_resets_401_flag() {
+    // Parité `test_register_success_resets_401_flag` : un register 200
+    // réarme le drapeau — le 401 suivant se journalise de nouveau en ERROR
+    // (nouvel incident, nouveau diagnostic lisible).
+    let server = MockServer::start().await;
+    let s = setup_with(&server, false, None).await;
+    mount_seq(
+        &server,
+        "POST",
+        "/api/apps/register",
+        SeqResponder::new(
+            vec![
+                ResponseTemplate::new(401),
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "is_new": false,
+                    "credentials": {"client_id": "cid-9", "client_secret": "sec-9"},
+                })),
+            ],
+            ResponseTemplate::new(401),
+        ),
+    )
+    .await;
+    let logs = LogCapture::start();
+
+    assert!(s.registry.register().await.is_err(), "401");
+    assert_eq!(
+        s.registry
+            .register()
+            .await
+            .expect("register 200")
+            .client_secret,
+        "sec-9"
+    );
+    // Mémoire + fichier purgés : la ré-inscription repasse par le réseau.
+    s.registry.clear_credentials();
+    assert!(s.registry.register().await.is_err(), "401 après succès");
+
+    assert_eq!(
+        logs.lines(tracing::Level::ERROR, "Échec enregistrement Hub: 401")
+            .len(),
+        2,
+        "après un succès, un nouveau 401 doit se journaliser en ERROR"
+    );
+    assert!(logs
+        .lines(tracing::Level::DEBUG, "Échec enregistrement Hub: 401")
+        .is_empty());
 }
 
 // ---------------------------------------------------------------------------
