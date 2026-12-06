@@ -1,0 +1,5 @@
+# Stable roulante, sans version épinglée : la toolchain stable déjà installée sert
+# telle quelle ; rustup ne télécharge que s'il lui manque un composant (offline-first).
+[toolchain]
+channel = "stable"
+components = ["rustfmt", "clippy"]
