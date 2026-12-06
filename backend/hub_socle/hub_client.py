@@ -281,6 +281,9 @@ class HubClient:
         # Échecs consécutifs de l'impasse 401 (jeton 401, resync en échec) :
         # index du palier de cooldown. Remis à zéro au premier jeton 200.
         self._m2m_401_strikes: int = 0
+        # Un seul ERROR par épisode d'impasse M2M, puis DEBUG (voir
+        # _log_dead_end). Réarmé au premier jeton 200 et à l'adoption.
+        self._dead_end_logged: bool = False
         # Canal M2M indisponible : posé quand un mint est refusé (403 SA
         # désactivé / 401 secret invalide), levé au mint 200. Lu par la
         # santé (hub_connected) — app.state.is_registered, figé au boot,
@@ -474,12 +477,29 @@ class HubClient:
         self._m2m_cooldown_until = None
         self._m2m_401_strikes = 0
         self._m2m_403_strikes = 0
+        self._dead_end_logged = False
         self._resync_count += 1
         logger.info(
             f"🔁 Credentials adoptées depuis le fichier partagé — cooldown M2M "
             f"levé (slug: {self.settings.APP_SLUG}, resync #{self._resync_count})"
         )
         return True
+
+    def _log_dead_end(self, message: str) -> None:
+        """Journal d'une impasse M2M (jeton 401, ré-inscription refusée).
+
+        Un seul ERROR par épisode, puis DEBUG : plus de flood (un ERROR par
+        cycle, toutes les 15 s avant le coupe-circuit). Réarmé au premier
+        jeton 200 et à l'adoption du fichier partagé — un nouvel épisode
+        reapporte son ERROR, lisible dans les journaux. Appelé par les trois
+        sites qui concluent l'impasse (le 401 intermédiaire de
+        _recover_credentials reste en DEBUG).
+        """
+        if self._dead_end_logged:
+            logger.debug(message)
+            return
+        self._dead_end_logged = True
+        logger.error(message)
 
     def _load_credentials_from_env(self) -> bool:
         """Charge les credentials M2M depuis les variables d'environnement si fournies.
@@ -1027,6 +1047,19 @@ class HubClient:
                     )
                     self._clear_cached_credentials()
                     return await self._do_register()
+                elif response.status_code == 401:
+                    # Ré-inscription refusée (401 « Token M2M requis… ») :
+                    # mi-chemin de l'impasse M2M, pas sa conclusion. Pas
+                    # d'ERROR ici : il est porté, une seule fois par épisode,
+                    # par l'appelant qui conclut l'impasse (get_m2m_token,
+                    # call_discovered_service, call_hub_endpoint — voir
+                    # _log_dead_end). Parité crate Rust : le 401 de
+                    # recover_credentials passe en debug!.
+                    logger.debug(
+                        f"❌ Impossible de récupérer les credentials: "
+                        f"{response.status_code} - {response.text}"
+                    )
+                    return False
                 else:
                     logger.error(
                         f"❌ Impossible de récupérer les credentials: "
@@ -1222,6 +1255,7 @@ class HubClient:
                 self._m2m_403_strikes = 0
                 self._m2m_401_strikes = 0
                 self._m2m_unavailable = False
+                self._dead_end_logged = False
                 
                 # Parser l'expiration si fournie
                 if "expires_at" in data:
@@ -1250,7 +1284,7 @@ class HubClient:
                         logger.info(f"🔄 Retry après resync (backoff {backoff}s)...")
                         await asyncio.sleep(backoff)
                         return await self.get_m2m_token(_retry_count=_retry_count + 1)
-                    logger.error(f"❌ Resync échoué")
+                    self._log_dead_end("❌ Resync échoué")
                 else:
                     logger.error(f"❌ Max tentatives atteint ({MAX_RESYNC_ATTEMPTS}), abandon")
                 # Impasse : jeton 401 et resync refusé ou impossible. Le
@@ -1636,7 +1670,7 @@ class HubClient:
                         response_format=response_format,
                         **kwargs
                     )
-                logger.error(f"❌ Resync échoué, abandon de l'appel")
+                self._log_dead_end("❌ Resync échoué, abandon de l'appel")
                 return None
             
             elif response.status_code == 404 and _retry_on_discover:
@@ -1872,7 +1906,7 @@ class HubClient:
                         timeout=timeout,
                         **kwargs
                     )
-                logger.error(f"❌ Resync échoué, abandon de l'appel Hub")
+                self._log_dead_end("❌ Resync échoué, abandon de l'appel Hub")
                 return None
             
             else:

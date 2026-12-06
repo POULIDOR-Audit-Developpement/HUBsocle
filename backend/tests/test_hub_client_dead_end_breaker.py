@@ -15,6 +15,7 @@ strikes 403 (`test_hub_client_403_cooldown.py`, inchangé). Compteur remis
 à zéro au premier jeton 200.
 """
 from datetime import datetime, timezone
+import logging
 from unittest.mock import AsyncMock, patch
 
 import httpx
@@ -50,9 +51,11 @@ def _with_transport(transport):
 
 
 def _time_passes(hub) -> None:
-    """Le temps passe : cooldown et horodatage de resync expirés."""
+    """Le temps passe : cooldown, horodatage de resync et token en cache expirés."""
     hub._m2m_cooldown_until = None
     hub._last_resync_attempt = None
+    hub._credentials.access_token = None
+    hub._credentials.token_expires_at = None
 
 
 @pytest.fixture
@@ -61,7 +64,7 @@ def dead_end_client(monkeypatch, tmp_path):
     horodatage de resync, compteur, fichier de verrou, gigue neutralisée."""
     saved = (hub_client._credentials, hub_client._m2m_cooldown_until, hub_client._m2m_403_strikes,
              hub_client._m2m_unavailable, hub_client._last_resync_attempt, hub_client._resync_count,
-             getattr(hub_client, "_m2m_401_strikes", 0))
+             getattr(hub_client, "_m2m_401_strikes", 0), getattr(hub_client, "_dead_end_logged", False))
     monkeypatch.setattr(hub_client_module, "CREDENTIALS_FILE", str(tmp_path / ".hub_credentials"))
     monkeypatch.setattr(hub_client_module, "REGISTER_LOCK_FILE", str(tmp_path / ".hub_register.lock"))
     (tmp_path / ".hub_credentials").write_text("sa_incident\nsecret\ntest\n")
@@ -71,13 +74,14 @@ def dead_end_client(monkeypatch, tmp_path):
     hub_client._last_resync_attempt = None
     hub_client._resync_count = 0
     hub_client._m2m_401_strikes = 0
+    hub_client._dead_end_logged = False
     hub_client._credentials = HubCredentials(client_id="sa_incident", client_secret="secret", version="test")
     monkeypatch.setattr(hub_client_module.asyncio, "sleep", AsyncMock(return_value=None))
     monkeypatch.setattr(hub_client_module, "_apply_jitter", lambda seconds: seconds, raising=False)
     yield hub_client
     (hub_client._credentials, hub_client._m2m_cooldown_until, hub_client._m2m_403_strikes,
      hub_client._m2m_unavailable, hub_client._last_resync_attempt, hub_client._resync_count,
-     hub_client._m2m_401_strikes) = saved
+     hub_client._m2m_401_strikes, hub_client._dead_end_logged) = saved
 
 
 def _cooldown_s(hub) -> float:
@@ -187,3 +191,51 @@ async def test_adopted_secret_still_invalid_restarts_at_step_one(dead_end_client
         assert await hub_client.get_m2m_token() is None
     assert hub_client._m2m_401_strikes == 1
     assert _cooldown_s(hub_client) == pytest.approx(15, abs=1)
+
+
+# ---------------------------------------------------------------
+# Journal : un seul ERROR par épisode d'impasse, puis DEBUG
+# ---------------------------------------------------------------
+
+async def test_dead_end_logs_error_once_then_debug(dead_end_client, caplog):
+    caplog.set_level(logging.DEBUG, logger="hub_socle.hub_client")
+    calls: list = []
+    with _with_transport(_mk_transport(calls, {"token": 401})):
+        for _ in range(3):
+            assert await hub_client.get_m2m_token() is None
+            _time_passes(hub_client)
+    errors = [r for r in caplog.records if r.levelno == logging.ERROR and "Resync échoué" in r.getMessage()]
+    debugs = [r for r in caplog.records if r.levelno == logging.DEBUG and "Resync échoué" in r.getMessage()]
+    assert len(errors) == 1
+    assert len(debugs) == 2
+
+
+async def test_dead_end_error_is_rearmed_after_success(dead_end_client, caplog):
+    caplog.set_level(logging.DEBUG, logger="hub_socle.hub_client")
+    calls: list = []
+    state = {"token": 401}
+    with _with_transport(_mk_transport(calls, state)):
+        assert await hub_client.get_m2m_token() is None
+        _time_passes(hub_client)
+        state["token"] = 200
+        assert await hub_client.get_m2m_token() == "tok.ok"
+        _time_passes(hub_client)
+        state["token"] = 401
+        assert await hub_client.get_m2m_token() is None
+    errors = [r for r in caplog.records if r.levelno == logging.ERROR and "Resync échoué" in r.getMessage()]
+    assert len(errors) == 2
+
+
+async def test_dead_end_error_is_rearmed_after_adoption(dead_end_client, tmp_path, caplog):
+    """L'adoption d'un fichier partagé corrigé clôt l'épisode : si le secret
+    adopté est encore refusé, c'est un nouvel épisode — son ERROR repart."""
+    caplog.set_level(logging.DEBUG, logger="hub_socle.hub_client")
+    calls: list = []
+    with _with_transport(_mk_transport(calls, {"token": 401})):
+        assert await hub_client.get_m2m_token() is None
+        (tmp_path / ".hub_credentials").write_text("sa_incident\nsecret-neuf\ntest\n")
+        assert hub_client.adopt_shared_credentials_if_changed() is True
+        _time_passes(hub_client)
+        assert await hub_client.get_m2m_token() is None
+    errors = [r for r in caplog.records if r.levelno == logging.ERROR and "Resync échoué" in r.getMessage()]
+    assert len(errors) == 2
