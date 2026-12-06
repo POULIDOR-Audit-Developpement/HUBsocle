@@ -1,3 +1,26 @@
+## [2.48.1] - 6 décembre 2026
+
+### ⚡ Clippy dans la chaîne d'outils Rust — `make rust-check` vert avant tout push
+- **Toolchain** : `rust/rust-toolchain.toml` établit la chaîne stable avec `rustfmt` et
+  `clippy` comme composants requis (chaîne stable roulante, hors ligne d'abord : rustup ne
+  télécharge que s'il manque un composant).
+- **CI** : nouveau job `rust` dans `.github/workflows/test.yml` — `cargo fmt --all --check`,
+  `cargo clippy --workspace --all-targets --locked -- -D warnings`, puis
+  `cargo test --workspace --locked`. Aucun avertissement Clippy ne passe plus inaperçu. Le
+  code Rust du socle n'était testé nulle part en CI jusqu'ici.
+- **Cibles make** : `rust-fmt`, `rust-clippy`, `rust-test`, et `rust-check` qui enchaîne les
+  trois (une sonde non conforme sort bien en erreur).
+- **39 avertissements corrigés** dans la caisse `hub-client` et le squelette, sans aucun
+  changement de comportement : 32 par `cargo clippy --fix` (déréférencements explicites,
+  écritures idiomatiques, clones sur copie, plages, fermetures inutiles…), 7 à la main.
+  Trois dérogations locales et justifiées en commentaire : `too_many_arguments` sur
+  `GuaranteeSink::enqueue` (trait public, parité un à un avec le socle Python) et
+  `result_large_err` sur les deux helpers du squelette d'items.
+- **Documentation** : `rust/README.md`, `CONTRIBUTING.md` et `README.md` — `make rust-check`
+  doit être vert avant tout push sur du code Rust.
+- Dérivés de version resynchronisés (`hub_socle/__version.py`, `frontend/package.json`).
+- Filets : crate hub-client **189 passed**, squelette 9, inchangés ; code Python non touché.
+
 ## [2.48.0] - 6 décembre 2026
 
 ### ⚡ M2M : l'épisode d'impasse se conclut pareil sur toutes les voies — un seul ERROR informatif, un seul armement

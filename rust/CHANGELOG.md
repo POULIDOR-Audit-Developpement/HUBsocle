@@ -11,7 +11,19 @@ Matrice de compatibilité (socle Python ↔ hub-client Rust) :
 | socle 2.36.x – 2.43.x | hub-client 0.1.0 |
 | socle 2.44.x | hub-client 0.2.0 |
 | socle 2.47.x | hub-client 0.3.0 |
-| socle 2.48.x | hub-client 0.4.0 |
+| socle 2.48.0 | hub-client 0.4.0 |
+| socle 2.48.1+ | hub-client 0.4.1 |
+
+## [0.4.1] - 6 décembre 2026
+
+### Fixed
+- Code passé à Clippy sans changement de comportement : 39 avertissements corrigés
+  (déréférencements explicites, écritures idiomatiques, clones sur copie, plages,
+  fermetures inutiles, `truncate(false)` explicite sur le fichier de verrou). Deux
+  dérogations locales et motivées : `too_many_arguments` sur `GuaranteeSink::enqueue`
+  (trait public, parité un à un avec le socle Python).
+- La chaîne d'outils du dépôt exige désormais `rustfmt` et `clippy`
+  (`rust/rust-toolchain.toml`) ; la CI applique `-D warnings`.
 
 ## [0.4.0] - 6 décembre 2026
 
