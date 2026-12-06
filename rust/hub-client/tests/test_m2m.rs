@@ -10,8 +10,10 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::future::Future;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -22,8 +24,11 @@ use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
 use hub_client::config::Config;
-use hub_client::m2m::{user_token_context, GuaranteeSink, M2mError, ResponseFormat, M2M};
-use hub_client::registry::{Clock, MockClock, Registry};
+use hub_client::m2m::{
+    user_token_context, GuaranteeSink, M2mError, MultipartUpload, ResponseFormat, M2M,
+    M2M_REPROBE_INTERVAL_S,
+};
+use hub_client::registry::{Clock, MockClock, Registry, RegistryError};
 
 fn map(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
     pairs
@@ -108,6 +113,69 @@ async fn received_at(server: &MockServer, route: &str) -> Vec<Request> {
         .collect()
 }
 
+// -- capture des journaux (parité caplog) ---------------------------------------
+
+/// Tampon partagé des lignes émises par le subscriber de capture.
+#[derive(Clone, Default)]
+struct LogBuffer(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for LogBuffer {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Capture des événements `tracing` du thread courant (parité `caplog`) :
+/// `#[tokio::test]` est mono-thread, tout ce que le test attend émet donc
+/// ici. Ligne : `<LEVEL> <cible>: <message>` (DEBUG inclus).
+struct LogCapture {
+    buffer: LogBuffer,
+    _guard: tracing::subscriber::DefaultGuard,
+}
+
+impl LogCapture {
+    fn start() -> LogCapture {
+        let buffer = LogBuffer::default();
+        let writer = {
+            let buffer = buffer.clone();
+            move || buffer.clone()
+        };
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::DEBUG)
+            .with_ansi(false)
+            .without_time()
+            .with_writer(writer)
+            .finish();
+        LogCapture {
+            buffer,
+            _guard: tracing::subscriber::set_default(subscriber),
+        }
+    }
+
+    /// Lignes capturées au niveau `level` et contenant `needle`.
+    fn lines(&self, level: tracing::Level, needle: &str) -> Vec<String> {
+        let bytes = self
+            .buffer
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        String::from_utf8_lossy(&bytes)
+            .lines()
+            .filter(|line| line.starts_with(&format!("{level} ")) && line.contains(needle))
+            .map(str::to_string)
+            .collect()
+    }
+}
+
 // -- sink outbox de test -------------------------------------------------------
 
 #[derive(Debug, Clone)]
@@ -169,23 +237,148 @@ impl GuaranteeSink for MockSink {
 
 struct Setup {
     m2m: Arc<M2M>,
+    registry: Arc<Registry>,
     clock: Arc<MockClock>,
     sink: MockSink,
     dir: PathBuf,
     _dir: tempfile::TempDir,
 }
 
+/// Horloge virtuelle à gigue forcée (parité `_apply_jitter` borné) : même
+/// temps virtuel que [`MockClock`], [`Clock::jitter_factor`] fixé.
+struct JitterClock {
+    inner: Arc<MockClock>,
+    factor: f64,
+}
+
+impl Clock for JitterClock {
+    fn now_utc(&self) -> DateTime<Utc> {
+        self.inner.now_utc()
+    }
+
+    fn sleep(&self, duration: Duration) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+        self.inner.sleep(duration)
+    }
+
+    fn jitter_factor(&self) -> f64 {
+        self.factor
+    }
+}
+
+/// Horloge virtuelle « suspendante » pour les boucles sans fin : `now` n'avance
+/// que sur [`ManualClock::advance`], et [`Clock::sleep`] rend réellement la
+/// main au runtime jusqu'à ce que l'horloge atteigne l'échéance (le
+/// [`MockClock`], au sleep instantané, ferait tourner une boucle sans appel
+/// réseau à vide). [`ManualClock::wait_sleeps`] attend que `n` sleep aient été
+/// demandés : l'instant exact où la boucle se met en attente.
+struct ManualClock {
+    inner: Arc<MockClock>,
+    /// Compteur de réveils : avancé par `advance`, attendu par les sleepers.
+    wakeups: tokio::sync::watch::Sender<u64>,
+    /// Compteur de sleep demandés (synchronisation test ↔ boucle).
+    sleep_calls: tokio::sync::watch::Sender<u64>,
+    sleeps: Mutex<Vec<Duration>>,
+}
+
+impl ManualClock {
+    fn new(inner: Arc<MockClock>) -> ManualClock {
+        ManualClock {
+            inner,
+            wakeups: tokio::sync::watch::channel(0).0,
+            sleep_calls: tokio::sync::watch::channel(0).0,
+            sleeps: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Avance l'horloge virtuelle et réveille les sleepers.
+    fn advance(&self, duration: Duration) {
+        self.inner.advance(duration);
+        self.wakeups.send_modify(|n| *n += 1);
+    }
+
+    /// Attend que `n` appels à [`Clock::sleep`] aient été faits.
+    async fn wait_sleeps(&self, n: u64) {
+        let mut calls = self.sleep_calls.subscribe();
+        while *calls.borrow_and_update() < n {
+            if calls.changed().await.is_err() {
+                return;
+            }
+        }
+    }
+
+    /// Durées demandées à [`Clock::sleep`], dans l'ordre.
+    fn requested_sleeps(&self) -> Vec<Duration> {
+        self.sleeps
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+}
+
+impl Clock for ManualClock {
+    fn now_utc(&self) -> DateTime<Utc> {
+        self.inner.now_utc()
+    }
+
+    fn sleep(&self, duration: Duration) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+        let mut wakeups = self.wakeups.subscribe();
+        let inner = self.inner.clone();
+        let deadline =
+            inner.now_utc() + chrono::Duration::milliseconds(duration.as_millis() as i64);
+        self.sleeps
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(duration);
+        self.sleep_calls.send_modify(|n| *n += 1);
+        Box::pin(async move {
+            while inner.now_utc() < deadline {
+                // À chaque réveil, l'horloge décide : échéance atteinte ou non.
+                if wakeups.changed().await.is_err() {
+                    return;
+                }
+            }
+        })
+    }
+}
+
 /// M2M avec credentials pré-chargées (fichier version courante → cache-hit
 /// register : aucun appel réseau avant le mint).
 async fn setup(server: &MockServer) -> Setup {
+    setup_with(server, true, None).await
+}
+
+/// `credentials = false` : app jamais enregistrée (aucun fichier
+/// `.hub_credentials`, mémoire vide). `jitter = Some(f)` : horloge virtuelle à
+/// gigue forcée `f` — [`Setup::clock`] reste le `MockClock` sous-jacent.
+async fn setup_with(server: &MockServer, credentials: bool, jitter: Option<f64>) -> Setup {
+    let mock = Arc::new(MockClock::new(fixed_epoch()));
+    let clock: Arc<dyn Clock> = match jitter {
+        Some(factor) => Arc::new(JitterClock {
+            inner: mock.clone(),
+            factor,
+        }),
+        None => mock.clone(),
+    };
+    setup_with_clock(server, credentials, clock, mock).await
+}
+
+/// `clock` : horloge injectée dans Registry et M2M ; `clock_mock` : le
+/// [`MockClock`] exposé par [`Setup::clock`] (`advance`, `recorded_sleeps`).
+async fn setup_with_clock(
+    server: &MockServer,
+    credentials: bool,
+    clock: Arc<dyn Clock>,
+    clock_mock: Arc<MockClock>,
+) -> Setup {
     let dir = tempfile::tempdir().expect("tempdir");
     let cfg = test_config(&server.uri());
-    fs::write(
-        dir.path().join(".hub_credentials"),
-        format!("cid-1\nsec-1\n{}", cfg.app_version()),
-    )
-    .expect("credentials préchargées");
-    let clock = Arc::new(MockClock::new(fixed_epoch()));
+    if credentials {
+        fs::write(
+            dir.path().join(".hub_credentials"),
+            format!("cid-1\nsec-1\n{}", cfg.app_version()),
+        )
+        .expect("credentials préchargées");
+    }
     let registry = Arc::new(
         Registry::new(Arc::new(cfg.clone()))
             .with_storage_dir(dir.path().to_path_buf())
@@ -193,13 +386,14 @@ async fn setup(server: &MockServer) -> Setup {
     );
     let sink = MockSink::default();
     let m2m = Arc::new(
-        M2M::new(Arc::new(cfg), registry)
+        M2M::new(Arc::new(cfg), registry.clone())
             .with_sink(Arc::new(sink.clone()))
-            .with_clock(clock.clone()),
+            .with_clock(clock),
     );
     Setup {
         m2m,
-        clock,
+        registry,
+        clock: clock_mock,
         sink,
         dir: dir.path().to_path_buf(),
         _dir: dir,
@@ -532,6 +726,1456 @@ async fn test_401_invalid_secret_flags_m2m_unavailable() {
         s.m2m.is_m2m_unavailable(),
         "secret invalide → canal M2M indisponible"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Coupe-circuit 401 — impasse « jeton 401 puis ré-inscription 401 » :
+// cooldown 15 s → 1800 s (parité _M2M_401_BACKOFF_STEPS_S), un seul ERROR
+// par épisode, tout remis à zéro au premier jeton 200
+// ---------------------------------------------------------------------------
+
+/// Hub en impasse : le jeton est toujours refusé (401 « Identifiants service
+/// account invalides ») et la ré-inscription sans jeton aussi (401 « Token M2M
+/// requis pour réinscrire cette application ») — incident du 06/12/2026.
+async fn dead_end_mocks(server: &MockServer) {
+    mount_seq(
+        server,
+        "POST",
+        "/api/auth/token",
+        SeqResponder::new(vec![], ResponseTemplate::new(401)),
+    )
+    .await;
+    mount_seq(
+        server,
+        "POST",
+        "/api/apps/register",
+        SeqResponder::new(
+            vec![],
+            ResponseTemplate::new(401).set_body_json(
+                json!({"detail": "Token M2M requis pour réinscrire cette application"}),
+            ),
+        ),
+    )
+    .await;
+}
+
+/// Échéance portée par une erreur `CooldownUntil` (panique sur tout autre
+/// variant : le message porte la fausse réponse).
+fn cooldown_until(err: M2mError) -> DateTime<Utc> {
+    match err {
+        M2mError::CooldownUntil { until } => until,
+        other => unreachable!("{other:?}"),
+    }
+}
+
+/// Secondes restant avant l'échéance du cooldown annoncé par `err`.
+fn remaining_secs(s: &Setup, err: M2mError) -> i64 {
+    (cooldown_until(err) - s.clock.now_utc()).num_seconds()
+}
+
+#[tokio::test]
+async fn test_401_dead_end_cooldown_follows_steps() {
+    let server = MockServer::start().await;
+    let s = setup(&server).await;
+    dead_end_mocks(&server).await;
+    let mut durations = vec![];
+    for _ in 0..9 {
+        let err = s.m2m.get_token().await.expect_err("impasse");
+        durations.push(remaining_secs(&s, err));
+        s.clock.advance(Duration::from_secs(1801)); // le temps passe
+    }
+    assert_eq!(durations, vec![15, 30, 60, 120, 300, 600, 1200, 1800, 1800]);
+    assert_eq!(
+        received_at(&server, "/api/auth/token").await.len(),
+        18,
+        "2 mints par cycle"
+    );
+    assert_eq!(
+        received_at(&server, "/api/apps/register").await.len(),
+        9,
+        "1 ré-inscription par cycle"
+    );
+}
+
+#[tokio::test]
+async fn test_401_dead_end_logs_error_once() {
+    let server = MockServer::start().await;
+    let s = setup(&server).await;
+    dead_end_mocks(&server).await;
+    assert!(!s.m2m.dead_end_logged());
+    let logs = LogCapture::start();
+    for _ in 0..3 {
+        let _ = s.m2m.get_token().await;
+        s.clock.advance(Duration::from_secs(1801));
+    }
+    assert!(
+        s.m2m.dead_end_logged(),
+        "le drapeau est posé au premier ERROR, pas répété"
+    );
+    assert_eq!(received_at(&server, "/api/apps/register").await.len(), 3);
+    // Parité caplog (`test_dead_end_logs_error_once_then_debug`) : un seul
+    // ERROR pour la signature d'impasse, les répétitions en DEBUG.
+    assert_eq!(
+        logs.lines(tracing::Level::ERROR, "Resync échoué").len(),
+        1,
+        "un seul ERROR par épisode : {:?}",
+        logs.lines(tracing::Level::ERROR, "Resync échoué")
+    );
+    assert_eq!(
+        logs.lines(tracing::Level::DEBUG, "Resync échoué").len(),
+        2,
+        "les répétitions passent en DEBUG"
+    );
+    // Le 401 de ré-inscription vu par le registry n'ajoute pas un ERROR par
+    // tentative : la signature est portée par `m2m`, une fois.
+    assert!(
+        logs.lines(
+            tracing::Level::ERROR,
+            "Impossible de récupérer les credentials"
+        )
+        .is_empty(),
+        "le 401 de recover_credentials ne doit pas se journaliser en ERROR"
+    );
+    assert_eq!(
+        logs.lines(
+            tracing::Level::DEBUG,
+            "Impossible de récupérer les credentials"
+        )
+        .len(),
+        3,
+        "chaque tentative de ré-inscription refusée reste tracée en DEBUG"
+    );
+}
+
+#[tokio::test]
+async fn test_401_dead_end_first_200_resets_strikes() {
+    let server = MockServer::start().await;
+    let s = setup(&server).await;
+    // Impasse, impasse, jeton 200, puis de nouveau l'impasse.
+    mount_seq(
+        &server,
+        "POST",
+        "/api/auth/token",
+        SeqResponder::new(
+            vec![
+                ResponseTemplate::new(401),
+                ResponseTemplate::new(401),
+                ResponseTemplate::new(401),
+                ResponseTemplate::new(401),
+                token_ok(&s.clock, "tok-ok", 30),
+            ],
+            ResponseTemplate::new(401),
+        ),
+    )
+    .await;
+    mount_seq(
+        &server,
+        "POST",
+        "/api/apps/register",
+        SeqResponder::new(vec![], ResponseTemplate::new(401)),
+    )
+    .await;
+
+    assert_eq!(
+        remaining_secs(&s, s.m2m.get_token().await.expect_err("impasse 1")),
+        15,
+        "strike 1"
+    );
+    s.clock.advance(Duration::from_secs(1801));
+    assert_eq!(
+        remaining_secs(&s, s.m2m.get_token().await.expect_err("impasse 2")),
+        30,
+        "strike 2"
+    );
+    s.clock.advance(Duration::from_secs(1801));
+    assert_eq!(s.m2m.get_token().await.expect("jeton 200"), "tok-ok");
+    assert!(!s.m2m.is_m2m_unavailable());
+
+    // Premier jeton 200 : compteur remis à zéro → la prochaine impasse
+    // repart au palier 1 (pas 60 s).
+    s.clock.advance(Duration::from_secs(30 * 60)); // cache token expiré (marge 2 min)
+    assert_eq!(
+        remaining_secs(&s, s.m2m.get_token().await.expect_err("impasse 3")),
+        15,
+        "compteur 401 remis à zéro au premier jeton 200"
+    );
+}
+
+#[tokio::test]
+async fn test_401_dead_end_error_is_rearmed_after_success() {
+    let server = MockServer::start().await;
+    let s = setup(&server).await;
+    // Impasse, jeton 200, puis de nouveau l'impasse : deux épisodes.
+    mount_seq(
+        &server,
+        "POST",
+        "/api/auth/token",
+        SeqResponder::new(
+            vec![
+                ResponseTemplate::new(401),
+                ResponseTemplate::new(401),
+                token_ok(&s.clock, "tok-ok", 30),
+                ResponseTemplate::new(401),
+                ResponseTemplate::new(401),
+            ],
+            ResponseTemplate::new(401),
+        ),
+    )
+    .await;
+    mount_seq(
+        &server,
+        "POST",
+        "/api/apps/register",
+        SeqResponder::new(vec![], ResponseTemplate::new(401)),
+    )
+    .await;
+    let logs = LogCapture::start();
+
+    assert_eq!(
+        remaining_secs(&s, s.m2m.get_token().await.expect_err("impasse 1")),
+        15
+    );
+    assert!(s.m2m.dead_end_logged());
+    s.clock.advance(Duration::from_secs(1801));
+    assert_eq!(s.m2m.get_token().await.expect("jeton 200"), "tok-ok");
+    assert!(
+        !s.m2m.dead_end_logged(),
+        "le mint 200 réarme le journal d'impasse"
+    );
+
+    s.clock.advance(Duration::from_secs(28 * 60)); // cache token expiré (marge 2 min)
+    assert_eq!(
+        remaining_secs(&s, s.m2m.get_token().await.expect_err("impasse 2")),
+        15
+    );
+    assert!(s.m2m.dead_end_logged());
+    // Parité caplog (`test_dead_end_error_is_rearmed_after_success`) : un
+    // ERROR par épisode, jamais de DEBUG sans ERROR d'abord.
+    assert_eq!(
+        logs.lines(tracing::Level::ERROR, "Resync échoué").len(),
+        2,
+        "un nouvel épisode réémet un ERROR"
+    );
+    assert!(logs
+        .lines(tracing::Level::DEBUG, "Resync échoué")
+        .is_empty());
+}
+
+#[tokio::test]
+async fn test_403_during_401_dead_end_shares_cooldown_keeps_counters_apart() {
+    let server = MockServer::start().await;
+    let s = setup(&server).await;
+    // Jeton : impasse (401 ×2), 403, impasse (401 ×2), jeton 200, 403,
+    // impasse (401 ×2).
+    mount_seq(
+        &server,
+        "POST",
+        "/api/auth/token",
+        SeqResponder::new(
+            vec![
+                ResponseTemplate::new(401),
+                ResponseTemplate::new(401),
+                ResponseTemplate::new(403),
+                ResponseTemplate::new(401),
+                ResponseTemplate::new(401),
+                token_ok(&s.clock, "tok-ok", 30),
+                ResponseTemplate::new(403),
+                ResponseTemplate::new(401),
+                ResponseTemplate::new(401),
+            ],
+            ResponseTemplate::new(403),
+        ),
+    )
+    .await;
+    mount_seq(
+        &server,
+        "POST",
+        "/api/apps/register",
+        SeqResponder::new(vec![], ResponseTemplate::new(401)),
+    )
+    .await;
+
+    // Impasse 401 : strike 401 = 1 → 15 s (2 mints refusés, 1 ré-inscription refusée).
+    assert_eq!(
+        remaining_secs(&s, s.m2m.get_token().await.expect_err("impasse 401")),
+        15
+    );
+    assert_eq!(received_at(&server, "/api/apps/register").await.len(), 1);
+
+    // 403 pendant l'impasse : strike 403 = 1 → 60 s (pas 120 : l'impasse 401
+    // ne compte pas), aucune ré-inscription.
+    s.clock.advance(Duration::from_secs(16));
+    let until_403 = cooldown_until(s.m2m.get_token().await.expect_err("403"));
+    assert_eq!(
+        (until_403 - s.clock.now_utc()).num_seconds(),
+        60,
+        "le 403 ne compte pas les strikes 401"
+    );
+    assert_eq!(
+        received_at(&server, "/api/apps/register").await.len(),
+        1,
+        "403 : aucune réinscription"
+    );
+
+    // Un seul cooldown pour les deux : tant qu'il est actif, plus aucun appel
+    // réseau, quel que soit le motif.
+    let until = cooldown_until(s.m2m.get_token().await.expect_err("cooldown du 403"));
+    assert_eq!(until, until_403, "cooldown partagé 401/403");
+    assert_eq!(received_at(&server, "/api/auth/token").await.len(), 3);
+
+    // Compteurs distincts : l'impasse 401 reprend à SON palier 2 (30 s),
+    // ignorant le strike 403.
+    s.clock.advance(Duration::from_secs(61));
+    assert_eq!(
+        remaining_secs(&s, s.m2m.get_token().await.expect_err("impasse 401")),
+        30,
+        "strike 401 = 2"
+    );
+
+    // Premier jeton 200 : tout est remis à zéro.
+    s.clock.advance(Duration::from_secs(31));
+    assert_eq!(s.m2m.get_token().await.expect("jeton 200"), "tok-ok");
+    assert!(!s.m2m.is_m2m_unavailable());
+
+    // Un nouveau 403 repart à 60 s (strike 403 = 1)…
+    s.clock.advance(Duration::from_secs(30 * 60)); // cache token expiré (marge 2 min)
+    assert_eq!(
+        remaining_secs(&s, s.m2m.get_token().await.expect_err("403 après 200")),
+        60,
+        "strike 403 remis à zéro au premier jeton 200"
+    );
+    // …et une nouvelle impasse au palier 1 (strike 401 = 1).
+    s.clock.advance(Duration::from_secs(61));
+    assert_eq!(
+        remaining_secs(&s, s.m2m.get_token().await.expect_err("impasse après 200")),
+        15,
+        "strike 401 remis à zéro au premier jeton 200"
+    );
+    assert_eq!(
+        received_at(&server, "/api/apps/register").await.len(),
+        3,
+        "une ré-inscription par impasse, jamais sur 403"
+    );
+}
+
+#[tokio::test]
+async fn test_401_dead_end_cooldown_applies_clock_jitter() {
+    // Parité `test_apply_jitter_stays_within_20_percent` : un palier de 15 s
+    // donne 18 s (× 1,2) ou 12 s (× 0,8) selon la gigue de l'horloge.
+    for (factor, expected) in [(1.2, 18), (0.8, 12)] {
+        let server = MockServer::start().await;
+        let s = setup_with(&server, true, Some(factor)).await;
+        dead_end_mocks(&server).await;
+        assert_eq!(
+            remaining_secs(&s, s.m2m.get_token().await.expect_err("impasse")),
+            expected,
+            "gigue × {factor}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_401_dead_end_cooldown_blocks_every_resync_path() {
+    let server = MockServer::start().await;
+    let s = setup(&server).await;
+    dead_end_mocks(&server).await;
+    // Appels Hub portant un token explicite (aucun mint) : 401 → resync.
+    mount_seq(
+        &server,
+        "GET",
+        "/api/thing",
+        SeqResponder::new(vec![], ResponseTemplate::new(401)),
+    )
+    .await;
+    mount_seq(
+        &server,
+        "POST",
+        "/api/blob",
+        SeqResponder::new(vec![], ResponseTemplate::new(401)),
+    )
+    .await;
+    let upload = MultipartUpload {
+        file_field: "file".to_string(),
+        file_name: "backup_x.zip".to_string(),
+        file_content_type: "application/zip".to_string(),
+        file_bytes: Vec::new(),
+        fields: Vec::new(),
+    };
+
+    // Impasse : cooldown posé (palier 1), canal M2M indisponible.
+    assert_eq!(
+        remaining_secs(&s, s.m2m.get_token().await.expect_err("impasse")),
+        15
+    );
+    assert!(s.m2m.is_m2m_unavailable());
+    assert_eq!(received_at(&server, "/api/auth/token").await.len(), 2);
+    assert_eq!(received_at(&server, "/api/apps/register").await.len(), 1);
+
+    // Cooldown actif : aucun appel réseau.
+    assert!(matches!(
+        s.m2m.get_token().await.expect_err("cooldown"),
+        M2mError::CooldownUntil { .. }
+    ));
+    assert_eq!(
+        received_at(&server, "/api/auth/token").await.len(),
+        2,
+        "cooldown : pas de mint"
+    );
+
+    // 16 s plus tard : le coupe-circuit (15 s) est levé, mais le resync en
+    // échec a posé son horodatage — le cooldown de 30 s s'applique enfin.
+    // Un mint, aucune ré-inscription ; le compte 401 monte au palier 2.
+    s.clock.advance(Duration::from_secs(16));
+    assert!(matches!(
+        s.m2m.get_token().await.expect_err("resync ignoré (30 s)"),
+        M2mError::ResyncFailed(_)
+    ));
+    assert_eq!(received_at(&server, "/api/auth/token").await.len(), 3);
+    assert_eq!(
+        received_at(&server, "/api/apps/register").await.len(),
+        1,
+        "resync ignoré : pas de ré-inscription"
+    );
+
+    // 31 s plus tard : nouvelle impasse complète, palier 3 (60 s).
+    s.clock.advance(Duration::from_secs(31));
+    assert_eq!(
+        remaining_secs(&s, s.m2m.get_token().await.expect_err("impasse")),
+        60
+    );
+    assert_eq!(received_at(&server, "/api/apps/register").await.len(), 2);
+
+    // 31 s plus tard : le cooldown de resync (30 s) est écoulé, pas le
+    // coupe-circuit. Les voies de resync directes (`call_hub_endpoint` et sa
+    // variante multipart) restent coupées : aucun mint, aucune ré-inscription.
+    s.clock.advance(Duration::from_secs(31));
+    let logs = LogCapture::start();
+    let call = "/api/thing";
+    assert!(s
+        .m2m
+        .call_hub_endpoint(call, "GET", Duration::from_secs(30), Some("user-tok"), None)
+        .await
+        .is_none());
+    assert!(s
+        .m2m
+        .call_hub_endpoint_multipart(
+            "/api/blob",
+            "POST",
+            Duration::from_secs(30),
+            Some("user-tok"),
+            &upload,
+        )
+        .await
+        .is_none());
+    assert_eq!(
+        received_at(&server, "/api/auth/token").await.len(),
+        5,
+        "coupe-circuit actif : aucun mint par les voies de resync directes"
+    );
+    assert_eq!(
+        received_at(&server, "/api/apps/register").await.len(),
+        2,
+        "coupe-circuit actif : aucune ré-inscription par les voies directes"
+    );
+    assert_eq!(received_at(&server, "/api/thing").await.len(), 1);
+    assert_eq!(received_at(&server, "/api/blob").await.len(), 1);
+    // Les abandons passent par le journal d'impasse : l'épisode est déjà
+    // journalisé en ERROR (première impasse), ils restent en DEBUG.
+    assert!(
+        logs.lines(tracing::Level::ERROR, "abandon de l'appel Hub")
+            .is_empty(),
+        "pas de second ERROR dans le même épisode : {:?}",
+        logs.lines(tracing::Level::ERROR, "abandon de l'appel Hub")
+    );
+    assert_eq!(
+        logs.lines(tracing::Level::DEBUG, "abandon de l'appel Hub")
+            .len(),
+        2,
+        "chaque abandon reste tracé en DEBUG"
+    );
+    assert!(matches!(
+        s.m2m.get_token().await.expect_err("cooldown"),
+        M2mError::CooldownUntil { .. }
+    ));
+}
+
+#[tokio::test]
+async fn test_caller_failure_logs_error_once_per_episode() {
+    // Parité `_log_dead_end` côté appelants : les messages « Resync échoué,
+    // abandon… » de `call_hub_endpoint` (JSON et multipart) et de
+    // `call_discovered_service` partagent le drapeau de déduplication — un
+    // seul ERROR par épisode, quel que soit l'appelant, puis DEBUG ; réarmé
+    // au mint 200 suivant.
+    let server = MockServer::start().await;
+    let s = setup(&server).await;
+    mount_seq(
+        &server,
+        "POST",
+        "/api/auth/token",
+        SeqResponder::new(vec![], token_ok(&s.clock, "tok-ok", 30)),
+    )
+    .await;
+    mount_seq(
+        &server,
+        "POST",
+        "/api/apps/register",
+        SeqResponder::new(vec![], ResponseTemplate::new(401)),
+    )
+    .await;
+    mount_seq(
+        &server,
+        "GET",
+        "/api/apps/discover",
+        SeqResponder::new(
+            vec![],
+            ResponseTemplate::new(200).set_body_json(json!({
+                "shared_services": [{"slug": "svc-a", "api_url": server.uri()}],
+            })),
+        ),
+    )
+    .await;
+    // Tout appel applicatif est refusé en 401 : chaque appelant tente un resync.
+    mount_seq(
+        &server,
+        "GET",
+        "/api/thing",
+        SeqResponder::new(vec![], ResponseTemplate::new(401)),
+    )
+    .await;
+    mount_seq(
+        &server,
+        "POST",
+        "/api/blob",
+        SeqResponder::new(vec![], ResponseTemplate::new(401)),
+    )
+    .await;
+    mount_seq(
+        &server,
+        "GET",
+        "/api/ping",
+        SeqResponder::new(vec![], ResponseTemplate::new(401)),
+    )
+    .await;
+    let upload = MultipartUpload {
+        file_field: "file".to_string(),
+        file_name: "backup_x.zip".to_string(),
+        file_content_type: "application/zip".to_string(),
+        file_bytes: Vec::new(),
+        fields: Vec::new(),
+    };
+    let timeout = Duration::from_secs(30);
+    let errors = |logs: &LogCapture| logs.lines(tracing::Level::ERROR, "Resync échoué, abandon");
+
+    // L'app détient un jeton en cache quand l'épisode commence.
+    assert_eq!(s.m2m.get_token().await.expect("jeton en cache"), "tok-ok");
+    let logs = LogCapture::start();
+    // Deux appels en échec par appelant, dans le même épisode.
+    for _ in 0..2 {
+        assert!(s
+            .m2m
+            .call_hub_endpoint("/api/thing", "GET", timeout, Some("user-tok"), None)
+            .await
+            .is_none());
+        assert!(s
+            .m2m
+            .call_hub_endpoint_multipart("/api/blob", "POST", timeout, Some("user-tok"), &upload)
+            .await
+            .is_none());
+        assert!(s
+            .m2m
+            .call_discovered_service(
+                "svc-a",
+                "/api/ping",
+                "GET",
+                timeout,
+                ResponseFormat::Json,
+                None,
+            )
+            .await
+            .is_err());
+    }
+    assert_eq!(
+        errors(&logs).len(),
+        1,
+        "un seul ERROR par épisode, appelants confondus : {:?}",
+        errors(&logs)
+    );
+    assert_eq!(
+        logs.lines(tracing::Level::DEBUG, "Resync échoué, abandon")
+            .len(),
+        5,
+        "les échecs suivants passent en DEBUG"
+    );
+    assert_eq!(
+        received_at(&server, "/api/apps/register").await.len(),
+        1,
+        "un seul resync tenté (les suivants sont ignorés, cooldown 30 s)"
+    );
+
+    // Mint 200 : le journal d'impasse est réarmé — le prochain échec d'un
+    // appelant se journalise de nouveau en ERROR.
+    s.clock.advance(Duration::from_secs(30 * 60)); // cache du jeton expiré
+    assert_eq!(s.m2m.get_token().await.expect("jeton 200"), "tok-ok");
+    assert!(!s.m2m.dead_end_logged());
+    assert!(s
+        .m2m
+        .call_hub_endpoint("/api/thing", "GET", timeout, Some("user-tok"), None)
+        .await
+        .is_none());
+    assert_eq!(errors(&logs).len(), 2, "réarmé après un mint 200");
+}
+
+// Chemin « sans identifiants » (app jamais enregistrée) : ré-inscription
+// refusée en 401 — parité `_register_401_logged` (socle 2.41.0).
+
+#[tokio::test]
+async fn test_register_401_logged_once() {
+    // Parité `test_register_401_logged_once` : 401 répété → la 1ʳᵉ occurrence
+    // en ERROR, la suivante en DEBUG.
+    let server = MockServer::start().await;
+    let s = setup_with(&server, false, None).await;
+    mount_seq(
+        &server,
+        "POST",
+        "/api/apps/register",
+        SeqResponder::new(
+            vec![],
+            ResponseTemplate::new(401).set_body_json(
+                json!({"detail": "Token M2M requis pour réinscrire cette application"}),
+            ),
+        ),
+    )
+    .await;
+    let logs = LogCapture::start();
+    for _ in 0..2 {
+        assert!(matches!(
+            s.registry.register().await,
+            Err(RegistryError::RegisterFailed { status: 401 })
+        ));
+    }
+    let errors = logs.lines(tracing::Level::ERROR, "Échec enregistrement Hub: 401");
+    assert_eq!(
+        errors.len(),
+        1,
+        "le 401 de ré-inscription ne doit se journaliser en ERROR qu'une fois : {errors:?}"
+    );
+    assert_eq!(
+        logs.lines(tracing::Level::DEBUG, "Échec enregistrement Hub: 401")
+            .len(),
+        1,
+        "les 401 suivants passent en DEBUG"
+    );
+}
+
+#[tokio::test]
+async fn test_register_success_resets_401_flag() {
+    // Parité `test_register_success_resets_401_flag` : un register 200
+    // réarme le drapeau — le 401 suivant se journalise de nouveau en ERROR
+    // (nouvel incident, nouveau diagnostic lisible).
+    let server = MockServer::start().await;
+    let s = setup_with(&server, false, None).await;
+    mount_seq(
+        &server,
+        "POST",
+        "/api/apps/register",
+        SeqResponder::new(
+            vec![
+                ResponseTemplate::new(401),
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "is_new": false,
+                    "credentials": {"client_id": "cid-9", "client_secret": "sec-9"},
+                })),
+            ],
+            ResponseTemplate::new(401),
+        ),
+    )
+    .await;
+    let logs = LogCapture::start();
+
+    assert!(s.registry.register().await.is_err(), "401");
+    assert_eq!(
+        s.registry
+            .register()
+            .await
+            .expect("register 200")
+            .client_secret,
+        "sec-9"
+    );
+    // Mémoire + fichier purgés : la ré-inscription repasse par le réseau.
+    s.registry.clear_credentials();
+    assert!(s.registry.register().await.is_err(), "401 après succès");
+
+    assert_eq!(
+        logs.lines(tracing::Level::ERROR, "Échec enregistrement Hub: 401")
+            .len(),
+        2,
+        "après un succès, un nouveau 401 doit se journaliser en ERROR"
+    );
+    assert!(logs
+        .lines(tracing::Level::DEBUG, "Échec enregistrement Hub: 401")
+        .is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// Relecture locale du fichier partagé — adoption sans réseau, jamais throttlée
+// (parité adopt_shared_credentials_if_changed) : une réparation poussée par le
+// Hub (annexe A) est adoptée en un tick, quel que soit le palier du coupe-circuit
+// ---------------------------------------------------------------------------
+
+/// Champ d'un corps `application/x-www-form-urlencoded` (mint
+/// `client_credentials`) — non décodé (secrets de test alphanumériques).
+fn form_value(body: &[u8], field: &str) -> Option<String> {
+    let body = std::str::from_utf8(body).ok()?;
+    body.split('&')
+        .find_map(|pair| pair.strip_prefix(&format!("{field}=")))
+        .map(str::to_string)
+}
+
+/// Secret porté par une requête de mint (`client_secret=…`).
+fn sent_secret(req: &Request) -> Option<String> {
+    form_value(&req.body, "client_secret")
+}
+
+/// Pousse dans le fichier partagé un secret différent de celui en mémoire
+/// (`sec-1`) — ce que fait la réparation Hub (annexe A).
+fn push_secret(s: &Setup, secret: &str) {
+    fs::write(
+        s.dir.join(".hub_credentials"),
+        format!("cid-1\n{secret}\n0.0.0"),
+    )
+    .expect("pousse");
+}
+
+#[tokio::test]
+async fn test_401_dead_end_adopts_pushed_credentials() {
+    let server = MockServer::start().await;
+    let s = setup(&server).await;
+    mount_seq(
+        &server,
+        "POST",
+        "/api/auth/token",
+        SeqResponder::new(
+            vec![ResponseTemplate::new(401), ResponseTemplate::new(401)],
+            token_ok(&s.clock, "tok-ok", 28),
+        ),
+    )
+    .await;
+    mount_seq(
+        &server,
+        "POST",
+        "/api/apps/register",
+        SeqResponder::new(vec![], ResponseTemplate::new(401)),
+    )
+    .await;
+
+    assert!(s.m2m.get_token().await.is_err()); // impasse, cooldown posé
+    push_secret(&s, "sec-2");
+    assert!(s.m2m.adopt_shared_credentials_if_changed().await);
+    let token = s.m2m.get_token().await.expect("mint avec le secret adopté");
+    assert_eq!(token, "tok-ok");
+    let mints = received_at(&server, "/api/auth/token").await;
+    assert_eq!(
+        sent_secret(mints.last().expect("mint")).as_deref(),
+        Some("sec-2"),
+        "le mint porte le secret adopté"
+    );
+    assert_eq!(
+        received_at(&server, "/api/apps/register").await.len(),
+        1,
+        "aucune re-inscription"
+    );
+}
+
+#[tokio::test]
+async fn test_get_token_adopts_during_cooldown_without_tick() {
+    // Parité `test_get_m2m_token_adopts_during_cooldown_without_tick` : c'est
+    // la garde du cooldown elle-même qui relit le fichier — l'adoption ne
+    // dépend pas du tick de la boucle de reconnexion.
+    let server = MockServer::start().await;
+    let s = setup(&server).await;
+    mount_seq(
+        &server,
+        "POST",
+        "/api/auth/token",
+        SeqResponder::new(
+            vec![ResponseTemplate::new(401), ResponseTemplate::new(401)],
+            token_ok(&s.clock, "tok-ok", 28),
+        ),
+    )
+    .await;
+    mount_seq(
+        &server,
+        "POST",
+        "/api/apps/register",
+        SeqResponder::new(vec![], ResponseTemplate::new(401)),
+    )
+    .await;
+
+    assert_eq!(
+        remaining_secs(&s, s.m2m.get_token().await.expect_err("impasse")),
+        15,
+        "cooldown posé"
+    );
+    push_secret(&s, "sec-2");
+    assert_eq!(
+        s.m2m
+            .get_token()
+            .await
+            .expect("cooldown levé par l'adoption"),
+        "tok-ok"
+    );
+    let mints = received_at(&server, "/api/auth/token").await;
+    assert_eq!(
+        sent_secret(mints.last().expect("mint")).as_deref(),
+        Some("sec-2")
+    );
+    assert_eq!(
+        received_at(&server, "/api/apps/register").await.len(),
+        1,
+        "aucune re-inscription"
+    );
+}
+
+#[tokio::test]
+async fn test_adopt_is_noop_when_file_unchanged() {
+    // Parité `test_adopt_is_noop_when_file_unchanged`, étendue : un fichier
+    // inchangé ne lève ni le cooldown ni les compteurs.
+    let server = MockServer::start().await;
+    let s = setup(&server).await;
+    // App saine — credentials chargées en mémoire, comme après le register
+    // de démarrage (cache-hit fichier, aucun réseau) : fichier = mémoire →
+    // rien à adopter.
+    s.registry
+        .register()
+        .await
+        .expect("register : cache-hit fichier");
+    assert!(!s.m2m.adopt_shared_credentials_if_changed().await);
+
+    dead_end_mocks(&server).await;
+    assert_eq!(
+        remaining_secs(&s, s.m2m.get_token().await.expect_err("impasse 1")),
+        15
+    );
+    s.clock.advance(Duration::from_secs(16));
+    let _ = s
+        .m2m
+        .get_token()
+        .await
+        .expect_err("impasse 2 (resync ignoré)");
+    s.clock.advance(Duration::from_secs(31));
+    assert_eq!(
+        remaining_secs(&s, s.m2m.get_token().await.expect_err("impasse 3")),
+        60
+    );
+
+    assert!(!s.m2m.adopt_shared_credentials_if_changed().await);
+    assert_eq!(
+        remaining_secs(&s, s.m2m.get_token().await.expect_err("cooldown conservé")),
+        60,
+        "sans adoption, le cooldown reste posé"
+    );
+    // La prochaine impasse continue au palier 4 (120 s), pas au palier 1.
+    s.clock.advance(Duration::from_secs(61));
+    assert_eq!(
+        remaining_secs(&s, s.m2m.get_token().await.expect_err("impasse 4")),
+        120,
+        "compteur 401 conservé"
+    );
+}
+
+#[tokio::test]
+async fn test_adopted_secret_still_invalid_restarts_at_step_one() {
+    // Parité `test_adopted_secret_still_invalid_restarts_at_step_one` : le
+    // secret adopté est encore invalide → le cycle repart au palier 1, sans
+    // boucle rapide.
+    let server = MockServer::start().await;
+    let s = setup(&server).await;
+    dead_end_mocks(&server).await;
+    assert_eq!(
+        remaining_secs(&s, s.m2m.get_token().await.expect_err("impasse")),
+        15
+    );
+    assert!(s.m2m.dead_end_logged());
+
+    push_secret(&s, "sec-faux");
+    assert!(s.m2m.adopt_shared_credentials_if_changed().await);
+    assert!(
+        !s.m2m.dead_end_logged(),
+        "l'adoption réarme le journal : nouvel épisode"
+    );
+
+    // Le secret adopté est refusé : un seul mint (le resync reste ignoré
+    // 30 s après l'échec), aucune ré-inscription, cooldown du palier 1.
+    let _ = s
+        .m2m
+        .get_token()
+        .await
+        .expect_err("secret adopté encore invalide");
+    let mints = received_at(&server, "/api/auth/token").await;
+    assert_eq!(
+        mints.len(),
+        3,
+        "un seul mint : pas de nouvelle impasse réseau"
+    );
+    assert_eq!(
+        sent_secret(mints.last().expect("mint")).as_deref(),
+        Some("sec-faux"),
+        "le mint porte le secret adopté"
+    );
+    assert_eq!(
+        remaining_secs(&s, s.m2m.get_token().await.expect_err("cooldown")),
+        15,
+        "le cycle repart au palier 1"
+    );
+    assert_eq!(
+        received_at(&server, "/api/apps/register").await.len(),
+        1,
+        "aucune re-inscription"
+    );
+}
+
+#[tokio::test]
+async fn test_adopt_drops_token_cached_with_previous_secret() {
+    // L'adoption remplace les credentials (nouvel objet, sans token) : le
+    // token en cache, minté avec l'ancien secret, n'est jamais resservi.
+    let server = MockServer::start().await;
+    let s = setup(&server).await;
+    mount_seq(
+        &server,
+        "POST",
+        "/api/auth/token",
+        SeqResponder::new(
+            vec![token_ok(&s.clock, "tok-old", 30)],
+            token_ok(&s.clock, "tok-new", 30),
+        ),
+    )
+    .await;
+    assert_eq!(s.m2m.get_token().await.expect("jeton initial"), "tok-old");
+    assert_eq!(s.m2m.get_token().await.expect("jeton en cache"), "tok-old");
+
+    push_secret(&s, "sec-2");
+    assert!(s.m2m.adopt_shared_credentials_if_changed().await);
+    assert_eq!(
+        s.m2m.get_token().await.expect("mint avec le secret adopté"),
+        "tok-new"
+    );
+    let mints = received_at(&server, "/api/auth/token").await;
+    assert_eq!(mints.len(), 2, "un nouveau mint, pas le cache");
+    assert_eq!(
+        sent_secret(mints.last().expect("mint")).as_deref(),
+        Some("sec-2")
+    );
+}
+
+#[tokio::test]
+async fn test_adopt_resets_403_strikes() {
+    // Parité : l'adoption remet aussi à zéro les strikes 403 — un nouveau 403
+    // repart à 60 s, même sans jeton 200 entre-temps.
+    let server = MockServer::start().await;
+    let s = setup(&server).await;
+    mount_seq(
+        &server,
+        "POST",
+        "/api/auth/token",
+        SeqResponder::new(
+            vec![ResponseTemplate::new(403), ResponseTemplate::new(403)],
+            ResponseTemplate::new(403),
+        ),
+    )
+    .await;
+    mount_seq(
+        &server,
+        "POST",
+        "/api/apps/register",
+        SeqResponder::new(vec![], ResponseTemplate::new(401)),
+    )
+    .await;
+
+    assert_eq!(
+        remaining_secs(&s, s.m2m.get_token().await.expect_err("403 #1")),
+        60
+    );
+    s.clock.advance(Duration::from_secs(61));
+    assert_eq!(
+        remaining_secs(&s, s.m2m.get_token().await.expect_err("403 #2")),
+        120
+    );
+
+    push_secret(&s, "sec-2");
+    assert!(s.m2m.adopt_shared_credentials_if_changed().await);
+    assert_eq!(
+        remaining_secs(&s, s.m2m.get_token().await.expect_err("403 après adoption")),
+        60,
+        "strike 403 remis à zéro par l'adoption"
+    );
+    assert_eq!(received_at(&server, "/api/apps/register").await.len(), 0);
+}
+
+#[tokio::test]
+async fn test_adopt_fills_empty_memory_without_network() {
+    // « Adopte le fichier quand la mémoire est vide » : une app sans
+    // identifiants en mémoire (annexe A, cas sans identifiants au
+    // démarrage) n'attend plus sa prochaine tentative de ré-inscription pour
+    // relire le fichier.
+    let server = MockServer::start().await;
+    // `setup` écrit le fichier sans charger la mémoire (pas de register).
+    let s = setup(&server).await;
+    assert!(s.registry.credentials().is_none(), "mémoire vide");
+    mount_seq(
+        &server,
+        "POST",
+        "/api/auth/token",
+        SeqResponder::new(vec![], token_ok(&s.clock, "tok-ok", 30)),
+    )
+    .await;
+
+    assert!(s.m2m.adopt_shared_credentials_if_changed().await);
+    assert_eq!(s.m2m.get_token().await.expect("mint direct"), "tok-ok");
+    assert_eq!(
+        received_at(&server, "/api/apps/register").await.len(),
+        0,
+        "aucune ré-inscription"
+    );
+}
+
+/// Répondeur unique du `/api/auth/token` pour le scénario « réparation
+/// poussée » : le Hub simulé ne reconnaît que `valid_secret`, tout autre
+/// secret est refusé (401 « Identifiants service account invalides »). L'état
+/// du Hub et le fichier poussé s'accordent par construction — pas de course
+/// entre deux maquettes du même chemin (wiremock 0.6 : à priorité égale, la
+/// PREMIÈRE maquette montée l'emporte). `valid_secret` est mutable : le test
+/// peut faire tourner le secret côté Hub en cours de scénario.
+struct SecretGate {
+    valid_secret: Arc<Mutex<String>>,
+    token: ResponseTemplate,
+}
+
+impl Respond for SecretGate {
+    fn respond(&self, request: &Request) -> ResponseTemplate {
+        let valid_secret = self
+            .valid_secret
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if form_value(&request.body, "client_secret").as_deref() == Some(valid_secret.as_str()) {
+            self.token.clone()
+        } else {
+            ResponseTemplate::new(401)
+                .set_body_json(json!({"detail": "Identifiants service account invalides"}))
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_wait_until_ready_adopts_pushed_credentials() {
+    let server = MockServer::start().await;
+    let s = setup(&server).await;
+    // Hub : seul `sec-2` (le secret que la réparation pousse) est accepté ;
+    // la ré-inscription sans jeton est toujours refusée.
+    Mock::given(method("POST"))
+        .and(path("/api/auth/token"))
+        .respond_with(SecretGate {
+            valid_secret: Arc::new(Mutex::new("sec-2".to_string())),
+            token: token_ok(&s.clock, "tok-ok", 28),
+        })
+        .mount(&server)
+        .await;
+    mount_seq(
+        &server,
+        "POST",
+        "/api/apps/register",
+        SeqResponder::new(vec![], ResponseTemplate::new(401)),
+    )
+    .await;
+    let (_tx, rx) = tokio::sync::watch::channel(false);
+    let m2m = s.m2m.clone();
+    let wait = tokio::spawn(async move { m2m.wait_until_ready(rx).await });
+
+    // Première impasse : 2 mints refusés + 1 ré-inscription refusée →
+    // coupe-circuit armé (palier 1, 15 s).
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while received_at(&server, "/api/apps/register").await.is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("premiere impasse");
+
+    // Le Hub pousse le secret réparé dans le fichier partagé (annexe A) : la
+    // boucle le relit à son tick suivant, en plein coupe-circuit.
+    push_secret(&s, "sec-2");
+    let (token, recovered) = tokio::time::timeout(Duration::from_secs(5), wait)
+        .await
+        .expect("adoption en 15 s")
+        .expect("tâche de re-sonde")
+        .expect("Ok");
+    assert_eq!(token, "tok-ok");
+    assert!(recovered, "un refus a précédé le jeton 200");
+
+    let mints = received_at(&server, "/api/auth/token").await;
+    assert_eq!(
+        mints
+            .iter()
+            .filter(|r| sent_secret(r).as_deref() == Some("sec-1"))
+            .count(),
+        2,
+        "après la poussée, plus aucun mint avec l'ancien secret"
+    );
+    assert_eq!(
+        sent_secret(mints.last().expect("mint")).as_deref(),
+        Some("sec-2")
+    );
+    assert_eq!(
+        received_at(&server, "/api/apps/register").await.len(),
+        1,
+        "aucune re-inscription"
+    );
+    assert_eq!(
+        s.clock.recorded_sleeps(),
+        vec![Duration::from_secs(15)],
+        "adoption au tick suivant : un seul tick d'attente, aucun backoff de retry"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Veille locale du fichier partagé après le premier jeton 200 : toutes les
+// M2M_REPROBE_INTERVAL_S, le fichier est relu — une réparation poussée par le
+// Hub est adoptée en 15 s, quel que soit le palier du coupe-circuit
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn test_watch_adopts_pushed_credentials_within_one_tick() {
+    // Aucune maquette : tout appel réseau serait une 404 tracée.
+    let server = MockServer::start().await;
+    let mock = Arc::new(MockClock::new(fixed_epoch()));
+    let manual = Arc::new(ManualClock::new(mock.clone()));
+    let s = setup_with_clock(&server, true, manual.clone(), mock).await;
+    // Credentials chargées en mémoire, comme après le register de démarrage.
+    s.registry
+        .register()
+        .await
+        .expect("register : cache-hit fichier");
+    let secret_in_memory = || {
+        s.registry
+            .credentials()
+            .map(|credentials| credentials.client_secret)
+    };
+    assert_eq!(secret_in_memory().as_deref(), Some("sec-1"));
+
+    let (tx, rx) = tokio::sync::watch::channel(false);
+    let m2m = s.m2m.clone();
+    let watch = tokio::spawn(async move { m2m.watch_shared_credentials(rx).await });
+    // La veille s'est mise en attente jusqu'à son prochain tick.
+    manual.wait_sleeps(1).await;
+    let tick = Duration::from_secs(M2M_REPROBE_INTERVAL_S);
+    assert_eq!(manual.requested_sleeps(), vec![tick], "cadence du tick");
+
+    // Le Hub pousse un secret réparé (annexe A) : rien avant le tick suivant.
+    push_secret(&s, "sec-2");
+    assert_eq!(
+        secret_in_memory().as_deref(),
+        Some("sec-1"),
+        "pas d'adoption avant le tick"
+    );
+
+    // Un tick plus tard : adopté.
+    manual.advance(tick);
+    manual.wait_sleeps(2).await;
+    assert_eq!(
+        secret_in_memory().as_deref(),
+        Some("sec-2"),
+        "adopté en un tick"
+    );
+    assert_eq!(
+        manual.requested_sleeps(),
+        vec![tick, tick],
+        "un seul tick entre la poussée et l'adoption"
+    );
+    assert!(
+        server
+            .received_requests()
+            .await
+            .expect("requêtes enregistrées")
+            .is_empty(),
+        "canal sain : la veille ne fait aucun appel réseau"
+    );
+
+    // Le shutdown met fin à la veille.
+    tx.send(true).expect("shutdown");
+    tokio::time::timeout(Duration::from_secs(5), watch)
+        .await
+        .expect("la veille s'arrête au shutdown")
+        .expect("tâche de veille");
+    manual.advance(tick);
+    tokio::task::yield_now().await;
+    assert_eq!(
+        manual.requested_sleeps().len(),
+        2,
+        "plus aucun tick après le shutdown"
+    );
+}
+
+#[test]
+fn test_watch_never_monopolizes_its_runtime() {
+    // Horloge de test au sleep instantané (MockClock) : la veille, qui n'a
+    // aucun appel réseau pour la suspendre, doit néanmoins rendre la main au
+    // runtime à chaque tour — sinon elle monopolise son thread (runtime
+    // mono-thread : gel de l'application de test, shutdown compris).
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cfg = test_config("http://127.0.0.1:9");
+    let clock = Arc::new(MockClock::new(fixed_epoch()));
+    let registry = Arc::new(
+        Registry::new(Arc::new(cfg.clone()))
+            .with_storage_dir(dir.path().to_path_buf())
+            .with_clock(clock.clone()),
+    );
+    let m2m = M2M::new(Arc::new(cfg), registry).with_clock(clock);
+    let (tx, rx) = tokio::sync::watch::channel(false);
+    let sentinel_ran = Arc::new(AtomicBool::new(false));
+    let watch_returned = Arc::new(AtomicBool::new(false));
+
+    // Thread dédié + runtime mono-thread : la sentinelle ne peut s'exécuter
+    // que si la veille rend la main.
+    let sentinel = sentinel_ran.clone();
+    let returned = watch_returned.clone();
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime dédié");
+        runtime.block_on(async move {
+            tokio::spawn(async move {
+                sentinel.store(true, Ordering::SeqCst);
+            });
+            m2m.watch_shared_credentials(rx).await;
+        });
+        returned.store(true, Ordering::SeqCst);
+    });
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !sentinel_ran.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        sentinel_ran.load(Ordering::SeqCst),
+        "la veille doit rendre la main au runtime à chaque tour"
+    );
+
+    tx.send(true).expect("shutdown");
+    while !watch_returned.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        watch_returned.load(Ordering::SeqCst),
+        "le shutdown met fin à la veille"
+    );
+}
+
+/// Compte les requêtes reçues par le Hub maquetté sur `route`.
+async fn hits(server: &MockServer, route: &str) -> usize {
+    received_at(server, route).await.len()
+}
+
+#[tokio::test]
+async fn test_watch_retries_mint_at_cooldown_expiry_without_app_call() {
+    // Jeton : 200 au démarrage, puis toujours refusé ; ré-inscription :
+    // toujours refusée.
+    let server = MockServer::start().await;
+    let mock = Arc::new(MockClock::new(fixed_epoch()));
+    let manual = Arc::new(ManualClock::new(mock.clone()));
+    let s = setup_with_clock(&server, true, manual.clone(), mock).await;
+    mount_seq(
+        &server,
+        "POST",
+        "/api/auth/token",
+        SeqResponder::new(
+            vec![token_ok(&s.clock, "tok-ok", 30)],
+            ResponseTemplate::new(401),
+        ),
+    )
+    .await;
+    mount_seq(
+        &server,
+        "POST",
+        "/api/apps/register",
+        SeqResponder::new(vec![], ResponseTemplate::new(401)),
+    )
+    .await;
+    s.registry
+        .register()
+        .await
+        .expect("register : cache-hit fichier");
+    let token = "/api/auth/token";
+    let register = "/api/apps/register";
+    let tick = Duration::from_secs(M2M_REPROBE_INTERVAL_S);
+
+    // App saine au démarrage.
+    assert_eq!(s.m2m.get_token().await.expect("premier jeton"), "tok-ok");
+    assert!(!s.m2m.is_m2m_unavailable());
+    let (tx, rx) = tokio::sync::watch::channel(false);
+    let m2m = s.m2m.clone();
+    let watch = tokio::spawn(async move { m2m.watch_shared_credentials(rx).await });
+    manual.wait_sleeps(1).await;
+
+    // Impasse tardive (le secret a tourné côté Hub) : premier refus sur un
+    // appel applicatif, une fois le cache du jeton expiré.
+    manual.advance(Duration::from_secs(30 * 60));
+    assert!(
+        matches!(
+            s.m2m.get_token().await.expect_err("impasse"),
+            M2mError::CooldownUntil { .. }
+        ),
+        "coupe-circuit armé"
+    );
+    assert!(s.m2m.is_m2m_unavailable());
+    assert_eq!(
+        hits(&server, token).await,
+        3,
+        "démarrage + mint + mint de resync"
+    );
+    assert_eq!(hits(&server, register).await, 1);
+    // Tick de la veille à l'instant du refus : cooldown actif, rien.
+    manual.wait_sleeps(2).await;
+    assert_eq!(hits(&server, token).await, 3);
+
+    // Plus aucun appel applicatif : la veille seule retente, à l'échéance de
+    // chaque palier du coupe-circuit.
+    // Palier 1 (15 s) écoulé : mint refusé, resync ignoré (30 s) → palier 2.
+    manual.advance(tick);
+    manual.wait_sleeps(3).await;
+    assert_eq!(hits(&server, token).await, 4, "la veille retente le mint");
+    assert_eq!(hits(&server, register).await, 1);
+    // Palier 2 (30 s) écoulé : impasse complète (2 mints, 1 ré-inscription).
+    manual.advance(Duration::from_secs(30));
+    manual.wait_sleeps(4).await;
+    assert_eq!(hits(&server, token).await, 6);
+    assert_eq!(hits(&server, register).await, 2);
+    // Palier 3 (60 s) écoulé : 3ᵉ ré-inscription reçue par le Hub.
+    manual.advance(Duration::from_secs(60));
+    manual.wait_sleeps(5).await;
+    assert_eq!(
+        hits(&server, register).await,
+        3,
+        "3 ré-inscriptions, dont 2 par la veille seule"
+    );
+    assert_eq!(hits(&server, token).await, 8);
+
+    // Aucune boucle rapide : pendant le palier 4 (120 s), chaque tick de la
+    // veille reste local.
+    for sleeps in 6..=12 {
+        manual.advance(tick);
+        manual.wait_sleeps(sleeps).await;
+        assert_eq!(hits(&server, token).await, 8, "tick {sleeps} : cooldown");
+        assert_eq!(hits(&server, register).await, 3, "tick {sleeps} : cooldown");
+    }
+    manual.advance(tick);
+    manual.wait_sleeps(13).await;
+    assert_eq!(
+        hits(&server, token).await,
+        10,
+        "échéance du palier 4 : la veille retente"
+    );
+    assert_eq!(hits(&server, register).await, 4);
+    assert!(s.m2m.is_m2m_unavailable(), "toujours en impasse");
+    assert!(
+        manual.requested_sleeps().iter().all(|sleep| *sleep == tick),
+        "un seul essai par tick : {:?}",
+        manual.requested_sleeps()
+    );
+
+    tx.send(true).expect("shutdown");
+    tokio::time::timeout(Duration::from_secs(5), watch)
+        .await
+        .expect("la veille s'arrête au shutdown")
+        .expect("tâche de veille");
+}
+
+#[tokio::test]
+async fn test_watch_mints_after_push_so_hub_sees_recovery() {
+    // Hub : un seul secret reconnu (mutable : rotation en cours de scénario) ;
+    // ré-inscription toujours refusée.
+    let server = MockServer::start().await;
+    let mock = Arc::new(MockClock::new(fixed_epoch()));
+    let manual = Arc::new(ManualClock::new(mock.clone()));
+    let s = setup_with_clock(&server, true, manual.clone(), mock).await;
+    let valid_secret = Arc::new(Mutex::new("sec-1".to_string()));
+    Mock::given(method("POST"))
+        .and(path("/api/auth/token"))
+        .respond_with(SecretGate {
+            valid_secret: valid_secret.clone(),
+            token: token_ok(&s.clock, "tok-ok", 30),
+        })
+        .mount(&server)
+        .await;
+    mount_seq(
+        &server,
+        "POST",
+        "/api/apps/register",
+        SeqResponder::new(vec![], ResponseTemplate::new(401)),
+    )
+    .await;
+    s.registry
+        .register()
+        .await
+        .expect("register : cache-hit fichier");
+    let token = "/api/auth/token";
+    let register = "/api/apps/register";
+    let tick = Duration::from_secs(M2M_REPROBE_INTERVAL_S);
+
+    // App saine au démarrage.
+    assert_eq!(s.m2m.get_token().await.expect("premier jeton"), "tok-ok");
+    let (tx, rx) = tokio::sync::watch::channel(false);
+    let m2m = s.m2m.clone();
+    let watch = tokio::spawn(async move { m2m.watch_shared_credentials(rx).await });
+    manual.wait_sleeps(1).await;
+
+    // Le secret tourne côté Hub : l'app est refusée (premier refus sur un
+    // appel applicatif, une fois le cache expiré).
+    *valid_secret
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = "sec-2".to_string();
+    manual.advance(Duration::from_secs(30 * 60));
+    assert!(
+        matches!(
+            s.m2m.get_token().await.expect_err("impasse"),
+            M2mError::CooldownUntil { .. }
+        ),
+        "coupe-circuit armé"
+    );
+    manual.wait_sleeps(2).await;
+
+    // Le Hub pousse le secret réparé (annexe A) : au tick suivant la veille
+    // adopte ET mint — le Hub voit le rétablissement (`last_used_at`).
+    push_secret(&s, "sec-2");
+    manual.advance(tick);
+    manual.wait_sleeps(3).await;
+    let mints = received_at(&server, token).await;
+    assert_eq!(
+        mints.len(),
+        4,
+        "démarrage + refus + resync + mint de la veille"
+    );
+    assert_eq!(
+        sent_secret(mints.last().expect("mint")).as_deref(),
+        Some("sec-2"),
+        "le mint porte le secret poussé"
+    );
+    assert!(!s.m2m.is_m2m_unavailable(), "canal M2M rétabli");
+    assert_eq!(hits(&server, register).await, 1, "aucune ré-inscription");
+
+    // Canal rétabli : la veille ne fait plus aucun appel réseau.
+    manual.advance(tick);
+    manual.wait_sleeps(4).await;
+    assert_eq!(
+        hits(&server, token).await,
+        4,
+        "saine : aucun mint depuis la veille"
+    );
+
+    tx.send(true).expect("shutdown");
+    tokio::time::timeout(Duration::from_secs(5), watch)
+        .await
+        .expect("la veille s'arrête au shutdown")
+        .expect("tâche de veille");
 }
 
 // ---------------------------------------------------------------------------

@@ -11,6 +11,7 @@
 //! migrations loggent leur échec et continuent — best-effort parité).
 
 use std::collections::BTreeMap;
+use std::fs;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -359,4 +360,159 @@ async fn test_register_task_replays_declared_state_after_transient_mint_failure(
         1,
         "aucun second PUT après l'arrêt"
     );
+}
+
+/// La veille locale du fichier partagé démarre après le premier jeton 200 :
+/// un secret poussé par le Hub dans `.hub_credentials` (réparation, annexe A)
+/// est adopté en un tick (`M2M_REPROBE_INTERVAL_S` sur l'horloge réelle de
+/// `AppState`), sans appel réseau, puis l'arrêt reste propre. Le démarrage
+/// n'attend ni le register ni la veille : `run_lifespan` rend toujours ses
+/// deux JoinHandles.
+///
+/// Première poussée pendant que la tâche de register est encore dans sa sync
+/// horloge (réponse retardée de 3 s) : la boucle de re-sonde l'adopte à son
+/// premier tour, ce qui marque la fin du démarrage M2M. La seconde ne peut
+/// alors être adoptée que par la veille — c'est elle qu'on éprouve.
+#[tokio::test]
+async fn test_lifespan_watches_shared_credentials_after_first_token() {
+    // Hub : register accepté, jeton accepté ; l'heure Hub répond en 404 au
+    // bout de 3 s ; le reste → 404.
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/apps/register"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "is_new": true,
+            "secret_rotated": true,
+            "credentials": {"client_id": "cid-1", "client_secret": "sec-1"},
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/auth/token"))
+        .respond_with(SeqResponder::new(
+            vec![],
+            ResponseTemplate::new(200).set_body_json(json!({"access_token": "tok-ok"})),
+        ))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/system/time"))
+        .respond_with(ResponseTemplate::new(404).set_delay(Duration::from_secs(3)))
+        .mount(&server)
+        .await;
+    Mock::given(any())
+        .respond_with(ResponseTemplate::new(404))
+        .mount(&server)
+        .await;
+
+    // State isolé, construit inline comme les tests voisins.
+    let cfg = config_hub_down(&server);
+    let pool = database::connect_lazy(&cfg);
+    let tmp = tempfile::tempdir().expect("tmpdir").keep();
+    let state = AppState::with_pool_isolated(cfg, pool, tmp.join("storage"), tmp.join("jwks.json"));
+
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let handles = run_lifespan(state.clone(), shutdown_rx).await;
+    assert_eq!(
+        handles.len(),
+        2,
+        "register fond + boucle time-sync : la veille n'ajoute pas de JoinHandle"
+    );
+
+    // Premier jeton 200 : la poussée de l'état déclaré, juste après, est
+    // portée par son token (PUT is_shared reçu).
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while received(&server, "PUT", "/api/apps/me/shared")
+            .await
+            .is_empty()
+        {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("premier jeton 200 (PUT is_shared porté par son token)");
+
+    // Le Hub pousse un secret dans le fichier partagé (annexe A).
+    let file = tmp.join("storage/.hub_credentials");
+    let push_secret = |secret: &str| {
+        let mut lines: Vec<String> = fs::read_to_string(&file)
+            .expect("credentials")
+            .lines()
+            .map(str::to_string)
+            .collect();
+        assert_eq!(
+            lines.len(),
+            3,
+            "3 lignes : client_id, client_secret, version"
+        );
+        lines[1] = secret.to_string();
+        fs::write(&file, lines.join("\n")).expect("pousse");
+    };
+    let secret_in_memory = || {
+        state
+            .registry
+            .credentials()
+            .map(|credentials| credentials.client_secret)
+    };
+    assert_eq!(secret_in_memory().as_deref(), Some("sec-1"));
+
+    // 1ʳᵉ poussée, pendant la sync horloge retardée : adoptée au démarrage
+    // par la boucle de re-sonde (premier jeton porté par le secret d'origine,
+    // second par le secret adopté).
+    push_secret("sec-2");
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while secret_in_memory().as_deref() != Some("sec-2") {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("1ʳᵉ poussée adoptée au démarrage");
+    let startup_mints = received(&server, "POST", "/api/auth/token").await;
+    assert_eq!(startup_mints.len(), 2, "deux mints de démarrage");
+    assert!(
+        String::from_utf8_lossy(&startup_mints[0].body).contains("client_secret=sec-1")
+            && String::from_utf8_lossy(&startup_mints[1].body).contains("client_secret=sec-2"),
+        "démarrage : mint au secret d'origine puis au 1ᵉʳ secret poussé"
+    );
+
+    // 2ᵉ poussée : le démarrage M2M est terminé, seule la veille relit le
+    // fichier. Adoptée en un tick (15 s), sans aucun appel réseau.
+    push_secret("sec-3");
+    let adopted = tokio::time::timeout(Duration::from_secs(20), async {
+        while secret_in_memory().as_deref() != Some("sec-3") {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await;
+    assert!(
+        adopted.is_ok(),
+        "adoption attendue en un tick (≤ 20 s), secret en mémoire : {:?}",
+        secret_in_memory()
+    );
+    assert_eq!(
+        received(&server, "POST", "/api/apps/register").await.len(),
+        1,
+        "aucune ré-inscription"
+    );
+    assert_eq!(
+        received(&server, "POST", "/api/auth/token").await.len(),
+        2,
+        "la veille est purement locale : aucun appel réseau"
+    );
+
+    // Le mint suivant porte le secret adopté : le token en cache, minté avec
+    // l'ancien secret, n'est jamais resservi.
+    assert_eq!(state.m2m.get_token().await.expect("mint"), "tok-ok");
+    let mints = received(&server, "POST", "/api/auth/token").await;
+    assert_eq!(mints.len(), 3, "un seul mint de plus, demandé par le test");
+    assert!(
+        String::from_utf8_lossy(&mints[2].body).contains("client_secret=sec-3"),
+        "le mint porte le secret poussé"
+    );
+
+    // Arrêt : la veille s'arrête au shutdown, sans hang.
+    shutdown_tx.send(true).expect("shutdown");
+    tokio::time::timeout(Duration::from_secs(5), stop_lifespan(&state, handles))
+        .await
+        .expect("arrêt sans hang");
 }

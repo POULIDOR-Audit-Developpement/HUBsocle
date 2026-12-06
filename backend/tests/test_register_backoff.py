@@ -17,6 +17,7 @@ pour réinscrire cette application » dans l'audit. Deux défenses socle :
 """
 import asyncio
 import logging
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import httpx
@@ -74,6 +75,10 @@ def _patch_hub(monkeypatch, *, register_results=None):
     fake_auth._hub_reachable = False
     fake_auth.initialize = AsyncMock()
     monkeypatch.setattr(app_module, "hub_auth", fake_auth)
+    # Tick local de la boucle (relecture du fichier partagé) et repousse
+    # d'état au premier mint 200 : la boucle les attend sur le client.
+    fake_hub.adopt_shared_credentials_if_changed = MagicMock(return_value=False)
+    fake_hub.sync_declared_state = AsyncMock()
     return fake_hub
 
 
@@ -217,6 +222,98 @@ async def test_reconnection_loop_no_state_push_when_m2m_never_refused(monkeypatc
     await hub_reconnection_loop()
     assert hub.sync_declared_state.await_count == 0
     assert delays == [15, 15]
+
+
+# ============================================================
+# S1c — tick local de 15 s et relance à l'impasse M2M (spec 2026-12-06 §6.6)
+# ============================================================
+
+async def test_loop_reloads_shared_file_each_tick(monkeypatch):
+    """App enregistrée : période fixe de 15 s, et chaque tick relit le
+    fichier partagé (une réparation poussée par le Hub est adoptée en 15 s,
+    quel que soit le palier du coupe-circuit). La boucle sort par `break` à
+    l'annulation — pas de CancelledError remonté (contrat des tests ci-dessus)."""
+    delays: list = []
+    monkeypatch.setattr(app_module.asyncio, "sleep", _fake_sleep_recorder(delays, stop_after=4))
+    fake_hub = _patch_hub(monkeypatch)
+    fake_hub.is_registered = True
+    await hub_reconnection_loop()
+    assert delays == [15, 15, 15, 15]
+    assert fake_hub.adopt_shared_credentials_if_changed.call_count == 3
+
+
+async def test_loop_exits_after_adoption_then_success(monkeypatch):
+    delays: list = []
+    monkeypatch.setattr(app_module.asyncio, "sleep", _fake_sleep_recorder(delays, stop_after=5))
+    # _patch_hub_ready_auth rappelle _patch_hub (nouveau fake_hub) : la
+    # configuration du client se pose sur l'objet qu'il retourne.
+    fake_hub = _patch_hub_ready_auth(monkeypatch, register_results=[True])
+    fake_hub.is_registered = True
+    fake_hub.adopt_shared_credentials_if_changed = MagicMock(side_effect=[False, True])
+    fake_hub.get_m2m_token = AsyncMock(side_effect=[None, "tok"])
+    await hub_reconnection_loop()                       # sort par succès, sans CancelledError
+    assert delays == [15, 15]
+
+
+async def test_start_reconnection_loop_creates_task_once(monkeypatch):
+    started = asyncio.Event()
+
+    async def fake_loop():
+        started.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(app_module, "hub_reconnection_loop", fake_loop)
+    ns = SimpleNamespace(state=SimpleNamespace(hub_reconnect_task=None))
+    try:
+        assert app_module.start_reconnection_loop(ns) is True
+        await asyncio.wait_for(started.wait(), timeout=1)
+        assert app_module.start_reconnection_loop(ns) is False
+        assert ns.state.hub_reconnect_task is not None
+    finally:
+        ns.state.hub_reconnect_task.cancel()
+
+
+async def test_lifespan_unregisters_dead_end_hook_on_shutdown():
+    """Le hook de relance vit à la durée de l'app : un lifespan terminé ne
+    doit pas laisser de hook inscrit, sinon chaque armement du coupe-circuit
+    relancerait une boucle de reconnexion sur une app arrêtée."""
+    from hub_socle import create_app
+    app = create_app()
+    hooks = hub_client_module._dead_end_hooks
+    before = len(hooks)
+    async with app.router.lifespan_context(app):
+        assert len(hooks) == before + 1, "le lifespan inscrit le hook de relance"
+    assert len(hooks) == before, "l'arrêt de l'app retire son hook"
+
+
+async def test_loop_registers_after_adoption_filled_empty_memory(monkeypatch):
+    """Mémoire vide au départ, fichier partagé pourvu entre-temps : le tick
+    adopte et l'app devient « enregistrée » — la boucle doit quand même
+    passer par register(), qui pousse l'état déclaré (depends.yaml,
+    is_shared) et réinscrit sur changement de version. Sans lui, rien de
+    tout cela ne part avant un redémarrage."""
+    delays: list = []
+    monkeypatch.setattr(app_module.asyncio, "sleep", _fake_sleep_recorder(delays, stop_after=3))
+    fake_hub = _patch_hub(monkeypatch)                  # is_registered False au départ
+    order: list = []
+
+    def _adopt():
+        if fake_hub.is_registered:
+            return False
+        order.append("adopt")
+        fake_hub.is_registered = True                   # le fichier partagé a pourvu la mémoire vide
+        return True
+
+    fake_hub.adopt_shared_credentials_if_changed = MagicMock(side_effect=_adopt)
+    fake_hub.register = AsyncMock(side_effect=lambda: order.append("register") or True)
+    fake_hub.get_m2m_token = AsyncMock(side_effect=lambda: order.append("token") or "tok")
+
+    await hub_reconnection_loop()
+
+    assert fake_hub.register.await_count == 1, "l'adoption ne doit pas court-circuiter register()"
+    assert order[:3] == ["adopt", "register", "token"], "register() passe avant la suite du tour"
+    assert order.count("token") == 2, "la boucle poursuit normalement (sonde M2M à chaque tour)"
+    assert delays == [15, 15, 15], "app enregistrée : compteur d'échecs au palier minimal"
 
 
 # ============================================================

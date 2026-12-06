@@ -17,7 +17,12 @@
 //!   register enchaîne sur la **boucle de re-sonde M2M**
 //!   ([`crate::m2m::M2M::wait_until_ready`], parité `hub_reconnection_loop`)
 //!   jusqu'au premier mint 200, puis rejoue l'état déclaré si un mint avait
-//!   été refusé au passage (parité `sync_declared_state`) ; (cert_sync hors
+//!   été refusé au passage (parité `sync_declared_state`) ; au premier jeton
+//!   200 elle lance la **veille locale du fichier partagé**
+//!   ([`crate::m2m::M2M::watch_shared_credentials`], tâche distincte) : le
+//!   fichier est relu toutes les 15 s, une réparation poussée par le Hub est
+//!   adoptée quel que soit le palier du coupe-circuit, et le mint est retenté
+//!   à l'échéance de chaque palier tant que le canal est refusé ; (cert_sync hors
 //!   périmètre v1, reconnexion JWKS déléguée à HubAuth).
 //! - [`stop_lifespan`] : arrêt des boucles, stop worker, purge outbox
 //!   best-effort, fermeture du pool (parité shutdown create_app).
@@ -153,7 +158,9 @@ pub async fn run_lifespan(
     //    succès puis pousse l'état déclaré (deps + is_shared, ledger G2),
     //    aligne l'horloge, re-sonde le M2M jusqu'au premier mint 200 (parité
     //    `hub_reconnection_loop`) et rejoue l'état déclaré si un mint avait
-    //    été refusé ; le shutdown watch l'abort immédiatement.
+    //    été refusé ; au premier jeton 200 elle lance la veille locale du
+    //    fichier partagé et la rejoint jusqu'au shutdown ; le shutdown watch
+    //    l'abort immédiatement.
     let register_handle = tokio::spawn(register_task(state.clone(), shutdown.clone()));
 
     // 2. Alignement initial de l'horloge — SEULEMENT si déjà enregistré
@@ -218,6 +225,17 @@ pub async fn run_lifespan(
 /// `pending` approuvée entretemps, SA réactivé, Hub revenu). Elle vit dans
 /// cette tâche, sans `JoinHandle` supplémentaire ; arrêtée par le shutdown.
 ///
+/// Au premier jeton 200, une fois l'état déclaré rejoué, la tâche lance la
+/// **veille locale du fichier partagé**
+/// ([`crate::m2m::M2M::watch_shared_credentials`] — parité du tick de
+/// `hub_reconnection_loop`) : tâche `tokio::spawn` distincte, donc lancée
+/// sans retarder le register ni le rejoué, et que le démarrage n'attend pas
+/// (cette tâche de fond n'est rejointe qu'à l'arrêt, par
+/// [`stop_lifespan`]). Sa `JoinHandle` est attendue ici : l'arrêt reste
+/// propre, la veille s'arrête avec les autres boucles. Canal M2M refusé plus
+/// tard (secret tourné, impasse) : la veille retente le mint à l'échéance de
+/// chaque palier du coupe-circuit, sans appel applicatif.
+///
 /// Si un mint a été refusé avant ce 200 (`recovered`), la poussée faite au
 /// register était partie sans token : l'état déclaré (deps + is_shared) est
 /// **rejoué**, suivi de la découverte si IS_SHARED — parité de
@@ -251,30 +269,50 @@ async fn register_task(state: Arc<AppState>, mut shutdown: tokio::sync::watch::R
         // mint jusqu'au premier 200 — dans cette tâche, aucune JoinHandle
         // supplémentaire ; arrêtée par le shutdown.
         let mut shutdown_after = shutdown.clone();
-        match state.m2m.wait_until_ready(shutdown).await {
-            Ok((_, true)) => {
-                // Rétablissement après ≥ 1 mint refusé : la poussée faite au
-                // register est partie sans token — depends.yaml + is_shared
-                // n'ont jamais été déclarés au Hub. On rejoue l'état déclaré
-                // (parité sync_declared_state, transition refus → succès).
-                // App en cours d'arrêt : aucune poussée réseau supplémentaire.
-                if *shutdown_after.borrow_and_update() {
-                    return;
-                }
-                sync_state_to_hub(&state).await;
-                if state.cfg.is_shared {
-                    let count = state.m2m.discover().await.len() as u32;
-                    info!("🔍 {count} service(s) découvert(s) après rétablissement M2M");
-                    state
-                        .discovered_services_count
-                        .store(count, Ordering::Relaxed);
-                }
-                info!("🔁 État déclaré repoussé après rétablissement M2M");
+        let recovered = match state.m2m.wait_until_ready(shutdown).await {
+            Ok((_, recovered)) => recovered,
+            Err(err) => {
+                debug!("Boucle de re-sonde M2M interrompue : {err}");
+                return;
             }
-            // Premier mint 200 d'emblée : l'état a été poussé au register.
-            Ok((_, false)) => {}
-            Err(err) => debug!("Boucle de re-sonde M2M interrompue : {err}"),
+        };
+        if recovered {
+            // Rétablissement après ≥ 1 mint refusé : la poussée faite au
+            // register est partie sans token — depends.yaml + is_shared
+            // n'ont jamais été déclarés au Hub. On rejoue l'état déclaré
+            // (parité sync_declared_state, transition refus → succès).
+            // App en cours d'arrêt : aucune poussée réseau supplémentaire.
+            if *shutdown_after.borrow_and_update() {
+                return;
+            }
+            sync_state_to_hub(&state).await;
+            if state.cfg.is_shared {
+                let count = state.m2m.discover().await.len() as u32;
+                info!("🔍 {count} service(s) découvert(s) après rétablissement M2M");
+                state
+                    .discovered_services_count
+                    .store(count, Ordering::Relaxed);
+            }
+            info!("🔁 État déclaré repoussé après rétablissement M2M");
         }
+        // Premier mint 200 d'emblée : l'état a été poussé au register, rien à
+        // rejouer. Dans les deux cas le canal M2M est établi.
+
+        // Veille locale du fichier partagé (parité du tick de
+        // `hub_reconnection_loop` une fois le canal M2M établi) : tâche
+        // distincte, lancée APRÈS le premier jeton 200 et le rejoué — elle ne
+        // retarde ni l'un ni l'autre, et le démarrage ne l'attend pas (cette
+        // tâche de fond n'est rejointe qu'à l'arrêt). Sa JoinHandle est
+        // attendue ici : `stop_lifespan` arrête ainsi la veille avec les
+        // autres boucles.
+        if *shutdown_after.borrow_and_update() {
+            return;
+        }
+        let m2m = state.m2m.clone();
+        let watch = tokio::spawn(async move {
+            m2m.watch_shared_credentials(shutdown_after).await;
+        });
+        let _ = watch.await;
     } else {
         warn!("⚠️ Enregistrement Hub impossible. Mode dégradé.");
     }
