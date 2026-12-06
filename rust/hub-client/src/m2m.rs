@@ -659,6 +659,15 @@ impl M2M {
     /// `Err(CooldownUntil)` dès qu'il est armé. En cooldown, le fichier
     /// partagé est relu à chaque appel : un secret poussé par le Hub y est
     /// adopté sans attendre la fin du cooldown.
+    ///
+    /// Issue d'un jeton refusé en 401 dont le resync a échoué ou été ignoré
+    /// (throttle de 30 s) : si un cooldown est armé à l'issue de l'appel,
+    /// l'appel rend [`M2mError::CooldownUntil`] avec l'échéance armée — resync
+    /// tenté et refusé ou seulement ignoré, le coupe-circuit coupe les
+    /// prochains appels réseau, il est la cause première de leur échec.
+    /// [`M2mError::ResyncFailed`] ne provient de cette branche que quand aucun
+    /// cooldown n'est actif à l'issue de l'appel.
+    ///
     /// Parité `get_m2m_token`.
     pub async fn get_token(&self) -> Result<String> {
         self.get_token_attempt(0).await
@@ -770,18 +779,13 @@ impl M2M {
                 // Coupe-circuit de l'impasse : identifiants en mémoire mais
                 // refusées (jeton 401, ré-inscription 401) → cooldown espacé
                 // 15 s → 1 800 s au lieu d'un cycle réseau à chaque appel.
+                // Resync tenté et refusé ou ignoré (throttle 30 s) : le
+                // cooldown est armé dans les deux cas — c'est lui la cause
+                // première de l'échec des prochains appels.
                 let until = self.arm_dead_end();
                 self.log_dead_end(&format!("❌ Resync échoué (reprise après {until})"));
                 self.m2m_unavailable.store(true, Ordering::Relaxed);
-                return Err(match outcome {
-                    // Resync tenté et refusé : le cooldown posé est la cause
-                    // première de l'échec des prochains appels.
-                    ResyncOutcome::Failed => M2mError::CooldownUntil { until },
-                    // Resync ignoré (cooldown 30 s) : l'échec reste celui du resync.
-                    _ => M2mError::ResyncFailed(
-                        "resync ignoré (cooldown 30 s ou coupe-circuit M2M)".to_string(),
-                    ),
-                });
+                return Err(M2mError::CooldownUntil { until });
             }
             self.arm_dead_end();
             self.log_dead_end(&format!(

@@ -526,11 +526,12 @@ async fn test_401_triggers_resync_then_retry() {
     // 1er mint OK.
     assert_eq!(s.m2m.get_token().await.expect("token initial"), "tok-a");
 
-    // 2e demande → 401 → resync → retry → 401 → cooldown resync → Err.
+    // 2e demande → 401 → resync → retry → 401 → resync ignoré (cooldown
+    // 30 s) : le coupe-circuit est armé, l'appel rend son échéance.
     let err = s.m2m.get_token().await.expect_err("chaîne 401 bornée");
     assert!(
-        matches!(err, M2mError::ResyncFailed(_)),
-        "erreur attendue ResyncFailed, obtenu {err:?}"
+        matches!(err, M2mError::CooldownUntil { .. }),
+        "erreur attendue CooldownUntil, obtenu {err:?}"
     );
 
     let token_hits = received_at(&server, "/api/auth/token").await.len();
@@ -554,6 +555,70 @@ async fn test_401_triggers_resync_then_retry() {
 
     // Backoff du retry = 1 s (2^0) sur l'horloge virtuelle.
     assert_eq!(s.clock.recorded_sleeps(), vec![Duration::from_secs(1)]);
+}
+
+#[tokio::test]
+async fn test_throttled_resync_arms_cooldown_and_returns_cooldown_until() {
+    // Resync « throttlé » : le jeton est refusé 401 alors que le throttle de
+    // resync de 30 s est encore actif (une récupération vient de réussir, le
+    // jeton reste refusé). Le coupe-circuit s'arme tout de même : un cooldown
+    // est actif à l'issue de l'appel, c'est donc `CooldownUntil` — la cause
+    // première de l'échec des prochains appels — et non `ResyncFailed`,
+    // réservé à l'absence de cooldown.
+    let server = MockServer::start().await;
+    let s = setup(&server).await;
+    // Jetons : refus, refus du mint SA de la récupération, refus du retry.
+    mount_seq(
+        &server,
+        "POST",
+        "/api/auth/token",
+        SeqResponder::new(vec![], ResponseTemplate::new(401)),
+    )
+    .await;
+    // Une ré-inscription acceptée (récupération) : c'est elle qui pose
+    // l'horodatage du throttle de 30 s.
+    mount_seq(
+        &server,
+        "POST",
+        "/api/apps/register",
+        SeqResponder::new(
+            vec![ResponseTemplate::new(200).set_body_json(json!({
+                "is_new": false,
+                "credentials": {"client_id": "cid-healed", "client_secret": "sec-healed"},
+            }))],
+            ResponseTemplate::new(401),
+        ),
+    )
+    .await;
+
+    let err = s
+        .m2m
+        .get_token()
+        .await
+        .expect_err("401 puis resync ignoré (throttle 30 s)");
+    assert!(
+        matches!(err, M2mError::CooldownUntil { .. }),
+        "attendu CooldownUntil, obtenu {err:?}"
+    );
+    assert_eq!(
+        remaining_secs(&s, err),
+        15,
+        "coupe-circuit armé au palier 1, et c'est lui que rend l'appel"
+    );
+    assert_eq!(
+        received_at(&server, "/api/apps/register").await.len(),
+        1,
+        "resync ignoré : pas de seconde ré-inscription"
+    );
+    assert_eq!(
+        s.clock.recorded_sleeps(),
+        vec![Duration::from_secs(1)],
+        "un seul backoff de retry"
+    );
+    assert!(
+        s.m2m.is_m2m_unavailable(),
+        "le jeton est refusé : la santé doit le refléter"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1124,12 +1189,15 @@ async fn test_401_dead_end_cooldown_blocks_every_resync_path() {
 
     // 16 s plus tard : le coupe-circuit (15 s) est levé, mais le resync en
     // échec a posé son horodatage — le cooldown de 30 s s'applique enfin.
-    // Un mint, aucune ré-inscription ; le compte 401 monte au palier 2.
+    // Un mint, aucune ré-inscription ; le compte 401 monte au palier 2, et le
+    // cooldown armé (30 s) est rendu comme tel, même sur un resync ignoré.
     s.clock.advance(Duration::from_secs(16));
-    assert!(matches!(
-        s.m2m.get_token().await.expect_err("resync ignoré (30 s)"),
-        M2mError::ResyncFailed(_)
-    ));
+    let err = s.m2m.get_token().await.expect_err("resync ignoré (30 s)");
+    assert!(
+        matches!(err, M2mError::CooldownUntil { .. }),
+        "resync ignoré mais coupe-circuit armé : {err:?}"
+    );
+    assert_eq!(remaining_secs(&s, err), 30, "palier 2");
     assert_eq!(received_at(&server, "/api/auth/token").await.len(), 3);
     assert_eq!(
         received_at(&server, "/api/apps/register").await.len(),
