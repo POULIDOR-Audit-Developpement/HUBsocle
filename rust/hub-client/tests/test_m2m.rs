@@ -1199,6 +1199,132 @@ async fn test_401_dead_end_cooldown_blocks_every_resync_path() {
     ));
 }
 
+#[tokio::test]
+async fn test_caller_failure_logs_error_once_per_episode() {
+    // Parité `_log_dead_end` côté appelants : les messages « Resync échoué,
+    // abandon… » de `call_hub_endpoint` (JSON et multipart) et de
+    // `call_discovered_service` partagent le drapeau de déduplication — un
+    // seul ERROR par épisode, quel que soit l'appelant, puis DEBUG ; réarmé
+    // au mint 200 suivant.
+    let server = MockServer::start().await;
+    let s = setup(&server).await;
+    mount_seq(
+        &server,
+        "POST",
+        "/api/auth/token",
+        SeqResponder::new(vec![], token_ok(&s.clock, "tok-ok", 30)),
+    )
+    .await;
+    mount_seq(
+        &server,
+        "POST",
+        "/api/apps/register",
+        SeqResponder::new(vec![], ResponseTemplate::new(401)),
+    )
+    .await;
+    mount_seq(
+        &server,
+        "GET",
+        "/api/apps/discover",
+        SeqResponder::new(
+            vec![],
+            ResponseTemplate::new(200).set_body_json(json!({
+                "shared_services": [{"slug": "svc-a", "api_url": server.uri()}],
+            })),
+        ),
+    )
+    .await;
+    // Tout appel applicatif est refusé en 401 : chaque appelant tente un resync.
+    mount_seq(
+        &server,
+        "GET",
+        "/api/thing",
+        SeqResponder::new(vec![], ResponseTemplate::new(401)),
+    )
+    .await;
+    mount_seq(
+        &server,
+        "POST",
+        "/api/blob",
+        SeqResponder::new(vec![], ResponseTemplate::new(401)),
+    )
+    .await;
+    mount_seq(
+        &server,
+        "GET",
+        "/api/ping",
+        SeqResponder::new(vec![], ResponseTemplate::new(401)),
+    )
+    .await;
+    let upload = MultipartUpload {
+        file_field: "file".to_string(),
+        file_name: "backup_x.zip".to_string(),
+        file_content_type: "application/zip".to_string(),
+        file_bytes: Vec::new(),
+        fields: Vec::new(),
+    };
+    let timeout = Duration::from_secs(30);
+    let errors = |logs: &LogCapture| logs.lines(tracing::Level::ERROR, "Resync échoué, abandon");
+
+    // L'app détient un jeton en cache quand l'épisode commence.
+    assert_eq!(s.m2m.get_token().await.expect("jeton en cache"), "tok-ok");
+    let logs = LogCapture::start();
+    // Deux appels en échec par appelant, dans le même épisode.
+    for _ in 0..2 {
+        assert!(s
+            .m2m
+            .call_hub_endpoint("/api/thing", "GET", timeout, Some("user-tok"), None)
+            .await
+            .is_none());
+        assert!(s
+            .m2m
+            .call_hub_endpoint_multipart("/api/blob", "POST", timeout, Some("user-tok"), &upload)
+            .await
+            .is_none());
+        assert!(s
+            .m2m
+            .call_discovered_service(
+                "svc-a",
+                "/api/ping",
+                "GET",
+                timeout,
+                ResponseFormat::Json,
+                None,
+            )
+            .await
+            .is_err());
+    }
+    assert_eq!(
+        errors(&logs).len(),
+        1,
+        "un seul ERROR par épisode, appelants confondus : {:?}",
+        errors(&logs)
+    );
+    assert_eq!(
+        logs.lines(tracing::Level::DEBUG, "Resync échoué, abandon")
+            .len(),
+        5,
+        "les échecs suivants passent en DEBUG"
+    );
+    assert_eq!(
+        received_at(&server, "/api/apps/register").await.len(),
+        1,
+        "un seul resync tenté (les suivants sont ignorés, cooldown 30 s)"
+    );
+
+    // Mint 200 : le journal d'impasse est réarmé — le prochain échec d'un
+    // appelant se journalise de nouveau en ERROR.
+    s.clock.advance(Duration::from_secs(30 * 60)); // cache du jeton expiré
+    assert_eq!(s.m2m.get_token().await.expect("jeton 200"), "tok-ok");
+    assert!(!s.m2m.dead_end_logged());
+    assert!(s
+        .m2m
+        .call_hub_endpoint("/api/thing", "GET", timeout, Some("user-tok"), None)
+        .await
+        .is_none());
+    assert_eq!(errors(&logs).len(), 2, "réarmé après un mint 200");
+}
+
 // Chemin « sans identifiants » (app jamais enregistrée) : ré-inscription
 // refusée en 401 — parité `_register_401_logged` (socle 2.41.0).
 
