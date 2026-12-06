@@ -13,6 +13,19 @@ jobs:
           python-version: "3.11"
       - run: pip install -e backend[dev]
       - run: cd backend && python -m pytest -q
+  rust:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+      - run: cd rust && cargo fmt --all --check
+      - run: cd rust && cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cd rust && cargo test --workspace --locked
   images:
     runs-on: ubuntu-latest
     steps:
