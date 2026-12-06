@@ -102,6 +102,17 @@ async def test_dead_end_cooldown_follows_steps(dead_end_client):
     assert [p for p, _ in calls].count("/api/apps/register") == 9
 
 
+async def test_dead_end_cooldown_is_jittered(dead_end_client, monkeypatch):
+    """La gigue s'applique bien au palier armé : avec `_apply_jitter` doublant
+    le délai (au lieu de le neutraliser, comme le fait la fixture), le palier 1
+    (15 s) pose un cooldown de 30 s."""
+    monkeypatch.setattr(hub_client_module, "_apply_jitter", lambda seconds: seconds * 2)
+    calls: list = []
+    with _with_transport(_mk_transport(calls, {"token": 401})):
+        assert await hub_client.get_m2m_token() is None
+    assert _cooldown_s(hub_client) == pytest.approx(30, abs=1)
+
+
 async def test_dead_end_cooldown_blocks_every_resync_path(dead_end_client):
     calls: list = []
     with _with_transport(_mk_transport(calls, {"token": 401})):
