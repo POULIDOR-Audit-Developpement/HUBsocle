@@ -193,6 +193,20 @@ async def test_adopted_secret_still_invalid_restarts_at_step_one(dead_end_client
     assert _cooldown_s(hub_client) == pytest.approx(15, abs=1)
 
 
+async def test_adoption_resets_403_strikes(dead_end_client, tmp_path):
+    """Même remise à zéro pour les strikes 403 : après un 403 « SA
+    désactivé » (palier 1 = 60 s), l'adoption d'un fichier corrigé fait
+    repartir un nouveau 403 au palier 1 — pas au palier 2 (120 s)."""
+    calls: list = []
+    with _with_transport(_mk_transport(calls, {"token": 403})):
+        assert await hub_client.get_m2m_token() is None
+        assert _cooldown_s(hub_client) == pytest.approx(60, abs=1)
+        (tmp_path / ".hub_credentials").write_text("sa_incident\nsecret-neuf\ntest\n")
+        assert hub_client.adopt_shared_credentials_if_changed() is True
+        assert await hub_client.get_m2m_token() is None
+    assert _cooldown_s(hub_client) == pytest.approx(60, abs=1)
+
+
 # ---------------------------------------------------------------
 # Journal : un seul ERROR par épisode d'impasse, puis DEBUG
 # ---------------------------------------------------------------
