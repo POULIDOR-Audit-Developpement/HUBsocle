@@ -273,6 +273,19 @@ async def test_start_reconnection_loop_creates_task_once(monkeypatch):
         ns.state.hub_reconnect_task.cancel()
 
 
+async def test_lifespan_unregisters_dead_end_hook_on_shutdown():
+    """Le hook de relance vit à la durée de l'app : un lifespan terminé ne
+    doit pas laisser de hook inscrit, sinon chaque armement du coupe-circuit
+    relancerait une boucle de reconnexion sur une app arrêtée."""
+    from hub_socle import create_app
+    app = create_app()
+    hooks = hub_client_module._dead_end_hooks
+    before = len(hooks)
+    async with app.router.lifespan_context(app):
+        assert len(hooks) == before + 1, "le lifespan inscrit le hook de relance"
+    assert len(hooks) == before, "l'arrêt de l'app retire son hook"
+
+
 # ============================================================
 # S1b — log 401 unique dans _do_register (hub_socle.hub_client)
 # ============================================================

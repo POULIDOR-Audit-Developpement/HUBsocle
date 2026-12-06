@@ -13,7 +13,7 @@ from pydantic.fields import FieldInfo
 from hub_socle.config import Settings, get_settings, APP_VERSION
 from hub_socle.database import Base, apply_migrations, close_db, init_db
 from hub_socle.auth import hub_auth
-from hub_socle.hub_client import hub_client, register_dead_end_hook
+from hub_socle.hub_client import hub_client, register_dead_end_hook, unregister_dead_end_hook
 from hub_socle.outbox import outbox_service
 from hub_socle.cert_sync import cert_sync_loop
 from hub_socle.routes import core as core_routes
@@ -278,6 +278,8 @@ def create_app(
                 yield
         else:
             yield
+        # L'app s'arrête : son hook de relance ne doit pas lui survivre.
+        unregister_dead_end_hook(_restart_on_dead_end)
         logger.info("🛑 Arrêt de l'application...")
         for attr in ("hub_reconnect_task", "cert_sync_task", "hub_time_sync_task"):
             t = getattr(app.state, attr, None)

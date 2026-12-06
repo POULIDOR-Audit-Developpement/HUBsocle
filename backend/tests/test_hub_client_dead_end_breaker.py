@@ -288,3 +288,21 @@ async def test_dead_end_hook_error_does_not_break_client_nor_next_hook(dead_end_
     assert started == ["started"]
     assert hub_client._m2m_401_strikes == 1
     assert _cooldown_s(hub_client) == pytest.approx(15, abs=1)
+
+
+async def test_unregistered_dead_end_hook_is_not_called(dead_end_client):
+    started: list = []
+
+    async def hook():
+        started.append("started")
+
+    hub_client_module._dead_end_hooks.clear()
+    hub_client_module.register_dead_end_hook(hook)
+    hub_client_module.unregister_dead_end_hook(hook)
+    try:
+        with _with_transport(_mk_transport([], {"token": 401})):
+            assert await hub_client.get_m2m_token() is None
+    finally:
+        hub_client_module._dead_end_hooks.clear()
+    assert started == []
+    hub_client_module.unregister_dead_end_hook(hook)   # double retrait : no-op

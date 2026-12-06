@@ -181,6 +181,18 @@ def register_dead_end_hook(hook: Callable[[], Awaitable[None]]) -> None:
     _dead_end_hooks.append(hook)
 
 
+def unregister_dead_end_hook(hook: Callable[[], Awaitable[None]]) -> None:
+    """Retire `hook` (no-op s'il n'est pas ou plus inscrit).
+
+    À l'arrêt de l'app : un hook resté inscrit capturerait une app arrêtée
+    et relancerait une boucle de reconnexion à chaque armement.
+    """
+    try:
+        _dead_end_hooks.remove(hook)
+    except ValueError:
+        pass
+
+
 # Durée de cache pour les services découverts (en secondes)
 DISCOVERED_SERVICES_CACHE_TTL = 60
 
