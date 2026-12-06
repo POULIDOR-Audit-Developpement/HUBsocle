@@ -38,7 +38,7 @@ pub(crate) async fn create_backup(state: &AppState, created_by: &str) -> Result<
         .map_err(|err| format!("Base de données indisponible: {err}"))?;
 
     // 1. Découvrir toutes les tables de la base.
-    let tables = get_all_tables(&mut *conn)
+    let tables = get_all_tables(&mut conn)
         .await
         .map_err(|err| err.to_string())?;
     info!("📊 Tables découvertes: {tables:?}");
@@ -79,7 +79,7 @@ pub(crate) async fn create_backup(state: &AppState, created_by: &str) -> Result<
     let tmp_zip_path = storage.join(format!("backup_{backup_id}_tmp.zip"));
 
     let result = build_backup(
-        &mut *conn,
+        &mut conn,
         state,
         &metadata,
         &tables,

@@ -27,13 +27,13 @@ pub(crate) async fn estimate_backup(state: &AppState) -> Result<Value, String> {
         .map_err(|err| format!("Base de données indisponible: {err}"))?;
 
     // Découvrir toutes les tables + compter les enregistrements par table.
-    let tables = get_all_tables(&mut *conn)
+    let tables = get_all_tables(&mut conn)
         .await
         .map_err(|err| err.to_string())?;
     let mut tables_stats: Map<String, Value> = Map::new();
     let mut total_rows: u64 = 0;
     for table in &tables {
-        let count = table_row_count(&mut *conn, table)
+        let count = table_row_count(&mut conn, table)
             .await
             .map_err(|err| err.to_string())?
             .max(0) as u64;
