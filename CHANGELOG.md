@@ -1,3 +1,43 @@
+## [2.48.0] - 6 décembre 2026
+
+### ⚡ M2M : l'épisode d'impasse se conclut pareil sur toutes les voies — un seul ERROR informatif, un seul armement
+- **Root cause** : le coupe-circuit de la 2.47.0 ne concluait l'impasse que sur la voie du
+  mint. Un épisode commencé par un appel applicatif (jeton M2M en cache, Hub qui refuse
+  l'appel en `401`) journalisait « Resync échoué, abandon de l'appel » sans armer ni relancer
+  la boucle, et posait le drapeau de déduplication : l'opérateur voyait un `ERROR` muet puis
+  silence. Le message d'épisode n'annonçait ni cause ni délai, sa cause était codée en dur
+  (fausse dans trois cas), et deux appels simultanés comptaient deux strikes.
+- `hub_client` : conclusion unique d'un resync en échec, appelée depuis le mint, les sites
+  d'appel et le module de transfert — garde de course (secret remplacé en vol : rien n'est
+  armé ni journalisé), pas de ré-armement sous cooldown actif, message unique informatif,
+  hooks de relance (y compris sur la voie 404).
+- **Message d'épisode** : `❌ Resync échoué — jeton M2M refusé (401), <cause> ; nouvelle
+  tentative dans <délai armé>s`, avec quatre causes réelles : ré-inscription refusée par le
+  Hub (identifiants M2M orphelins), ignorée (dernière tentative il y a moins de 30 s),
+  impossible (Hub injoignable ou erreur réseau), en échec (statut inattendu). Le délai
+  annoncé est le délai armé, gigue comprise.
+- **Resync ignoré après un 401 d'appel** : rien n'est conclu — un 401 d'appel ne dit rien
+  des identifiants M2M (jeton utilisateur périmé) ; seul un resync tenté et en échec est une
+  preuve d'impasse. Le mint reste la seule autorité.
+- Capture du secret **avant** le mint (parité Rust) : plus d'épisode fantôme quand une
+  adoption arrive pendant un mint en vol.
+- `app.py` : le hook de relance est retiré dans un `finally` du lifespan (un démarrage qui
+  lève laissait le hook inscrit).
+- **Parité stricte crate `hub-client` 0.4.0** (voir `rust/CHANGELOG.md`) : même conclusion,
+  même message, mêmes règles.
+- `docs/REFERENCE-APP-FINE.md` : le contrat Hub mentionne le coupe-circuit et l'adoption
+  locale ; les numéros de version de la caisse sont retirés au profit de la matrice de
+  compatibilité.
+- Dérivés de version resynchronisés (`hub_socle/__version.py`, `frontend/package.json`).
+- Filets : tests backend **502 passed** (+20), crate hub-client **189 passed** (+16),
+  squelette 9 passed. Revue de branche par un relecteur indépendant (0 critique,
+  2 importants corrigés avant fusion).
+- Suivis non bloquants : branche « max tentatives atteint » (Python : `ERROR` brut ;
+  Rust : cause dédiée) ; `M2mError::MaxResyncAttempts` conservée mais plus jamais
+  construite ; pas de test déterministe du service découvert sous cooldown ; verrou latent
+  antérieur dans `_recover_credentials` sur la séquence 404 puis 409 ; `cargo clippy` non
+  exécuté (absent de la toolchain).
+
 ## [2.47.0] - 6 décembre 2026
 
 ### ⚡ M2M : coupe-circuit de l'impasse des identifiants orphelins — fin du martèlement toutes les 15 s

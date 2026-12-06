@@ -11,6 +11,31 @@ Matrice de compatibilité (socle Python ↔ hub-client Rust) :
 | socle 2.36.x – 2.43.x | hub-client 0.1.0 |
 | socle 2.44.x | hub-client 0.2.0 |
 | socle 2.47.x | hub-client 0.3.0 |
+| socle 2.48.x | hub-client 0.4.0 |
+
+## [0.4.0] - 6 décembre 2026
+
+### Changed
+- **Rupture d'API** : `Registry::recover_credentials` devient `pub(crate)` et
+  `Registry::auto_resync` est supprimée. Plus aucune voie de resync publique ne passe
+  outre le coupe-circuit : la seule entrée est `M2M::get_token` (et les fonctions d'appel),
+  gardée par `M2M::auto_resync_attempt`. Un verrou de source empêche toute réouverture.
+- **Règle de variante** : `M2mError::CooldownUntil { .. }` dès qu'un cooldown est armé à
+  l'issue d'un appel — jeton, garde d'entrée, appels, service découvert, branche « maximum
+  de tentatives ». `ResyncFailed` ne reste que pour un resync ignoré après un 401 d'appel
+  ou une course perdue contre une adoption. Cette règle remplace la phrase de [0.3.0] qui
+  donnait `ResyncFailed` à tout resync ignoré. `M2mError::MaxResyncAttempts` n'est plus
+  construite (conservée pour ne pas ajouter de rupture).
+
+### Fixed
+- `hub-client::m2m` : conclusion unique d'un resync en échec (`conclude_dead_end`), pour
+  un appel applicatif comme pour un jeton. Un épisode commencé par un appel (jeton en
+  cache, Hub qui refuse l'appel) journalisait un abandon muet sans armer.
+- Journal : l'unique `ERROR` d'un épisode annonce la cause réelle (refusée, ignorée,
+  impossible, en échec) et le délai armé ; texte identique au socle Python.
+- Course adoption / récupération en vol : un échec sur des identifiants remplacés n'arme
+  rien ; un cooldown déjà actif n'est pas ré-armé (plus de double strike sous concurrence).
+- Un resync ignoré après un 401 d'appel ne conclut pas l'impasse (parité socle).
 
 ## [0.3.0] - 6 décembre 2026
 

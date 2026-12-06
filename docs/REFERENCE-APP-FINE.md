@@ -340,7 +340,8 @@ en fin de génération).
 - **Frontend** : React strictement identique (`@poulidor/hub-socle` + HUBCSS,
   AuthContext, SSE via proxy `/hub/`) — le backend Rust est un resource
   server JWKS, aucun flux d'auth réécrit.
-- **Contrat Hub** (crate `hub-client` 0.3.0, parité stricte `hub_socle`) :
+- **Contrat Hub** (crate `hub-client`, parité stricte `hub_socle` ; versions
+  appariées dans la matrice de compatibilité) :
   register (lock fichier flock, credentials 0600, self-heal 401/404, 403
   « SA désactivé » → credentials conservées + cooldown (plafond 300 s) +
   re-sonde M2M (cadence 15 s) jusqu'au premier 200, puis re-poussée de
@@ -400,7 +401,7 @@ make test-contract
 
 Sans env, la cible skippe gracieusement (exit 0 + procédure d'acquisition
 des jetons affichée). Alignement socle ↔ hub-client : matrice de
-compatibilité `HUBsocle/rust/CHANGELOG.md` (`socle 2.44.x ↔ hub-client
-0.2.0`) — **relancer la suite de contrat à chaque release socle**. La mise à
+compatibilité `HUBsocle/rust/CHANGELOG.md`, tenue à jour à chaque release —
+**relancer la suite de contrat à chaque release socle**. La mise à
 jour d'une app Rust ne passe pas par `migrate-app-to-socle` (exclusion
 non-Python conservée) mais par `scripts/sync_hub_client.py` + matrice.
