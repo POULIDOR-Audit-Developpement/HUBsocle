@@ -340,11 +340,16 @@ en fin de génération).
 - **Frontend** : React strictement identique (`@poulidor/hub-socle` + HUBCSS,
   AuthContext, SSE via proxy `/hub/`) — le backend Rust est un resource
   server JWKS, aucun flux d'auth réécrit.
-- **Contrat Hub** (crate `hub-client`, parité stricte `hub_socle`) :
+- **Contrat Hub** (crate `hub-client` 0.3.0, parité stricte `hub_socle`) :
   register (lock fichier flock, credentials 0600, self-heal 401/404, 403
   « SA désactivé » → credentials conservées + cooldown (plafond 300 s) +
   re-sonde M2M (cadence 15 s) jusqu'au premier 200, puis re-poussée de
-  l'état déclaré (is_shared, dépendances, découverte),
+  l'état déclaré (is_shared, dépendances, découverte) ; impasse des
+  identifiants M2M orphelins (jeton 401 puis ré-inscription refusée) →
+  coupe-circuit : cooldown 15 s → 1 800 s (paliers croissants, gigue
+  ± 20 %), levé au premier jeton 200, un seul `ERROR` par épisode puis
+  `DEBUG` ; un fichier d'identifiants corrigé est adopté localement en
+  15 s, quel que soit le palier ;
   bootstrap token strict, push `depends.yaml` — no-op si absent), validation
   JWT RS256 + `exp` avec les messages 401/403 Python exacts, M2M (mint +
   cache, discovery, piggyback), outbox (worker livraison garantie),

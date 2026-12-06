@@ -22,6 +22,7 @@ import time
 import uuid
 from contextlib import contextmanager
 from contextvars import ContextVar
+from enum import Enum, auto
 from typing import Optional, List, Dict, Awaitable, Callable
 
 # fcntl n'est pas disponible sur Windows — fallback sans file locking
@@ -163,6 +164,41 @@ _M2M_JITTER_RATIO: float = 0.2
 def _apply_jitter(seconds: float) -> float:
     """`seconds` perturbé de ± _M2M_JITTER_RATIO (parité jitter_factor de la crate Rust)."""
     return seconds * (1 + random.uniform(-_M2M_JITTER_RATIO, _M2M_JITTER_RATIO))
+
+
+class _ResyncOutcome(Enum):
+    """Issue d'un resync automatique après un 401 (jeton ou appel).
+
+    Parité ResyncOutcome de la crate Rust hub-client (réussi / ignoré /
+    échec), plus fine sur la cause d'un resync TENTÉ : le message de
+    l'impasse dit pourquoi la récupération s'est arrêtée. Un « Resync
+    échoué » qui affirme toujours « ré-inscription refusée par le Hub »
+    mentait sur un Hub injoignable, un statut inattendu ou un simple
+    throttle — sans appel réseau.
+    """
+    RECOVERED = auto()
+    #: Aucun appel réseau : cooldown M2M actif, ou moins de 30 s depuis la
+    #: dernière tentative.
+    IGNORED = auto()
+    #: Tenté, refusé par le Hub (401).
+    REFUSED = auto()
+    #: Tenté, Hub injoignable ou erreur réseau.
+    IMPOSSIBLE = auto()
+    #: Tenté, autre statut (ou réponse incohérente).
+    FAILED = auto()
+
+    @property
+    def cause(self) -> str:
+        """La cause, pour le message d'impasse. Le secret n'y figure jamais."""
+        return _RESYNC_CAUSES[self]
+
+
+_RESYNC_CAUSES = {
+    _ResyncOutcome.REFUSED: "ré-inscription refusée par le Hub : identifiants M2M orphelins",
+    _ResyncOutcome.IGNORED: "ré-inscription ignorée (dernière tentative il y a moins de 30 s)",
+    _ResyncOutcome.IMPOSSIBLE: "ré-inscription impossible (Hub injoignable ou erreur réseau)",
+    _ResyncOutcome.FAILED: "ré-inscription en échec (statut inattendu du Hub)",
+}
 
 
 # Hooks d'armement du coupe-circuit de l'impasse M2M : appelés chaque fois que
@@ -313,6 +349,10 @@ class HubClient:
         # Un seul ERROR par épisode d'impasse M2M, puis DEBUG (voir
         # _log_dead_end). Réarmé au premier jeton 200 et à l'adoption.
         self._dead_end_logged: bool = False
+        # Cause d'arrêt de la récupération en cours (voie 404, refus, Hub
+        # injoignable…) : posée par le site d'échec de la chaîne, lue par
+        # _auto_resync_detailed à sa sortie — voir _recovery_stopped_on.
+        self._last_recovery_failure: Optional[_ResyncOutcome] = None
         # Canal M2M indisponible : posé quand un mint est refusé (403 SA
         # désactivé / 401 secret invalide), levé au mint 200. Lu par la
         # santé (hub_connected) — app.state.is_registered, figé au boot,
@@ -520,15 +560,143 @@ class HubClient:
         Un seul ERROR par épisode, puis DEBUG : plus de flood (un ERROR par
         cycle, toutes les 15 s avant le coupe-circuit). Réarmé au premier
         jeton 200 et à l'adoption du fichier partagé — un nouvel épisode
-        reapporte son ERROR, lisible dans les journaux. Appelé par les trois
-        sites qui concluent l'impasse (le 401 intermédiaire de
-        _recover_credentials reste en DEBUG).
+        reapporte son ERROR, lisible dans les journaux. Un seul appelant :
+        _conclude_failed_resync, la conclusion unique de l'épisode (le 401
+        intermédiaire de _recover_credentials et l'abandon d'un appel
+        restent en DEBUG).
         """
         if self._dead_end_logged:
             logger.debug(message)
             return
         self._dead_end_logged = True
         logger.error(message)
+
+    def _arm_dead_end(self) -> float:
+        """Arme le coupe-circuit de l'impasse M2M : un échec de plus, le
+        cooldown partagé (401/403) repoussé au palier de ce compte — palier
+        gigué de _M2M_401_BACKOFF_STEPS_S — et le canal M2M marqué
+        indisponible. Renvoie le délai effectif (secondes) avant la nouvelle
+        tentative, pour le journal de l'appelant. Parité arm_dead_end de la
+        crate Rust hub-client (qui rend l'échéance)."""
+        self._m2m_401_strikes += 1
+        cooldown_s = _apply_jitter(_M2M_401_BACKOFF_STEPS_S[
+            min(self._m2m_401_strikes - 1, len(_M2M_401_BACKOFF_STEPS_S) - 1)])
+        self._m2m_cooldown_until = datetime.now(timezone.utc) + timedelta(seconds=cooldown_s)
+        self._m2m_unavailable = True
+        return cooldown_s
+
+    def _secret_in_memory(self) -> Optional[str]:
+        """Secret M2M tenu en mémoire (None : mémoire vide)."""
+        creds = self._credentials
+        return creds.client_secret if creds is not None else None
+
+    def _replaced_during_resync(self, secret_before: Optional[str]) -> bool:
+        """True si un AUTRE secret est en mémoire depuis `secret_before`.
+
+        Course adoption / récupération en vol : pendant un mint ou un resync
+        en cours (await réseau), le tick de la boucle ou la relecture en
+        cooldown adopte un fichier corrigé. L'échec qui arrive ensuite porte
+        sur des identifiants qui ne sont plus ceux en mémoire : il ne
+        conclut pas l'impasse — ni armement, ni journal d'épisode. L'appel
+        suivant mint avec les nouveaux identifiants (même critère que
+        l'adoption : le secret).
+
+        Une mémoire VIDÉE n'est pas une adoption : la voie 404 (app disparue
+        du Hub) vide la mémoire puis tente de réinscrire ; si cette
+        ré-inscription échoue, l'impasse est conclue comme les autres —
+        c'est la boucle de reconnexion, relancée par les hooks, qui réinscrit.
+        """
+        creds = self._credentials
+        if creds is None or creds.client_secret == secret_before:
+            return False
+        logger.debug(
+            "🔁 Identifiants M2M remplacés pendant la récupération — "
+            "l'échec reçu ne concerne plus ceux en mémoire : pas d'armement, "
+            "le prochain appel mint avec les nouveaux identifiants")
+        return True
+
+    def _cooldown_active(self) -> bool:
+        """True tant que le cooldown M2M (401/403) n'est pas échue."""
+        until = self._m2m_cooldown_until
+        return until is not None and datetime.now(timezone.utc) < until
+
+    def _recovery_stopped_on(self, outcome: _ResyncOutcome) -> bool:
+        """Note la cause d'arrêt de la récupération en cours et rend False —
+        le booléen que restitue chaque site d'échec de la chaîne
+        (_do_register, _recover_credentials, _recover_credentials_legacy).
+        L'issue est lue par _auto_resync_detailed à la sortie du verrou,
+        avant tout await : elle est toujours celle de SA tentative."""
+        self._last_recovery_failure = outcome
+        return False
+
+    @staticmethod
+    def _outcome_of(status: int) -> _ResyncOutcome:
+        """Issue d'une réponse du Hub en échec : 401 = refus, autre = échec."""
+        return _ResyncOutcome.REFUSED if status == 401 else _ResyncOutcome.FAILED
+
+    async def _conclude_failed_resync(
+        self, secret_before: Optional[str], outcome: _ResyncOutcome, *,
+        mint_refused: bool,
+    ) -> None:
+        """Conclusion unique d'un resync en échec — qu'il conclue un 401 du
+        mint ou d'un appel applicatif. `mint_refused` : True quand le 401
+        refusé est celui du MINT, qui fait autorité sur les identifiants.
+
+        1. Course avec une adoption (_replaced_during_resync) : rien —
+           l'échec ne concerne plus les identifiants en mémoire.
+        2. Resync IGNORÉ après un 401 d'appel : rien non plus. Un 401 d'appel
+           ne prouve rien sur les identifiants M2M (jeton utilisateur en
+           piggyback, jeton refusé par un pair), et un resync ignoré (moins
+           de 30 s depuis la tentative précédente) n'en apprend rien : le
+           jeton en cache a été minté depuis, ou la récupération vient de
+           réussir. Armer couperait le canal M2M à tort. Le mint reste
+           l'autorité ; seul un resync TENTÉ et en échec conclut sur un appel.
+        3. Cooldown déjà actif : un autre appelant vient d'armer (deux
+           appelants simultanés), ou un 403 l'a posé. Ni strike, ni nouvel
+           ERROR, ni hook : l'ERROR de l'épisode annonce ainsi toujours le
+           délai réellement armé, et le cooldown d'un 403 (jusqu'à 300 s)
+           n'est plus raccourci par un palier 401.
+        4. Sinon : armement (_arm_dead_end), message informatif — la cause
+           et le délai armé, un seul ERROR par épisode — et hooks : la boucle
+           de reconnexion de l'app repart.
+        """
+        if self._replaced_during_resync(secret_before):
+            return
+        if not mint_refused and outcome is _ResyncOutcome.IGNORED:
+            logger.debug(
+                "⏸️ Resync ignoré après un 401 d'appel — rien à conclure, "
+                "le prochain mint décide")
+            return
+        if self._cooldown_active():
+            logger.debug(
+                f"⏸️ Coupe-circuit M2M déjà armé "
+                f"(jusqu'à {self._m2m_cooldown_until.isoformat()}) — "
+                f"pas de ré-armement, pas de nouvel ERROR")
+            return
+        cooldown_s = self._arm_dead_end()
+        self._log_dead_end(
+            f"❌ Resync échoué — jeton M2M refusé (401), {outcome.cause} ; "
+            f"nouvelle tentative dans {cooldown_s:.0f}s")
+        await self._fire_dead_end_hooks()
+
+    async def _resync_after_401(
+        self, secret_before: Optional[str], *, mint_refused: bool,
+    ) -> bool:
+        """Resync automatique après un 401 — jeton refusé au mint
+        (`mint_refused` True), ou appel applicatif refusé (False).
+        `secret_before` : le secret en mémoire avant l'appel refusé (avant
+        le mint pour get_m2m_token).
+
+        True : identifiants récupérés, l'appelant rejoue son appel. False :
+        l'échec est conclu par _conclude_failed_resync (sauf course perdue
+        contre une adoption) ; l'appelant abandonne — en DEBUG, l'ERROR de
+        l'épisode est porté par la conclusion.
+        """
+        outcome = await self._auto_resync_detailed()
+        if outcome is _ResyncOutcome.RECOVERED:
+            return True
+        await self._conclude_failed_resync(secret_before, outcome, mint_refused=mint_refused)
+        return False
 
     async def _fire_dead_end_hooks(self) -> None:
         """Prévient les hooks enregistrés que le coupe-circuit vient de s'armer.
@@ -906,10 +1074,10 @@ class HubClient:
                         "❌ Réinscription refusée par le Hub (credentials "
                         "M2M absents/invalidés) — recréer l'atelier ou "
                         "réapprovisionner le SA owner")
-                return False
+                return self._recovery_stopped_on(_ResyncOutcome.REFUSED)
             else:
                 logger.error(f"❌ Échec enregistrement Hub: {response.status_code} - {response.text}")
-                return False
+                return self._recovery_stopped_on(self._outcome_of(response.status_code))
                     
         except httpx.RequestError as e:
             logger.error(
@@ -917,7 +1085,7 @@ class HubClient:
                 f"{self.settings.hub_api_internal_url}: "
                 f"{type(e).__name__}: {e!r}"
             )
-            return False
+            return self._recovery_stopped_on(_ResyncOutcome.IMPOSSIBLE)
     
     async def _acquire_resync_flock(self):
         """flock `storage/.hub_register.lock` pour le resync : sérialise les
@@ -1102,20 +1270,20 @@ class HubClient:
                         f"❌ Impossible de récupérer les credentials: "
                         f"{response.status_code} - {response.text}"
                     )
-                    return False
+                    return self._recovery_stopped_on(_ResyncOutcome.REFUSED)
                 else:
                     logger.error(
                         f"❌ Impossible de récupérer les credentials: "
                         f"{response.status_code} - {response.text}"
                     )
-                    return False
+                    return self._recovery_stopped_on(self._outcome_of(response.status_code))
             except httpx.RequestError as e:
                 logger.error(
                     f"❌ Erreur récupération credentials via "
                     f"{self.settings.hub_api_internal_url}: "
                     f"{type(e).__name__}: {e!r}"
                 )
-                return False
+                return self._recovery_stopped_on(_ResyncOutcome.IMPOSSIBLE)
             finally:
                 if lock_file:
                     try:
@@ -1158,7 +1326,7 @@ class HubClient:
                     logger.error(
                         "❌ regenerate-secret (legacy) n'a pas retourné de client_secret"
                     )
-                    return False
+                    return self._recovery_stopped_on(_ResyncOutcome.FAILED)
                 self._credentials = HubCredentials(
                     client_id=creds.get("client_id")
                     or (self._credentials.client_id if self._credentials else ""),
@@ -1178,41 +1346,42 @@ class HubClient:
                     f"❌ regenerate-secret (legacy) impossible: "
                     f"{response.status_code} - {response.text}"
                 )
-                return False
+                return self._recovery_stopped_on(self._outcome_of(response.status_code))
         except httpx.RequestError as e:
             logger.error(
                 f"❌ Erreur regenerate-secret (legacy) via "
                 f"{self.settings.hub_api_internal_url}: "
                 f"{type(e).__name__}: {e!r}"
             )
-            return False
+            return self._recovery_stopped_on(_ResyncOutcome.IMPOSSIBLE)
     
-    async def _auto_resync(self) -> bool:
+    async def _auto_resync_detailed(self) -> _ResyncOutcome:
         """
-        Resynchronisation automatique en cas de secret invalide.
+        Resynchronisation automatique en cas de secret invalide, avec son
+        issue (_ResyncOutcome) — parité auto_resync_detailed de la crate
+        Rust hub-client, plus fine sur la cause d'un resync tenté.
         Protection contre les boucles: max 1 resync toutes les 30 secondes,
         et AUCUN appel réseau tant que le cooldown M2M est actif (403 SA
         désactivé ou impasse 401 — coupe-circuit, spec 2026-12-06 §6.6).
-        
-        Returns:
-            True si resync réussi, False sinon
+
+        Les sites qui concluent un 401 par un resync passent par
+        _resync_after_401, qui en tire la conclusion de l'épisode.
         """
         now_utc = datetime.now(timezone.utc)
         # Coupe-circuit M2M : aucun réseau. get_m2m_token est déjà gardé ;
-        # ce garde-fou couvre call_discovered_service et call_hub_endpoint,
-        # qui appellent _auto_resync directement (401 sur un appel de
+        # ce garde-fou couvre les appels applicatifs (401 sur un appel de
         # service) — et toute autre voie de resync.
-        if self._m2m_cooldown_until and now_utc < self._m2m_cooldown_until:
+        if self._cooldown_active():
             logger.debug(
                 f"⏸️ Resync ignoré (cooldown M2M actif jusqu'à "
                 f"{self._m2m_cooldown_until.isoformat()}) — pas d'appel réseau")
-            return False
+            return _ResyncOutcome.IGNORED
         # Protection contre les boucles de resync
         if self._last_resync_attempt:
             elapsed = (now_utc - self._last_resync_attempt).total_seconds()
             if elapsed < _RESYNC_COOLDOWN_SECONDS:
                 logger.warning(f"⚠️ Resync ignoré (dernier il y a {elapsed:.0f}s, cooldown 30s)")
-                return False
+                return _ResyncOutcome.IGNORED
         
         logger.warning(f"🔄 Secret invalide détecté, resynchronisation automatique...")
         
@@ -1222,13 +1391,25 @@ class HubClient:
             self._credentials.access_token = None
             self._credentials.token_expires_at = None
         
+        self._last_recovery_failure = None
         recovered = await self._recover_credentials()
-        if not recovered:
-            # Tentative en échec : l'horodater. Sans cela le cooldown de
-            # resync de 30 s ne s'appliquait jamais (il n'était posé que
-            # sur les succès) — spec 2026-12-06 §6.6.
-            self._last_resync_attempt = datetime.now(timezone.utc)
-        return recovered
+        if recovered:
+            return _ResyncOutcome.RECOVERED
+        # Tentative en échec : l'horodater. Sans cela le cooldown de
+        # resync de 30 s ne s'appliquait jamais (il n'était posé que
+        # sur les succès) — spec 2026-12-06 §6.6.
+        self._last_resync_attempt = datetime.now(timezone.utc)
+        return self._last_recovery_failure or _ResyncOutcome.FAILED
+
+    async def _auto_resync(self) -> bool:
+        """`_auto_resync_detailed` réduite au booléen historique.
+
+        Returns:
+            True si resync réussi, False sinon (ignoré, refusé, impossible
+            ou en échec). Les sites qui concluent un 401 utilisent
+            _resync_after_401 : un False brut n'arme rien.
+        """
+        return await self._auto_resync_detailed() is _ResyncOutcome.RECOVERED
     
     async def get_m2m_token(self, _retry_count: int = 0) -> Optional[str]:
         """
@@ -1280,6 +1461,10 @@ class HubClient:
         # Obtenir un nouveau token
         try:
             client = await self._get_client()
+            # Secret en mémoire AVANT le mint (parité crate Rust) : un 401
+            # qui revient alors qu'une adoption l'a remplacé pendant le mint
+            # ne conclut pas l'épisode — voir _replaced_during_resync.
+            secret_before = self._secret_in_memory()
             response = await client.post(
                 f"{self.settings.hub_api_internal_url}/api/auth/token",
                 data={
@@ -1318,28 +1503,25 @@ class HubClient:
                 return self._credentials.access_token
             
             elif response.status_code == 401:
-                # Secret invalide → resync automatique
+                # Secret invalide → resync automatique. Impasse (jeton 401,
+                # ré-inscription refusée, ignorée, impossible ou en échec) :
+                # _resync_after_401 conclut l'épisode — le coupe-circuit
+                # coupe TOUT appel réseau (mint et register) jusqu'au
+                # cooldown, palier _M2M_401_BACKOFF_STEPS_S, compteur
+                # distinct des strikes 403, même cooldown — avec un seul
+                # ERROR informatif (cause et délai armé) et les hooks.
                 if _retry_count < MAX_RESYNC_ATTEMPTS:
                     logger.warning(f"⚠️ Erreur 401 - Secret invalide (tentative {_retry_count + 1}/{MAX_RESYNC_ATTEMPTS})")
-                    if await self._auto_resync():
+                    if await self._resync_after_401(secret_before, mint_refused=True):
                         # Backoff exponentiel avant retry (1s, 2s, 4s)
                         backoff = 2 ** _retry_count
                         logger.info(f"🔄 Retry après resync (backoff {backoff}s)...")
                         await asyncio.sleep(backoff)
                         return await self.get_m2m_token(_retry_count=_retry_count + 1)
-                    self._log_dead_end("❌ Resync échoué")
                 else:
+                    self._arm_dead_end()
                     logger.error(f"❌ Max tentatives atteint ({MAX_RESYNC_ATTEMPTS}), abandon")
-                # Impasse : jeton 401 et resync refusé ou impossible. Le
-                # coupe-circuit coupe TOUT appel réseau (mint et register)
-                # jusqu'au cooldown — palier _M2M_401_BACKOFF_STEPS_S,
-                # compteur distinct des strikes 403, même cooldown.
-                self._m2m_401_strikes += 1
-                cooldown_s = _apply_jitter(_M2M_401_BACKOFF_STEPS_S[
-                    min(self._m2m_401_strikes - 1, len(_M2M_401_BACKOFF_STEPS_S) - 1)])
-                self._m2m_cooldown_until = datetime.now(timezone.utc) + timedelta(seconds=cooldown_s)
-                self._m2m_unavailable = True
-                await self._fire_dead_end_hooks()
+                    await self._fire_dead_end_hooks()
                 return None
             
             elif response.status_code == 403:
@@ -1703,8 +1885,10 @@ class HubClient:
             
             elif response.status_code == 401 and _retry_on_401:
                 # Token rejeté → resync et retry
+                # Resync gardé, et conclusion unique de son échec :
+                # armement, ERROR informatif, hooks (comme au mint).
                 logger.warning(f"⚠️ 401 sur {method} {url}, tentative de resync...")
-                if await self._auto_resync():
+                if await self._resync_after_401(self._secret_in_memory(), mint_refused=False):
                     logger.info(f"🔄 Retry après resync...")
                     return await self.call_discovered_service(
                         service_slug, endpoint, method,
@@ -1714,7 +1898,8 @@ class HubClient:
                         response_format=response_format,
                         **kwargs
                     )
-                self._log_dead_end("❌ Resync échoué, abandon de l'appel")
+                # Contexte de l'appel, pas l'ERROR de l'épisode.
+                logger.debug("❌ Resync échoué, abandon de l'appel")
                 return None
             
             elif response.status_code == 404 and _retry_on_discover:
@@ -1942,15 +2127,18 @@ class HubClient:
                     return {"success": True, "content": response.text[:500]}
             
             elif response.status_code == 401 and _retry_on_401:
+                # Resync gardé, et conclusion unique de son échec :
+                # armement, ERROR informatif, hooks (comme au mint).
                 logger.warning(f"⚠️ 401 sur {method} {url}, tentative de resync...")
-                if await self._auto_resync():
+                if await self._resync_after_401(self._secret_in_memory(), mint_refused=False):
                     return await self.call_hub_endpoint(
                         endpoint, method,
                         _retry_on_401=False,
                         timeout=timeout,
                         **kwargs
                     )
-                self._log_dead_end("❌ Resync échoué, abandon de l'appel Hub")
+                # Contexte de l'appel, pas l'ERROR de l'épisode.
+                logger.debug("❌ Resync échoué, abandon de l'appel Hub")
                 return None
             
             else:

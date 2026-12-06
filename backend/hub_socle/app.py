@@ -274,20 +274,23 @@ def create_app(
             start_reconnection_loop(app)
 
         register_dead_end_hook(_restart_on_dead_end)
-        async def _outbox_auth_provider(slug: str) -> dict:
-            token = await hub_client.get_m2m_token()
-            return {"Authorization": f"Bearer {token}", "X-Slug": slug} if token else {}
-        outbox_service.set_auth_provider(_outbox_auth_provider)
-        outbox_service.start_worker()
-        app.state.cert_sync_task = asyncio.create_task(cert_sync_loop())
-        app.state.hub_time_sync_task = asyncio.create_task(hub_time_sync_loop())
-        if lifespan_extra is not None:
-            async with lifespan_extra(app):
+        try:
+            async def _outbox_auth_provider(slug: str) -> dict:
+                token = await hub_client.get_m2m_token()
+                return {"Authorization": f"Bearer {token}", "X-Slug": slug} if token else {}
+            outbox_service.set_auth_provider(_outbox_auth_provider)
+            outbox_service.start_worker()
+            app.state.cert_sync_task = asyncio.create_task(cert_sync_loop())
+            app.state.hub_time_sync_task = asyncio.create_task(hub_time_sync_loop())
+            if lifespan_extra is not None:
+                async with lifespan_extra(app):
+                    yield
+            else:
                 yield
-        else:
-            yield
-        # L'app s'arrête : son hook de relance ne doit pas lui survivre.
-        unregister_dead_end_hook(_restart_on_dead_end)
+        finally:
+            # L'app s'arrête — ou n'a pas fini de démarrer : son hook de
+            # relance ne doit pas lui survivre.
+            unregister_dead_end_hook(_restart_on_dead_end)
         logger.info("🛑 Arrêt de l'application...")
         for attr in ("hub_reconnect_task", "cert_sync_task", "hub_time_sync_task"):
             t = getattr(app.state, attr, None)

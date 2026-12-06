@@ -243,7 +243,7 @@ class TestAuthRetry:
                           AsyncMock(return_value=("http://hft", "tok"))), \
              patch.object(hub_transfert.hub_client, "_get_client",
                           AsyncMock(return_value=fake_client)), \
-             patch.object(hub_transfert.hub_client, "_auto_resync",
+             patch.object(hub_transfert.hub_client, "_resync_after_401",
                           AsyncMock(return_value=True)), \
              patch.object(hub_transfert.hub_client, "get_m2m_token",
                           AsyncMock(return_value="tok2")):

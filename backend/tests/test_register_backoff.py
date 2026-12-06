@@ -17,6 +17,7 @@ pour réinscrire cette application » dans l'audit. Deux défenses socle :
 """
 import asyncio
 import logging
+from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -284,6 +285,61 @@ async def test_lifespan_unregisters_dead_end_hook_on_shutdown():
     async with app.router.lifespan_context(app):
         assert len(hooks) == before + 1, "le lifespan inscrit le hook de relance"
     assert len(hooks) == before, "l'arrêt de l'app retire son hook"
+
+
+async def _stop_background(app):
+    """Un lifespan sorti sur exception n'exécute pas son arrêt : arrêter ici
+    ce qu'il a lancé (tâches de fond, worker outbox) pour ne rien laisser
+    fuir dans le reste de la suite."""
+    for attr in ("hub_reconnect_task", "cert_sync_task", "hub_time_sync_task"):
+        task = getattr(app.state, attr, None)
+        if task and not task.done():
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+    await app_module.outbox_service.stop_worker()
+
+
+async def test_lifespan_removes_dead_end_hook_when_body_raises_at_entry():
+    """Le corps du lifespan lève dès son entrée : le hook de relance est
+    retiré quand même (retrait dans un `finally`)."""
+    from hub_socle import create_app
+    app = create_app()
+    hooks = hub_client_module._dead_end_hooks
+    before = list(hooks)
+    try:
+        with pytest.raises(RuntimeError, match="dès l'entrée du corps"):
+            async with app.router.lifespan_context(app):
+                assert len(hooks) == len(before) + 1, "le lifespan inscrit le hook de relance"
+                raise RuntimeError("le corps lève dès l'entrée du corps")
+        assert list(hooks) == before, "le hook de l'app ne doit pas survivre à un lifespan en échec"
+    finally:
+        await _stop_background(app)
+
+
+async def test_lifespan_removes_dead_end_hook_when_startup_raises_after_registration():
+    """Le démarrage lève APRÈS l'inscription du hook (le lifespan_extra de
+    l'app ne démarre pas) : le hook est retiré quand même, sinon chaque
+    armement du coupe-circuit relancerait une boucle sur une app morte."""
+    from hub_socle import create_app
+
+    @asynccontextmanager
+    async def extra(app):
+        raise RuntimeError("extension de l'app indisponible")
+        yield  # pragma: no cover
+
+    app = create_app(lifespan_extra=extra)
+    hooks = hub_client_module._dead_end_hooks
+    before = list(hooks)
+    try:
+        with pytest.raises(RuntimeError, match="indisponible"):
+            async with app.router.lifespan_context(app):
+                raise AssertionError("un lifespan_extra défaillant ne doit pas livrer la main")
+        assert list(hooks) == before, "le hook de l'app ne doit pas survivre à un démarrage en échec"
+    finally:
+        await _stop_background(app)
 
 
 async def test_loop_registers_after_adoption_filled_empty_memory(monkeypatch):
