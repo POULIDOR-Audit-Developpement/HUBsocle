@@ -14,6 +14,8 @@ puis 1800 s (gigue ± 20 %), comptés par `_m2m_401_strikes` — distinct des
 strikes 403 (`test_hub_client_403_cooldown.py`, inchangé). Compteur remis
 à zéro au premier jeton 200.
 """
+import asyncio
+import contextlib
 from datetime import datetime, timezone
 import logging
 from unittest.mock import AsyncMock, patch
@@ -21,6 +23,7 @@ from unittest.mock import AsyncMock, patch
 import httpx
 import pytest
 
+import hub_socle.app as app_module
 import hub_socle.hub_client as hub_client_module
 from hub_socle.hub_client import hub_client, HubCredentials
 
@@ -59,9 +62,12 @@ def _time_passes(hub) -> None:
 
 
 @pytest.fixture
-def dead_end_client(monkeypatch, tmp_path):
-    """Même isolement que fresh_client (test_hub_client_403_cooldown.py), plus :
-    horodatage de resync, compteur, fichier de verrou, gigue neutralisée."""
+def dead_end_isolation(monkeypatch, tmp_path):
+    """État du singleton isolé et restauré en fin de test : fichier
+    d'identifiants et fichier de verrou dans tmp_path, mémoire pourvue,
+    cooldown, compteur de resync et flags remis à zéro. Les sommeils restent
+    réels — requis par tout test qui fait tourner le vrai lifespan de
+    create_app (ses boucles de fond dorment vraiment)."""
     saved = (hub_client._credentials, hub_client._m2m_cooldown_until, hub_client._m2m_403_strikes,
              hub_client._m2m_unavailable, hub_client._last_resync_attempt, hub_client._resync_count,
              getattr(hub_client, "_m2m_401_strikes", 0), getattr(hub_client, "_dead_end_logged", False))
@@ -76,12 +82,19 @@ def dead_end_client(monkeypatch, tmp_path):
     hub_client._m2m_401_strikes = 0
     hub_client._dead_end_logged = False
     hub_client._credentials = HubCredentials(client_id="sa_incident", client_secret="secret", version="test")
-    monkeypatch.setattr(hub_client_module.asyncio, "sleep", AsyncMock(return_value=None))
-    monkeypatch.setattr(hub_client_module, "_apply_jitter", lambda seconds: seconds, raising=False)
     yield hub_client
     (hub_client._credentials, hub_client._m2m_cooldown_until, hub_client._m2m_403_strikes,
      hub_client._m2m_unavailable, hub_client._last_resync_attempt, hub_client._resync_count,
      hub_client._m2m_401_strikes, hub_client._dead_end_logged) = saved
+
+
+@pytest.fixture
+def dead_end_client(dead_end_isolation, monkeypatch):
+    """dead_end_isolation, plus : sommeils du client neutralisés (backoff de
+    retry) et gigue neutralisée — les paliers sont alors exacts."""
+    monkeypatch.setattr(hub_client_module.asyncio, "sleep", AsyncMock(return_value=None))
+    monkeypatch.setattr(hub_client_module, "_apply_jitter", lambda seconds: seconds, raising=False)
+    return dead_end_isolation
 
 
 def _cooldown_s(hub) -> float:
@@ -440,6 +453,48 @@ async def test_unregistered_dead_end_hook_is_not_called(dead_end_client):
         hub_client_module._dead_end_hooks.clear()
     assert started == []
     hub_client_module.unregister_dead_end_hook(hook)   # double retrait : no-op
+
+
+async def test_lifespan_dead_end_hook_restarts_reconnection_loop(dead_end_isolation, monkeypatch):
+    """Composition réelle, sans hook factice : le lifespan de create_app
+    inscrit son hook de relance, l'impasse M2M (jeton 401 puis ré-inscription
+    refusée) l'appelle, et la boucle de reconnexion de l'app repart.
+    Modèle : app saine au boot (la boucle de boot s'est terminée à son
+    premier succès), puis le secret tourne — la boucle doit revenir pour
+    relire le fichier partagé toutes les 15 s."""
+    from hub_socle import create_app
+    runs: list = []
+    restarted = asyncio.Event()
+
+    async def fake_loop():
+        runs.append("run")
+        if len(runs) == 1:
+            return                              # boucle de boot : sortie au premier succès
+        restarted.set()
+        await asyncio.Event().wait()            # relancée : tourne jusqu'à l'annulation
+
+    monkeypatch.setattr(app_module, "hub_reconnection_loop", fake_loop)
+    app = create_app()
+    hooks = hub_client_module._dead_end_hooks
+    hooks_before = list(hooks)
+    calls: list = []
+    async with app.router.lifespan_context(app):
+        boot_task = app.state.hub_reconnect_task
+        await asyncio.wait({boot_task}, timeout=1)              # la boucle de boot se termine
+        assert boot_task.done()
+        with _with_transport(_mk_transport(calls, {"token": 401})):
+            assert await hub_client.get_m2m_token() is None      # l'impasse s'arme → hook du lifespan
+        task = app.state.hub_reconnect_task
+        try:
+            assert task is not boot_task, "le hook du lifespan doit relancer la boucle"
+            assert not task.done()
+            await asyncio.wait_for(restarted.wait(), timeout=1)  # et c'est bien la boucle qui tourne
+        finally:
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+    assert runs == ["run", "run"]
+    assert list(hooks) == hooks_before
 
 
 # ---------------------------------------------------------------
