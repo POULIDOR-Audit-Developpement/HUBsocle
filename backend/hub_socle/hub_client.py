@@ -446,6 +446,41 @@ class HubClient:
             return True
         return False
 
+    def adopt_shared_credentials_if_changed(self) -> bool:
+        """Relit le fichier partagé et adopte son contenu s'il a changé.
+
+        Purement locale : aucun appel réseau, aucun verrou, JAMAIS throttlée
+        (spec 2026-12-06 §6.6 — le coupe-circuit espace les appels réseau,
+        jamais la relecture du fichier, qui ne coûte rien). Une réparation
+        poussée par le Hub est ainsi adoptée quel que soit le palier.
+
+        Adopte quand la mémoire est vide ou que le secret du fichier diffère
+        (même critère que l'adoption de _recover_credentials) : le contenu du
+        fichier remplace la mémoire (un token minté avec l'ancien secret
+        n'est pas réutilisable), le cooldown M2M est levé, les strikes 401 et
+        403 remis à zéro. Le flag `is_m2m_unavailable` est laissé tel quel :
+        le mint suivant décide.
+
+        Returns:
+            True si adopté, False sinon (fichier absent, illisible ou inchangé)
+        """
+        shared = self._read_credentials_from_file()
+        if shared is None:
+            return False
+        if (self._credentials is not None
+                and shared.client_secret == self._credentials.client_secret):
+            return False
+        self._credentials = shared
+        self._m2m_cooldown_until = None
+        self._m2m_401_strikes = 0
+        self._m2m_403_strikes = 0
+        self._resync_count += 1
+        logger.info(
+            f"🔁 Credentials adoptées depuis le fichier partagé — cooldown M2M "
+            f"levé (slug: {self.settings.APP_SLUG}, resync #{self._resync_count})"
+        )
+        return True
+
     def _load_credentials_from_env(self) -> bool:
         """Charge les credentials M2M depuis les variables d'environnement si fournies.
 
@@ -1147,10 +1182,15 @@ class HubClient:
         # Levé au premier mint 200.
         now_utc = datetime.now(timezone.utc)
         if self._m2m_cooldown_until and now_utc < self._m2m_cooldown_until:
-            logger.debug(
-                f"⏸️ Cooldown M2M actif jusqu'à {self._m2m_cooldown_until.isoformat()} "
-                f"(jeton refusé) — pas de tentative")
-            return None
+            # La relecture locale n'est jamais throttlée (spec 2026-12-06
+            # §6.6) : une réparation poussée dans le fichier partagé est
+            # adoptée tout de suite, quel que soit le palier — le mint
+            # suivant décide.
+            if not self.adopt_shared_credentials_if_changed():
+                logger.debug(
+                    f"⏸️ Cooldown M2M actif jusqu'à {self._m2m_cooldown_until.isoformat()} "
+                    f"(jeton refusé) — pas de tentative")
+                return None
         
         # Vérifier si le token actuel est encore valide (marge de 2 min)
         if (self._credentials.access_token and 

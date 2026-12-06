@@ -140,3 +140,50 @@ def test_apply_jitter_stays_within_20_percent(monkeypatch):
     assert hub_client_module._apply_jitter(15) == pytest.approx(18.0)
     monkeypatch.setattr(hub_client_module.random, "uniform", lambda a, b: a)
     assert hub_client_module._apply_jitter(15) == pytest.approx(12.0)
+
+
+# ---------------------------------------------------------------
+# Relecture locale du fichier partagé — adoption, jamais throttlée
+# ---------------------------------------------------------------
+
+async def test_tick_adopts_pushed_credentials_and_lifts_cooldown(dead_end_client, tmp_path):
+    calls: list = []
+    state = {"token": 401}
+    with _with_transport(_mk_transport(calls, state)):
+        assert await hub_client.get_m2m_token() is None                 # impasse : cooldown posé
+        (tmp_path / ".hub_credentials").write_text("sa_incident\nsecret-neuf\ntest\n")
+        state["token"] = 200
+        assert hub_client.adopt_shared_credentials_if_changed() is True
+        assert await hub_client.get_m2m_token() == "tok.ok"
+    assert hub_client._m2m_cooldown_until is None
+    assert hub_client._m2m_401_strikes == 0
+    assert any("secret-neuf" in body for path, body in calls if path == "/api/auth/token")
+    assert all("/api/apps/register" != path for path, _ in calls[-1:])
+
+
+async def test_get_m2m_token_adopts_during_cooldown_without_tick(dead_end_client, tmp_path):
+    calls: list = []
+    state = {"token": 401}
+    with _with_transport(_mk_transport(calls, state)):
+        assert await hub_client.get_m2m_token() is None
+        (tmp_path / ".hub_credentials").write_text("sa_incident\nsecret-neuf\ntest\n")
+        state["token"] = 200
+        assert await hub_client.get_m2m_token() == "tok.ok"              # cooldown levé par l'adoption
+    assert any("secret-neuf" in body for path, body in calls if path == "/api/auth/token")
+
+
+async def test_adopt_is_noop_when_file_unchanged(dead_end_client):
+    assert hub_client.adopt_shared_credentials_if_changed() is False
+    assert hub_client._credentials.client_secret == "secret"
+
+
+async def test_adopted_secret_still_invalid_restarts_at_step_one(dead_end_client, tmp_path):
+    calls: list = []
+    with _with_transport(_mk_transport(calls, {"token": 401})):
+        assert await hub_client.get_m2m_token() is None
+        (tmp_path / ".hub_credentials").write_text("sa_incident\nsecret-faux\ntest\n")
+        assert hub_client.adopt_shared_credentials_if_changed() is True
+        assert hub_client._m2m_401_strikes == 0
+        assert await hub_client.get_m2m_token() is None
+    assert hub_client._m2m_401_strikes == 1
+    assert _cooldown_s(hub_client) == pytest.approx(15, abs=1)
