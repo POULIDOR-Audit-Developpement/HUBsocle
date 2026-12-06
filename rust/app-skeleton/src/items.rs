@@ -103,6 +103,10 @@ fn detail_response(status: StatusCode, detail: String) -> Response {
 
 /// Item du demandeur UNIQUEMENT — 404 propre si absent, 403 si autrui
 /// (miroir byte-exact `_get_owned_item`, BACKEND_ROUTES_ITEMS).
+// Erreur = `Response` complète (128 octets) : l'idiome axum — le handler la
+// rend telle quelle. Un Box n'économiserait qu'un déplacement par appel,
+// devant un aller-retour base de données.
+#[allow(clippy::result_large_err)]
 async fn fetch_owned_item(
     state: &AppState,
     item_id: &str,
@@ -142,6 +146,9 @@ struct ItemCreate {
 /// Garde métier ITEMS_MAX_NAME_LENGTH (Config extra, défaut 120) → 422
 /// string byte-exact (f-string du template : « Nom trop long : {n}
 /// caractères (maximum {max}) »).
+// Même convention d'erreur que fetch_owned_item : `Response` complète,
+// rendue telle quelle par le handler (un déplacement par création).
+#[allow(clippy::result_large_err)]
 fn validate_name(state: &AppState, name: &str) -> Result<(), Response> {
     let limit = state.cfg.items_max_name_length;
     let len = name.chars().count();
