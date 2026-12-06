@@ -248,10 +248,8 @@ fn collect_migration_files(dirs: &[PathBuf]) -> Result<BTreeMap<String, PathBuf>
         let entries = std::fs::read_dir(dir)
             .map_err(|err| DatabaseError::Io(format!("{} : {err}", dir.display())))?;
         for entry in entries {
-            let path = match entry.map_err(|err| DatabaseError::Io(err.to_string())) {
-                Ok(entry) => entry.path(),
-                Err(err) => return Err(err),
-            };
+            let entry = entry.map_err(|err| DatabaseError::Io(err.to_string()))?;
+            let path = entry.path();
             let is_sql = path.is_file()
                 && path
                     .extension()

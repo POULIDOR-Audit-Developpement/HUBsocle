@@ -68,7 +68,7 @@ pub fn create_router(state: Arc<AppState>, extra: Router) -> Router {
     // Ordre (parité create_app:244-255) : core → backup (format coffre 3.0,
     // Task 9) → extra applicatif (le routeur applicatif ordonne : items démo
     // d'abord, extras métier EN DERNIER).
-    let router = Router::new()
+    Router::new()
         .merge(core_router(state.clone()))
         .merge(backup::router(state.clone()))
         .merge(extra)
@@ -76,8 +76,7 @@ pub fn create_router(state: Arc<AppState>, extra: Router) -> Router {
         // CatchPanic (500 contenu par CORS), CORS (extérieur).
         .layer(Extension(state.auth.clone()))
         .layer(CatchPanicLayer::new())
-        .layer(build_cors_layer(&state.cfg));
-    router
+        .layer(build_cors_layer(&state.cfg))
 }
 
 /// Origines CORS — parité create_app:222-229 : `CORS_ORIGINS` env

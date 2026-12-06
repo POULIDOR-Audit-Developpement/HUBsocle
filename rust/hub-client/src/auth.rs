@@ -1022,7 +1022,7 @@ where
                         .to_string(),
                 )
             })
-            .map_err(|err| auth_rejection_for(err))?;
+            .map_err(auth_rejection_for)?;
         let token = bearer_token(parts).ok_or_else(|| {
             auth_rejection(StatusCode::UNAUTHORIZED, "Token d'authentification requis")
         })?;
@@ -1097,9 +1097,7 @@ where
                 "Route gated sans Extension(require_role(min)) — fail-closed",
             )
         })?;
-        let HubUser { user } = HubUser::from_request_parts(parts, state)
-            .await
-            .map_err(|response| response)?;
+        let HubUser { user } = HubUser::from_request_parts(parts, state).await?;
         let auth = parts
             .extensions
             .get::<Arc<HubAuth>>()
