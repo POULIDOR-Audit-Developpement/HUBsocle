@@ -1,6 +1,6 @@
 # HUBsocle — Socle versionné des applications POULIDOR
 
-![version](https://img.shields.io/badge/version-2.40.2-blue)
+![version](https://img.shields.io/badge/version-2.48.1-blue)
 
 Code de base **mutualisé et versionné** des apps du parc : au lieu de forker
 indéfiniment le template, les applications s'appuient sur un socle commun — paquet pip
@@ -73,7 +73,7 @@ flowchart LR
 
 ```bash
 pip install -e backend[dev]
-cd backend && python -m pytest -q     # 28 fichiers de tests
+cd backend && python -m pytest -q     # 58 fichiers de tests
 ```
 
 ### Tests Rust
@@ -112,7 +112,7 @@ git submodule update --init --recursive
 
 ## Versionnage
 
-`VERSION` fait foi (actuellement 2.40.1), synchronisée vers `hub_socle/__version.py` et
+`VERSION` fait foi (actuellement 2.48.1), synchronisée vers `hub_socle/__version.py` et
 `frontend/package.json` par `scripts/sync_version.py` (job CI `version-sync`).
 Historique : [`CHANGELOG.md`](CHANGELOG.md).
 
